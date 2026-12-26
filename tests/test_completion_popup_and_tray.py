@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import subprocess
 import sys
 import tempfile
@@ -706,6 +705,35 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
         app2._busy = False
         callbacks.pop(0)()
         self.assertTrue(app2.root.destroyed)
+
+    def test_close_timeout_and_second_close_escape(self):
+        for mode in ("timeout", "force", "confirm"):
+            with self.subTest(mode=mode):
+                app = object.__new__(KyoukaAssetExplorerApp)
+                app.root = Mock()
+                app._tray_controller = Mock()
+                app._append_log = Mock()
+                app._worker_thread = Mock()
+                app._worker_thread.is_alive.return_value = True
+                app._busy = False
+                app._close_when_idle = True
+                app._close_wait_started_at = 1.0
+                with patch("src.gui.messagebox.askyesno", return_value=False) as ask:
+                    app._on_close()
+                    app.root.destroy.assert_not_called()
+                    if mode == "timeout":
+                        with patch("src.gui.time.monotonic", return_value=1.1), patch(
+                            "src.gui.CLOSE_DRAIN_TIMEOUT_SECONDS", 0.05
+                        ):
+                            app._wait_for_cancelled_task_before_close()
+                        app._append_log.assert_called_once()
+                        app.root.after.assert_not_called()
+                    else:
+                        ask.return_value = True
+                        app._on_close(force_quit=mode == "force")
+                        self.assertEqual(ask.call_count, 1 if mode == "force" else 2)
+                app._tray_controller.stop.assert_called_once()
+                app.root.destroy.assert_called_once()
 
     def test_completion_attention_policy_and_tray_restore_queue_handling(self) -> None:
         self.assertEqual(

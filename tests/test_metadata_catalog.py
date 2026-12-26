@@ -138,7 +138,7 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
             "INSERT INTO skill_data "
             "(skill_id, name, description, name_jp, description_jp, action_1, action_2, depend_action_2, skill_cast_time) "
             "VALUES (1001001, 'Hiyori Rush', 'Deals large P.DMG to an enemy directly in front.', "
-            "'ヒヨリラッシュ', '目の前の敵１キャラに物理大ダメージを与える。', "
+            "'\u30d2\u30e8\u30ea\u30e9\u30c3\u30b7\u30e5', '\u76ee\u306e\u524d\u306e\u6575\uff11\u30ad\u30e3\u30e9\u306b\u7269\u7406\u5927\u30c0\u30e1\u30fc\u30b8\u3092\u4e0e\u3048\u308b\u3002', "
             "100100101, 0, 0, 0.0)"
         )
         conn.execute(
@@ -146,7 +146,7 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
             "(action_id, action_type, class_id, action_detail_1, action_value_1, "
             "action_value_2, action_value_3, action_value_4, description, level_up_disp) "
             "VALUES (100100101, 1, 1, 1, 30, 30, 2.4, 0, "
-            "'敵単体に{0}の物理ダメージ', '物理ダメージ+{0}')"
+            "'\u6575\u5358\u4f53\u306b{0}\u306e\u7269\u7406\u30c0\u30e1\u30fc\u30b8', '\u7269\u7406\u30c0\u30e1\u30fc\u30b8+{0}')"
         )
         conn.execute(
             "INSERT INTO skill_action "
@@ -154,7 +154,7 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
             "action_value_2, action_value_3, action_value_4, description, level_up_disp, "
             "target_assignment, target_area, target_type, target_number, target_range, target_count) "
             "VALUES (100100302, 1, 1, 1, 22.5, 22.5, 1.8, 0, "
-            "'敵単体に{0}の物理ダメージ', '物理ダメージ+{0}', 1, 1, 3, 0, -1, 1)"
+            "'\u6575\u5358\u4f53\u306b{0}\u306e\u7269\u7406\u30c0\u30e1\u30fc\u30b8', '\u7269\u7406\u30c0\u30e1\u30fc\u30b8+{0}', 1, 1, 3, 0, -1, 1)"
         )
         conn.execute(
             "INSERT INTO skill_action "
@@ -162,7 +162,7 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
             "action_value_2, action_value_3, action_value_4, description, level_up_disp, "
             "target_assignment, target_area, target_type, target_number, target_range, target_count) "
             "VALUES (100100301, 10, 1, 10, 1, 30, 30, 180, "
-            "'自分の物理攻撃力を{0}アップ', '物理攻撃力アップ+{0}', 2, 1, 7, 0, 0, 1)"
+            "'\u81ea\u5206\u306e\u7269\u7406\u653b\u6483\u529b\u3092{0}\u30a2\u30c3\u30d7', '\u7269\u7406\u653b\u6483\u529b\u30a2\u30c3\u30d7+{0}', 2, 1, 7, 0, 0, 1)"
         )
         conn.execute(
             "INSERT INTO skill_action "
@@ -170,7 +170,7 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
             "action_value_2, action_value_3, action_value_4, description, level_up_disp, "
             "target_assignment, target_area, target_type, target_number, target_range, target_count) "
             "VALUES (100150101, 90, 1, 2, 1, 15, 15, 1, "
-            "'自分の物理攻撃力を{0}アップ', '物理攻撃力アップ+{0}', 0, 0, 0, 0, 0, 0)"
+            "'\u81ea\u5206\u306e\u7269\u7406\u653b\u6483\u529b\u3092{0}\u30a2\u30c3\u30d7', '\u7269\u7406\u653b\u6483\u529b\u30a2\u30c3\u30d7+{0}', 0, 0, 0, 0, 0, 0)"
         )
         conn.execute(
             "INSERT INTO skill_data "
@@ -231,11 +231,11 @@ def create_metadata_db(path: Path, *, singular_room_table: bool = False) -> None
         )
         conn.execute(
             "INSERT INTO unit_data VALUES "
-            "(100101, 'Hiyori', 'ヒヨリ', 'Unit flavor comment')"
+            "(100101, 'Hiyori', '\u30d2\u30e8\u30ea', 'Unit flavor comment')"
         )
         conn.execute(
             "INSERT INTO unit_profile VALUES "
-            "(100101, 'Hiyori', 'ヒヨリ', '元気いっぱいの剣士')"
+            "(100101, 'Hiyori', '\u30d2\u30e8\u30ea', '\u5143\u6c17\u3044\u3063\u3071\u3044\u306e\u5263\u58eb')"
         )
         conn.execute(
             "INSERT INTO unit_background VALUES "
@@ -291,8 +291,8 @@ class MetadataCatalogTests(unittest.TestCase):
             self.assertEqual(len(units), 1)
             self.assertEqual(units[0]["unit_id"], 100101)
             self.assertEqual(units[0]["unit_name"], "Hiyori")
-            self.assertEqual(units[0]["unit_name_jp"], "ヒヨリ")
-            self.assertEqual(units[0]["label"], "ヒヨリ / Hiyori  [100101]")
+            self.assertEqual(units[0]["unit_name_jp"], "\u30d2\u30e8\u30ea")
+            self.assertEqual(units[0]["label"], "\u30d2\u30e8\u30ea / Hiyori  [100101]")
 
     def test_specific_unit_category_browses_records_from_verified_unit_links(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -487,12 +487,12 @@ class MetadataCatalogTests(unittest.TestCase):
                     "ALTER TABLE story_detail ADD COLUMN pre_story_id INTEGER DEFAULT 0"
                 )
                 conn.execute(
-                    "UPDATE story_detail SET story_id=1001012, title='ヒヨリ 第12話', "
-                    "sub_title='ドキドキがくれるパワー', story_group_id=1001, "
+                    "UPDATE story_detail SET story_id=1001012, title='\u30d2\u30e8\u30ea \u7b2c12\u8a71', "
+                    "sub_title='\u30c9\u30ad\u30c9\u30ad\u304c\u304f\u308c\u308b\u30d1\u30ef\u30fc', story_group_id=1001, "
                     "love_level=12, requirement_id=100101, pre_story_id=1001011"
                 )
                 conn.execute(
-                    "UPDATE unit_data SET unit_name_jp='ヒヨリ' WHERE unit_id=100101"
+                    "UPDATE unit_data SET unit_name_jp='\u30d2\u30e8\u30ea' WHERE unit_id=100101"
                 )
                 conn.execute(
                     "CREATE TABLE chara_story_status "
@@ -512,7 +512,7 @@ class MetadataCatalogTests(unittest.TestCase):
                 )
                 conn.execute(
                     "INSERT INTO chara_story_status VALUES "
-                    "(1001012, 1001, 'ヒヨリのエピソード第12話')"
+                    "(1001012, 1001, '\u30d2\u30e8\u30ea\u306e\u30a8\u30d4\u30bd\u30fc\u30c9\u7b2c12\u8a71')"
                 )
                 conn.commit()
 
@@ -536,13 +536,13 @@ class MetadataCatalogTests(unittest.TestCase):
             )
             self.assertEqual(
                 result.derived["Character resolved from unit_data"],
-                "Hiyori / ヒヨリ",
+                "Hiyori / \u30d2\u30e8\u30ea",
             )
             self.assertEqual(
                 result.derived["Character group ID (chara_id_1)"], 1001
             )
             self.assertEqual(
-                result.derived["Unlock story name"], "ヒヨリのエピソード第12話"
+                result.derived["Unlock story name"], "\u30d2\u30e8\u30ea\u306e\u30a8\u30d4\u30bd\u30fc\u30c9\u7b2c12\u8a71"
             )
             self.assertEqual(result.derived["Previous Story ID"], 1001011)
             self.assertEqual(
@@ -557,6 +557,46 @@ class MetadataCatalogTests(unittest.TestCase):
                 result.derived["My Page still assets for CDN search"][0]["still_id"],
                 100101201,
             )
+
+    def test_union_burst_aliases_select_only_supported_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "master.db"
+            create_metadata_db(path)
+            with _sqlite_connection(path) as conn:
+                conn.execute("ALTER TABLE unit_skill_data ADD COLUMN sp_union_burst INTEGER")
+                conn.execute("ALTER TABLE unit_skill_data ADD COLUMN union_burst_evolution INTEGER")
+                conn.execute("UPDATE unit_skill_data SET sp_union_burst=1001001, union_burst_evolution=1001501")
+                conn.execute("UPDATE skill_data SET name='UB tribute' WHERE skill_id=1001003")
+                conn.execute("INSERT INTO unit_skill_data (unit_id, union_burst) VALUES (100201, 1001001)")
+            with _database_context(path) as db:
+                catalog = MetadataCatalog(db)
+                for query in ("ub", "union burst", "unionburst", "cutin", "cut-in", "cut in",
+                              "hiyori ub", "union burst hiyori"):
+                    hits = catalog.search(query, category="Unit skills")
+                    self.assertEqual(hits.alias_resolution.to_dict()["matched_feature_key"], "union_burst", query)
+                    self.assertEqual(len(hits), 3 if "hiyori" in query else 4, query)
+                    self.assertEqual(
+                        {hit.values["unit_skill_data_slot"] for hit in hits},
+                        {"union_burst", "sp_union_burst", "union_burst_evolution"},
+                    )
+                    self.assertTrue(all(hit.derived["Matched via alias"] for hit in hits))
+                self.assertEqual(len(catalog.search("ub", category="Unit skills", limit=1)), 1)
+
+    def test_unit_probe_honors_shared_twelve_id_cap(self):
+        from src.alias_catalog import MAX_RESOLVED_UNIT_IDS
+
+        self.assertEqual(MAX_RESOLVED_UNIT_IDS, 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "master.db"
+            create_metadata_db(path)
+            ids = list(range(110001, 110014))
+            with _sqlite_connection(path) as conn:
+                conn.executemany("INSERT INTO unit_data (unit_id, unit_name) VALUES (?, 'Test')",
+                                 [(uid,) for uid in ids])
+            with _database_context(path) as db:
+                hits, queried = MetadataCatalog(db)._query_table_for_unit_ids("unit_data", ids, table_limit=20)
+                self.assertTrue(queried)
+                self.assertEqual({hit.values["unit_id"] for hit in hits}, set(ids[:MAX_RESOLVED_UNIT_IDS]))
 
     def test_unit_skill_search_resolves_character_slots_and_damage_formula(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -583,7 +623,7 @@ class MetadataCatalogTests(unittest.TestCase):
             self.assertIn("330 + 2.4 × Physical ATK", analysis["resolved_description"])
             self.assertEqual(
                 union_burst.values["active_skill_data"]["description_jp"],
-                "目の前の敵１キャラに物理大ダメージを与える。",
+                "\u76ee\u306e\u524d\u306e\u6575\uff11\u30ad\u30e3\u30e9\u306b\u7269\u7406\u5927\u30c0\u30e1\u30fc\u30b8\u3092\u4e0e\u3048\u308b\u3002",
             )
 
     def test_unit_skill_search_calculates_regular_level_scaled_buff(self) -> None:
@@ -605,7 +645,7 @@ class MetadataCatalogTests(unittest.TestCase):
             self.assertEqual(analysis["calculated_amount"], 330)
             self.assertEqual(
                 analysis["resolved_description"],
-                "自分の物理攻撃力を330アップ",
+                "\u81ea\u5206\u306e\u7269\u7406\u653b\u6483\u529b\u3092330\u30a2\u30c3\u30d7",
             )
             self.assertEqual(action["target_assignment"], 2)
             self.assertEqual(action["target_area"], 1)
@@ -627,7 +667,7 @@ class MetadataCatalogTests(unittest.TestCase):
             self.assertEqual(analysis["formula"], "15 + 15 × Skill Lv")
             self.assertEqual(analysis["calculated_amount"], 165)
             self.assertEqual(
-                analysis["resolved_description"], "自分の物理攻撃力を165アップ"
+                analysis["resolved_description"], "\u81ea\u5206\u306e\u7269\u7406\u653b\u6483\u529b\u3092165\u30a2\u30c3\u30d7"
             )
 
     def test_unit_skill_search_applies_rf_skill_override_at_minimum_level(self) -> None:
@@ -825,21 +865,21 @@ class MetadataCatalogTests(unittest.TestCase):
                 )
                 conn.execute(
                     "INSERT INTO uncurated_locale_data VALUES "
-                    "(1, 'クエスト開始', 'Start Quest'), "
+                    "(1, '\u30af\u30a8\u30b9\u30c8\u958b\u59cb', 'Start Quest'), "
                     "(2, 'Quest complete', 'Quest complete')"
                 )
 
             with _database_context(path) as db:
                 catalog = MetadataCatalog(db)
                 results = catalog.search(
-                    "クエスト", category="All Japanese text"
+                    "\u30af\u30a8\u30b9\u30c8", category="All Japanese text"
                 )
                 inventory = catalog.japanese_text_field_inventory()
 
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0].table_name, "uncurated_locale_data")
             self.assertEqual(results[0].key, "id=1")
-            self.assertIn("クエスト開始", results[0].preview)
+            self.assertIn("\u30af\u30a8\u30b9\u30c8\u958b\u59cb", results[0].preview)
             self.assertIn(
                 {
                     "table_name": "uncurated_locale_data",
@@ -868,7 +908,7 @@ class MetadataCatalogTests(unittest.TestCase):
                 )
                 conn.execute(
                     "INSERT INTO uncurated_locale_data VALUES "
-                    "(42, 'クエスト開始', 'Start Quest')"
+                    "(42, '\u30af\u30a8\u30b9\u30c8\u958b\u59cb', 'Start Quest')"
                 )
 
             with _database_context(path) as db:
@@ -885,7 +925,7 @@ class MetadataCatalogTests(unittest.TestCase):
             self.assertEqual(entry["target_language"], "")
             self.assertEqual(entry["record_key"], "id=42")
             self.assertEqual(entry["field_path"], "quest_name")
-            self.assertEqual(entry["source_text"], "クエスト開始")
+            self.assertEqual(entry["source_text"], "\u30af\u30a8\u30b9\u30c8\u958b\u59cb")
             self.assertEqual(entry["translation"], "")
             self.assertEqual(entry["context"]["quest_name_en"], "Start Quest")
             self.assertTrue(entry["entry_id"])
@@ -904,7 +944,7 @@ class MetadataCatalogTests(unittest.TestCase):
                     (
                         (
                             index,
-                            f"テスト文章 {index}",
+                            f"\u30c6\u30b9\u30c8\u6587\u7ae0 {index}",
                             f"Test entry {index}",
                             b"x" * 1000000 if index == 1 else None,
                         )
@@ -967,7 +1007,7 @@ class MetadataCatalogTests(unittest.TestCase):
                 )
                 conn.executemany(
                     "INSERT INTO bulk_japanese_text VALUES (?, ?)",
-                    ((index, "テスト文章") for index in range(1, 1001)),
+                    ((index, "\u30c6\u30b9\u30c8\u6587\u7ae0") for index in range(1, 1001)),
                 )
 
             with _database_context(path) as db:
@@ -1008,23 +1048,23 @@ class MetadataCatalogTests(unittest.TestCase):
                 conn.execute("ALTER TABLE unit_data ADD COLUMN kana TEXT")
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (122701, 'Kyouka (Summer)', 'キョウカ（サマー）', '水着キョウカ', 'きょうか')"
+                    "VALUES (122701, 'Kyouka (Summer)', '\u30ad\u30e7\u30a6\u30ab\uff08\u30b5\u30de\u30fc\uff09', '\u6c34\u7740\u30ad\u30e7\u30a6\u30ab', '\u304d\u3087\u3046\u304b')"
                 )
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (106001, 'Kyaru', 'キャル', 'ネコ系魔法少女', 'きゃる')"
+                    "VALUES (106001, 'Kyaru', '\u30ad\u30e3\u30eb', '\u30cd\u30b3\u7cfb\u9b54\u6cd5\u5c11\u5973', '\u304d\u3083\u308b')"
                 )
                 conn.execute(
-                    "INSERT INTO unit_comments VALUES (1227001, 122701, '夏の砂浜メッセージ')"
+                    "INSERT INTO unit_comments VALUES (1227001, 122701, '\u590f\u306e\u7802\u6d5c\u30e1\u30c3\u30bb\u30fc\u30b8')"
                 )
                 conn.execute(
-                    "INSERT INTO unit_comments VALUES (1060001, 106001, 'キャルのお気に入りセリフ')"
+                    "INSERT INTO unit_comments VALUES (1060001, 106001, '\u30ad\u30e3\u30eb\u306e\u304a\u6c17\u306b\u5165\u308a\u30bb\u30ea\u30d5')"
                 )
                 conn.execute(
                     "INSERT INTO unit_comments VALUES (9999001, 999901, 'Literal karyl mention in comment')"
                 )
                 conn.execute(
-                    "INSERT INTO story_detail VALUES (1060001, 'karyl literal story', 'キャルも登場', '', '', 106001)"
+                    "INSERT INTO story_detail VALUES (1060001, 'karyl literal story', '\u30ad\u30e3\u30eb\u3082\u767b\u5834', '', '', 106001)"
                 )
 
             with _database_context(path) as db:
@@ -1057,7 +1097,7 @@ class MetadataCatalogTests(unittest.TestCase):
                 zero_results = catalog.search("s.kyouka", category="Caravan / event navigation comments")
                 self.assertEqual(len(zero_results), 0)
                 self.assertIsNotNone(zero_results.alias_resolution)
-                self.assertIn("キョウカ（サマー）", zero_results.alias_resolution.expanded_terms)
+                self.assertIn("\u30ad\u30e7\u30a6\u30ab\uff08\u30b5\u30de\u30fc\uff09", zero_results.alias_resolution.expanded_terms)
                 self.assertEqual(catalog.last_alias_resolution, zero_results.alias_resolution)
 
                 # Nonexistent variant on a loaded DB must not synthesize JP strings (N-01)
@@ -1081,11 +1121,11 @@ class MetadataCatalogTests(unittest.TestCase):
                 conn.execute("ALTER TABLE unit_data ADD COLUMN kana TEXT")
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (122701, 'Kyouka (Summer)', 'キョウカ（サマー）', '100%_test''\\', 'きょうか')"
+                    "VALUES (122701, 'Kyouka (Summer)', '\u30ad\u30e7\u30a6\u30ab\uff08\u30b5\u30de\u30fc\uff09', '100%_test''\\', '\u304d\u3087\u3046\u304b')"
                 )
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (107801, 'Kyaru (Summer)', 'キャル（サマー）', '夏休み', 'きゃる')"
+                    "VALUES (107801, 'Kyaru (Summer)', '\u30ad\u30e3\u30eb\uff08\u30b5\u30de\u30fc\uff09', '\u590f\u4f11\u307f', '\u304d\u3083\u308b')"
                 )
 
             with _database_context(path) as db:
@@ -1133,29 +1173,29 @@ class MetadataCatalogTests(unittest.TestCase):
                 conn.execute("ALTER TABLE unit_data ADD COLUMN kana TEXT")
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (122701, 'Kyouka (Summer)', 'キョウカ（サマー）', '水着キョウカ', 'きょうか')"
+                    "VALUES (122701, 'Kyouka (Summer)', '\u30ad\u30e7\u30a6\u30ab\uff08\u30b5\u30de\u30fc\uff09', '\u6c34\u7740\u30ad\u30e7\u30a6\u30ab', '\u304d\u3087\u3046\u304b')"
                 )
                 conn.execute(
                     "INSERT INTO unit_data (unit_id, unit_name, unit_name_jp, comment, kana) "
-                    "VALUES (106001, 'Kyaru', 'キャル', 'ネコ系魔法少女', 'きゃる')"
+                    "VALUES (106001, 'Kyaru', '\u30ad\u30e3\u30eb', '\u30cd\u30b3\u7cfb\u9b54\u6cd5\u5c11\u5973', '\u304d\u3083\u308b')"
                 )
                 conn.execute(
                     "INSERT INTO skill_data "
                     "(skill_id, name, description, name_jp, description_jp, action_1, skill_cast_time) "
                     "VALUES (1227001, 'Summer Ice Lance', 'Summer Kyouka magic burst.', "
-                    "'サマーアイスランス', '敵単体に魔法中ダメージ', 100100101, 0.5)"
+                    "'\u30b5\u30de\u30fc\u30a2\u30a4\u30b9\u30e9\u30f3\u30b9', '\u6575\u5358\u4f53\u306b\u9b54\u6cd5\u4e2d\u30c0\u30e1\u30fc\u30b8', 100100101, 0.5)"
                 )
                 conn.execute(
                     "INSERT INTO skill_data "
                     "(skill_id, name, description, name_jp, description_jp, action_1, skill_cast_time) "
                     "VALUES (1060001, 'Grim Burst', 'Dark magic attack.', "
-                    "'グリムバースト', '敵単体に魔法特大ダメージ', 100100101, 0.5)"
+                    "'\u30b0\u30ea\u30e0\u30d0\u30fc\u30b9\u30c8', '\u6575\u5358\u4f53\u306b\u9b54\u6cd5\u7279\u5927\u30c0\u30e1\u30fc\u30b8', 100100101, 0.5)"
                 )
                 conn.execute(
                     "INSERT INTO skill_data "
                     "(skill_id, name, description, name_jp, description_jp, action_1, skill_cast_time) "
                     "VALUES (9999001, 'Karyl Tribute', 'Literal karyl skill mention.', "
-                    "'キャルトリビュート', 'テスト用スキル', 100100101, 0.5)"
+                    "'\u30ad\u30e3\u30eb\u30c8\u30ea\u30d3\u30e5\u30fc\u30c8', '\u30c6\u30b9\u30c8\u7528\u30b9\u30ad\u30eb', 100100101, 0.5)"
                 )
                 conn.execute(
                     "INSERT INTO unit_skill_data (unit_id, union_burst) VALUES (122701, 1227001)"

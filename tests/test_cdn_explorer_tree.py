@@ -1671,6 +1671,28 @@ class CdnExplorerTreeTests(unittest.TestCase):
         other_m_paths = {tree.get_node(l).target.raw_path for l in tree.get_children("grp:movie:other_movie")}
         self.assertEqual(other_m_paths, {"m/arcade_1001.usm", "other/cutin_999901.usm"})
 
+    def test_expanded_queries_exclude_cdb_and_short_character_avoids_substrings(self):
+        catalog = AliasCatalog(units=[UnitAliasRecord(109201, "Anne", "\u30a2\u30f3", "\u3042\u3093")])
+        paths = (
+            "a/skill_storydata_0003.cdb", "a/skill_storydata_0003.cdb.sig",
+            "a/skill_storydata.unity3d", "a/banner_land.unity3d", "a/unit_icon_unit_109201.unity3d",
+        )
+        tree = cet.CdnExplorerTree.from_targets([
+            cet.ExplorerTarget.create(
+                root_key="asset_bundles", manifest_name="unit2_assetmanifest",
+                raw_path=path, size=64, content_md5="a" * 32, pool_token=str(i),
+            ) for i, path in enumerate(paths)
+        ])
+
+        def matches(query):
+            result = tree.filter_tree(query, alias_catalog=catalog)
+            return {tree.get_node(leaf).target.raw_path for leaf in result.visible_leaf_ids}
+
+        for query in ("skill", "storydata"):
+            self.assertEqual(matches(query), {paths[2]})
+        self.assertEqual(matches("0003"), set(paths[:2]))
+        self.assertEqual(matches("an"), {paths[4]})
+
     def test_stage1_g07_cdb_exclusion_on_facets_variants_and_50k_composite_budget(self) -> None:
         from src.intent_resolver import IntentResolver
 

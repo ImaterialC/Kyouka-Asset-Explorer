@@ -86,6 +86,10 @@ class SettingsTabTests(unittest.TestCase):
             tab.set_usm_path.set("C:/custom/UsmToolkit.exe")
             self.assertEqual(on_codec_changed.call_count, 2)
             tab.dispose()
+            self.assertTrue(tab.scroll_controller._cleaned_up)
+            self.assertIsNone(tab._scroll_after_id)
+            self.assertFalse(tab.set_vgm_path.trace_info())
+            self.assertFalse(tab.set_usm_path.trace_info())
             on_codec_changed.reset_mock()
             tab.set_vgm_path.set("C:/other/vgmstream-cli.exe")
             tab.set_usm_path.set("C:/other/UsmToolkit.exe")
@@ -103,24 +107,39 @@ class SettingsTabTests(unittest.TestCase):
             tab, _tooltips, _on_codec_changed = self._build_tab(root)
             root.update()
 
-            clear_right = (
-                tab.btn_clear_typetree.winfo_rootx()
-                - root.winfo_rootx()
-                + tab.btn_clear_typetree.winfo_width()
-            )
-            clear_bottom = (
-                tab.btn_clear_typetree.winfo_rooty()
-                - root.winfo_rooty()
-                + tab.btn_clear_typetree.winfo_height()
-            )
-            save_bottom = (
-                tab.btn_save_settings.winfo_rooty()
-                - root.winfo_rooty()
-                + tab.btn_save_settings.winfo_height()
-            )
-            self.assertLessEqual(clear_right, 980)
-            self.assertLessEqual(clear_bottom, 680)
-            self.assertLessEqual(save_bottom, 680)
+            def assert_inside(button, viewport):
+                self.assertTrue(button.winfo_ismapped())
+                self.assertGreater(button.winfo_width(), 1)
+                for host in (viewport, root):
+                    x = button.winfo_rootx() - host.winfo_rootx()
+                    y = button.winfo_rooty() - host.winfo_rooty()
+                    self.assertGreaterEqual(x, 0)
+                    self.assertGreaterEqual(y, 0)
+                    self.assertLessEqual(x + button.winfo_width(), host.winfo_width())
+                    self.assertLessEqual(y + button.winfo_height(), host.winfo_height())
+
+            for shell in (False, True):
+                with self.subTest(shell=shell):
+                    if shell:
+                        # Reserve space for shell controls, notebook trim and footer.
+                        notebook = tab.frame.master
+                        trim_w = notebook.winfo_width() - tab.frame.winfo_width()
+                        trim_h = notebook.winfo_height() - tab.frame.winfo_height()
+                        notebook.pack_forget()
+                        notebook.place(x=10, y=90, width=956 + trim_w, height=331 + trim_h)
+                        root.update()
+                        self.assertEqual((tab.frame.winfo_width(), tab.frame.winfo_height()), (956, 331))
+                    tab.canvas.yview_moveto(0.0)
+                    root.update()
+                    self.assertEqual((root.winfo_width(), root.winfo_height()), (980, 680))
+                    assert_inside(tab.btn_save_settings, tab.frame)
+                    assert_inside(tab.btn_reset_settings, tab.frame)
+                    if shell:
+                        self.assertTrue(tab.scrollbar.winfo_ismapped())
+                    tab.canvas.yview_moveto(1.0)
+                    root.update()
+                    assert_inside(tab.btn_clear_typetree, tab.canvas)
+                    assert_inside(tab.btn_save_settings, tab.frame)
         finally:
             try:
                 root.tk.call("tk", "scaling", original_scaling)

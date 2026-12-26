@@ -180,6 +180,26 @@ class DownloadTabAndPreviewTabTests(unittest.TestCase):
         tab.right_panel.manifest_filter_var.set("^movie2manifest$")
         callbacks["on_filter_scope_changed"].assert_not_called()
 
+        fresh = self._build_download_tab(
+            notebook, entries=entries, callbacks=callbacks, bound_tooltips=bound_tooltips
+        )
+        variables = [
+            getattr(fresh.right_panel, name) for name in (
+                "manifest_filter_var", "bundle_filter_var", "file_filter_var",
+                "except_filter_var", "cdb_export_scope_var", "cdb_local_input_var",
+            )
+        ]
+        self.assertTrue(all(var.trace_info() for var in variables))
+        fresh.frame.destroy()
+        for callback in callbacks.values():
+            callback.reset_mock()
+        for var in variables:
+            self.assertEqual(var.trace_info(), [])
+            var.set("after destroy")
+        for callback in callbacks.values():
+            callback.assert_not_called()
+        fresh.dispose()
+
     def test_preview_tab_batched_population_clear_and_dispose(self) -> None:
         root = _make_root(self)
         notebook = ttk.Notebook(root)

@@ -34,7 +34,9 @@ class SpineTab:
             row=0, column=0, sticky="w", padx=(0, 8), pady=4
         )
         self.unit_var = tk.StringVar(master=self.frame, value="100111")
-        self.unit_var.trace_add("write", lambda *_: self.update_hint())
+        self._disposed = False
+        self._unit_trace_id: str | None = self.unit_var.trace_add("write", lambda *_: self.update_hint())
+        self.frame.bind("<Destroy>", self._on_destroy, add="+")
         ttk.Entry(card, textvariable=self.unit_var, width=20).grid(
             row=0, column=1, sticky="w", pady=4
         )
@@ -74,6 +76,21 @@ class SpineTab:
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
 
         self._warn_invalid = warn_invalid
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self.frame:
+            self.dispose()
+
+    def dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
+        if self._unit_trace_id is not None:
+            try:
+                self.unit_var.trace_remove("write", self._unit_trace_id)
+            except (tk.TclError, ValueError):
+                pass
+            self._unit_trace_id = None
 
     def _submit(self, callback: Callable[[int], None]) -> None:
         uid = self.validate_unit_id()

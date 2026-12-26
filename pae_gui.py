@@ -48,9 +48,9 @@ def main() -> None:
             "The following required Python packages are missing: "
             + ", ".join(missing)
             + "\n\nRun the following command in a terminal:\n"
-            + "    python -m pip install requests Pillow\n\n"
+            + "    python -m pip install requests\n\n"
             + "For .unity3d extraction, Python 3.12 or 3.13 is recommended "
-            + "lalu klik dua kali 'run_gui.bat'."
+            + "then double-click 'run_gui.bat'."
         )
         _show_error_dialog("Missing Dependencies — Kyouka Asset Explorer", msg)
         sys.exit(1)

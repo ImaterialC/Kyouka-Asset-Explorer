@@ -457,6 +457,7 @@ class DownloadTab:
         if self._disposed:
             return
         self._disposed = True
+        self.right_panel.dispose()
         for attr in ("_refresh_after_id", "_scroll_after_id"):
             pending = getattr(self, attr, None)
             if pending is not None:

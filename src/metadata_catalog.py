@@ -3,9 +3,17 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, Iterable, Mapping, Sequence
+from collections.abc import (
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from collections.abc import (
+    Set as AbstractSet,
+)
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar
 
 from .alias_catalog import (
     MAX_ALIAS_EXPANSIONS,
@@ -93,6 +101,7 @@ class MetadataSearchResults(list):
         self.alias_resolution: AliasResolution | None = alias_resolution
 
 
+_UNION_BURST_SKILL_SLOTS = frozenset({"union_burst", "union_burst_evolution", "sp_union_burst"})
 MAX_ALIAS_TABLE_PROBES = 64
 _ALIAS_PRIORITY_TABLES: tuple[str, ...] = (
     "unit_data",
@@ -1301,7 +1310,7 @@ class MetadataCatalog:
         if not id_cols:
             return [], False
 
-        bounded_ids = tuple(int(uid) for uid in unit_ids[:8])
+        bounded_ids = tuple(int(uid) for uid in unit_ids[:MAX_RESOLVED_UNIT_IDS])
         placeholders = ", ".join("?" for _ in bounded_ids)
         where = " OR ".join(
             f"{_quote_identifier(col)} IN ({placeholders})" for col in id_cols
@@ -1431,7 +1440,40 @@ class MetadataCatalog:
             )
         if category == "Unit skills":
             alias_resolution = self.get_alias_catalog().resolve(needle) if needle else None
+            if alias_resolution and not alias_resolution.has_expansion and not alias_resolution.blocked_reason:
+                # Check only one- and two-word feature phrases at either edge.
+                catalog = self.get_alias_catalog()
+                words = needle.split()
+                for size in (1, 2):
+                    if len(words) <= size:
+                        break
+                    for feature, who in ((words[:size], words[size:]), (words[-size:], words[:-size])):
+                        phrase = " ".join(feature)
+                        if not catalog.is_feature_phrase(phrase):
+                            continue
+                        if catalog.resolve(phrase).matched_feature_key != "union_burst":
+                            continue
+                        character = catalog.resolve_character_only(" ".join(who))
+                        if character.resolved_unit_ids:
+                            alias_resolution = replace(
+                                character, original_query=needle, matched_feature_key="union_burst",
+                                summary_note=f"{character.summary_note} (Union Burst)",
+                            )
+                            break
+                    if alias_resolution.matched_feature_key:
+                        break
             self.last_alias_resolution = alias_resolution
+            if alias_resolution and alias_resolution.matched_feature_key == "union_burst":
+                hits = self._search_unit_skills(
+                    "", skill_level=skill_level, limit=active_limit,
+                    unit_ids=alias_resolution.resolved_unit_ids,
+                    allowed_slots=_UNION_BURST_SKILL_SLOTS,
+                )
+                note = alias_resolution.summary_note or needle
+                return MetadataSearchResults(
+                    (replace(hit, derived={**hit.derived, "Matched via alias": note}) for hit in hits),
+                    alias_resolution=alias_resolution,
+                )
             results = self._search_unit_skills(
                 needle,
                 skill_level=skill_level,
@@ -1740,6 +1782,7 @@ class MetadataCatalog:
         skill_level: int,
         limit: int,
         unit_ids: Sequence[int] = (),
+        allowed_slots: AbstractSet[str] | None = None,
     ) -> list[MetadataSearchResult]:
         """Resolve Unit -> skill slot -> skill_data -> skill_action relationships."""
         try:
@@ -1783,7 +1826,20 @@ class MetadataCatalog:
             uid for uid in (int(x) for x in unit_ids) if uid > 0
         )[:MAX_RESOLVED_UNIT_IDS]
 
-        if bounded_unit_ids:
+        if allowed_slots is not None and not query and not bounded_unit_ids:
+            predicates = [
+                f"{_quote_identifier(col['name'])} > 0"
+                for col in self._columns("unit_skill_data", tables)
+                if col["name"] in allowed_slots
+            ]
+            if not predicates:
+                return []
+            unit_skill_rows = fetch_rows("unit_skill_data", " OR ".join(predicates), row_limit=limit)
+            direct_unit_ids = {int(row["unit_id"]) for row in unit_skill_rows if row.get("unit_id") is not None}
+            unit_rows = []
+            matching_skill_rows = []
+            matched_skill_ids = set()
+        elif bounded_unit_ids:
             placeholders = ", ".join("?" for _ in bounded_unit_ids)
             unit_rows = fetch_rows(
                 "unit_data",
@@ -1913,6 +1969,8 @@ class MetadataCatalog:
             if unit_id is None:
                 continue
             for slot, value in mapping.items():
+                if allowed_slots is not None and slot not in allowed_slots:
+                    continue
                 if slot == "unit_id" or not re.fullmatch(
                     r"(?:union_burst|sp_union_burst|main_skill_\d+|ex_skill_\d+|"
                     r"sp_skill_\d+|main_skill_evolution_\d+|ex_skill_evolution_\d+|"
@@ -1933,7 +1991,7 @@ class MetadataCatalog:
         # Keep matching direct skill rows even if this release does not expose
         # unit_skill_data mappings for a particular skill.
         known_slot_ids = {skill_id for _mapping, _slot, skill_id in matched_slots}
-        for skill_row in matching_skill_rows:
+        for skill_row in matching_skill_rows if allowed_slots is None else ():
             skill_id_value = skill_row.get("skill_id")
             if skill_id_value is None:
                 continue

@@ -1010,14 +1010,21 @@ class IntentResolver:
         mdb: MDB | None = None,
         event_aliases_path: Path | str | None = DEFAULT_EVENT_ALIASES_PATH,
     ) -> None:
+        self._sqlite_path = Path(sqlite_path).expanduser() if sqlite_path is not None else None
+        self._warnings: list[str] = []
+        if alias_catalog is None and self._sqlite_path is not None:
+            try:
+                if self._sqlite_path.is_file():
+                    alias_catalog = AliasCatalog.from_sqlite(self._sqlite_path)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self._warnings.append(f"Cannot load unit aliases: {exc}")
         self._catalog = alias_catalog if alias_catalog is not None else AliasCatalog()
-        self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
         self._mdb = mdb
         self._event_aliases_path = (
             Path(event_aliases_path) if event_aliases_path is not None else None
         )
         self._db_cache = _LazyMasterDbCache(sqlite_path=self._sqlite_path, mdb=self._mdb)
-        self._warnings: list[str] = list(getattr(self._catalog, "warnings", ()))
+        self._warnings.extend(getattr(self._catalog, "warnings", ()))
         self._variant_en_map = _build_variant_reverse_map(self._catalog)
 
         # Packaged + user event aliases (user entries take precedence and force Candidate provenance).
@@ -1374,6 +1381,8 @@ class IntentResolver:
             if sources
             else ()
         )
+        if collision_codename_prefixes and not events:
+            ev_notes = ("filename prefix heuristic",)
         return DerivedCdnPatterns(
             event_story_group_ids=frozenset(story_groups),
             event_story_ids=frozenset(story_ids),
@@ -1567,8 +1576,13 @@ class IntentResolver:
                     matched_events,
                     collision_codename_prefixes=codename_prefixes,
                 )
+                origin = (
+                    f"Resolved '{who_part}' as Event / Side Story codename"
+                    if matched_events
+                    else f"Matched filename candidates for '{who_part}' (no Event Registry entry)"
+                )
                 note = (
-                    f"Resolved '{who_part}' as Event / Side Story codename; "
+                    f"{origin}; "
                     "pick a character chip (e.g. Unit / Icon, UB / Char, CG / Still) for the character."
                 )
                 return IntentResolution(
@@ -1611,6 +1625,7 @@ class IntentResolver:
                 variant_override_all=variant_override_all,
                 collision_kind="char_vs_event",
                 collision_bare_dual=(not char_wins),
+                character_plus_event_conflict=effective_facet == "event",
             )
 
         # Event-scoped query or curated Event Registry alias lookup
@@ -1914,6 +1929,8 @@ class IntentResolver:
                     f"No playable unit IDs (100100-199999) found for '{who_part}'; "
                     "character asset patterns are unavailable for non-playable units."
                 )
+            elif self._db_cache.db_available:
+                db_notice = f"No playable unit IDs found for '{who_part}' in the active Master DB."
             else:
                 db_notice = (
                     f"Master DB not loaded: playable unit IDs for '{who_part}' are unavailable; "

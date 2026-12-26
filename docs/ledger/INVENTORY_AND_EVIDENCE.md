@@ -119,3 +119,11 @@ The report enables **Download & Inspect Selected Bundle** only for an uninspecte
 5. reruns cross-reference for the same Master DB record.
 
 Sound/movie candidates and rows already having exact text evidence are not eligible for this Unity object inspection action. It must not download the full candidate list.
+
+---
+
+## Explorer intent precision and search evidence (1.0.147)
+
+- **G-07 on alias/glossary fallback (A-04):** `CdnExplorerTree` keeps `.cdb` and `.cdb.sig` excluded whenever alias, glossary, or intent-fallback selections resolve targets, matching the chip/facet exclusion contract; plain literal queries such as `0003` on the `All` facet still surface `a/masterdata_master_0003.cdb` intentionally.
+- **Intent provenance and slot precision (A-14):** `IntentResolver(sqlite_path=...)` lazily loads the default `AliasCatalog` from the supplied read-only DB without emitting a spurious "Master DB not loaded" notice, records catalog load warnings separately, and labels every DB/event link **Candidate**; filename-prefix-only event matches are disclosed as `filename prefix heuristic` evidence rather than Registry entries. `character_plus_event_conflict` is set when a character query also hits the Event facet (`6* hatsune` + Event chip). `alias_catalog` reports `matched_feature_key` for honest candidate provenance, and `MetadataCatalog` Union Burst searches (`ub`, `union burst`, `unionburst`, `cut-in`) return only `union_burst`, `union_burst_evolution`, and `sp_union_burst` slots with zero `main_skill_*` leakage.
+- **Unit-ID probe parity (A-23):** `MetadataCatalog._query_table_for_unit_ids` truncates resolved unit IDs at `MAX_RESOLVED_UNIT_IDS` (12), the same bound the alias expansion path already enforced, instead of a hard-coded 8.

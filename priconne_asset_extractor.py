@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> None:
     # Explicit GUI flag or zero arguments -> launch Desktop GUI with CLI fallback
     if not args or ("--gui" in args and "--update-master-db" not in args):
         try:
+            import tkinter as tk
+
             from src.gui import launch_gui
 
             launch_gui()
@@ -91,6 +93,14 @@ def main(argv: list[str] | None = None) -> None:
             if "--gui" in args:
                 print(f"[ERROR] Unable to open the GUI: {exc}", file=sys.stderr)
                 sys.exit(1)
+            if not isinstance(exc, ImportError) and not (
+                isinstance(exc, (tk.TclError, RuntimeError))
+                and any(marker in str(exc).casefold() for marker in (
+                    "no display", "couldn't connect to display", "cannot open display",
+                    "display name", "missing display", "headless", "init.tcl", "tk.tcl",
+                ))
+            ):
+                raise
             print(
                 f"[INFO] GUI is unavailable ({exc}). Falling back to the interactive CLI...\n"
             )

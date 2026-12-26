@@ -2544,11 +2544,6 @@ class CdnExplorerTree:
         rarity_hint = intent.rarity_hint if intent is not None else None
         patterns = intent.patterns if intent is not None else DerivedCdnPatterns()
 
-        # G-07 strict CDB exclusion whenever any facet chip or variant selection is active.
-        exclude_cdb_unconditionally = (
-            active_facet != "all" or selected_variant_ids is not None
-        )
-
         cdn_prefixes: tuple[str, ...] = ()
         if resolution is not None and not resolution.blocked_reason:
             cdn_prefixes = tuple(
@@ -2564,6 +2559,13 @@ class CdnExplorerTree:
                 cleaned, alias_resolution=resolution
             )
 
+        # Only plain All-facet literals may inspect raw CDB names.
+        exclude_cdb_unconditionally = (
+            active_facet != "all"
+            or selected_variant_ids is not None
+            or (resolution is not None and resolution.has_expansion)
+            or bool(glossary_tokens)
+        )
         cdb_set = self._cdb_leaf_ids
         matched_leaves: set[str] = set()
 
@@ -2624,6 +2626,7 @@ class CdnExplorerTree:
             # hatsune/shiori Rule 1 explicitly disambiguated to character-only.
             allow_literal_or = (
                 bool(kw)
+                and not re.fullmatch(r"[a-z]{2,3}", kw)
                 and selected_variant_ids is None
                 and not (
                     intent.collision_kind == "char_vs_event"

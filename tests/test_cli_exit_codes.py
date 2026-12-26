@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import unittest
 from argparse import Namespace
+from pathlib import Path
 from unittest.mock import patch
 
 from src.cli import _run_noninteractive, _summary_exit_code
-from src.config import RuntimeSettings
+from src.config import MAX_DOWNLOAD_WORKERS, RuntimeSettings
 from src.dataminer import DatamineSummary
 
 
@@ -31,6 +32,35 @@ class CliExitCodeTests(unittest.TestCase):
             except_filter="",
             literal=False,
         )
+
+    def test_worker_bounds_and_omission(self):
+        for workers, expected in ((0, 1), (-1, 1), (99, MAX_DOWNLOAD_WORKERS), (None, 5)):
+            args = self._args(retry=False)
+            args.workers = workers
+            settings = RuntimeSettings(max_workers=5)
+            with patch("src.cli.Dataminer") as miner, patch("src.cli._print_summary"):
+                miner.return_value.datamine.return_value = DatamineSummary()
+                self.assertEqual(_run_noninteractive(args, settings), 0)
+            self.assertEqual(settings.max_workers, expected)
+
+    def test_gui_launcher_hint_and_fallback(self):
+        import priconne_asset_extractor as launcher
+
+        source = Path("pae_gui.py").read_text(encoding="utf-8")
+        self.assertNotIn("lalu klik", source)
+        self.assertIn("then double-click", source)
+        self.assertNotIn("install requests Pillow", source)
+        with patch("src.gui.launch_gui") as launch, patch("src.cli.run_interactive") as cli:
+            launch.side_effect = RuntimeError("no display name")
+            launcher.main([])
+            cli.assert_called_once_with()
+            launch.side_effect = RuntimeError("widget failure")
+            with self.assertRaisesRegex(RuntimeError, "widget failure"):
+                launcher.main([])
+            with self.assertRaises(SystemExit) as exit_code:
+                launcher.main(["--gui"])
+            self.assertEqual(exit_code.exception.code, 1)
+            cli.assert_called_once_with()
 
     def test_summary_exit_code_covers_success_failures_and_cancellation(self) -> None:
         cases = (

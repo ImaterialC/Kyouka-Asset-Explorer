@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 import weakref
 import webbrowser
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -58,7 +59,6 @@ from .config import (
     MAX_DOWNLOAD_WORKERS,
     RuntimeSettings,
     available_cpu_count,
-    get_master_db_path,
     SETTINGS_PATH,
     normalize_image_format,
     runtime_state_path,
@@ -138,7 +138,7 @@ from .ui.preview_tab import PreviewTab, clear_preview_tree, populate_preview_row
 from .ui.settings_tab import SettingsTab, apply_master_db_custom_url_state
 from .ui.spine_tab import SpineTab
 from .ui.local_converter_tab import LocalConvertRequest, LocalConverterTab
-from .ui.palette import COLORS, DANGER_TOOLTIP_COLORS, is_danger_tooltip
+from .ui.palette import COLORS, DANGER_TOOLTIP_COLORS, is_danger_tooltip  # noqa: F401
 from .ui.quick_guide_dialog import (
     QUICK_GUIDE_SECTIONS as QUICK_GUIDE_SECTIONS,  # noqa: PLC0414
     show_quick_guide,
@@ -510,6 +510,48 @@ class _StartupProbe:
             control.put(("startup_probe", self))
 
 
+CLOSE_DRAIN_TIMEOUT_SECONDS = 15.0
+
+
+def _compute_clamped_window_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int]:
+    if screen_w <= 0 or screen_h <= 0:
+        return 1180, 820, 980, 680
+    width = max(320, screen_w - 40)
+    height = max(240, screen_h - 80)
+    return min(1180, width), min(820, height), min(980, width), min(680, height)
+
+
+def _bind_inventory_filter(
+    win: tk.Toplevel, tree: ttk.Treeview, variable: tk.StringVar, refill: Callable[[], None]
+) -> Callable[[], None]:
+    def refresh(*_args: Any) -> None:
+        try:
+            if tree.winfo_exists():
+                refill()
+        except tk.TclError:
+            return
+
+    token = variable.trace_add("write", refresh)
+
+    def cleanup(event: tk.Event | None = None) -> None:
+        nonlocal token
+        if not token or (event is not None and event.widget is not win):
+            return
+        try:
+            variable.trace_remove("write", token)
+        except (tk.TclError, ValueError):
+            pass
+        token = ""
+
+    def close() -> None:
+        cleanup()
+        win.destroy()
+
+    win.bind("<Destroy>", cleanup, add="+")
+    refresh()
+    return close
+
+
 class KyoukaAssetExplorerApp:
     """Main Tkinter desktop application for Kyouka Asset Explorer Beta."""
 
@@ -517,8 +559,11 @@ class KyoukaAssetExplorerApp:
         self.root = root
         self.root.title(f"Kyouka Asset Explorer Beta · v{__version__}")
         apply_window_icon(self.root)
-        self.root.geometry("1180x820")
-        self.root.minsize(980, 680)
+        width, height, min_w, min_h = _compute_clamped_window_geometry(
+            root.winfo_screenwidth(), root.winfo_screenheight()
+        )
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min_w, min_h)
         self.root.configure(bg=COLORS["bg"])
 
         self.settings: RuntimeSettings = RuntimeSettings.load()
@@ -532,6 +577,7 @@ class KyoukaAssetExplorerApp:
         # Completion, failure, and version events are control signals; unlike
         # progress/log updates, they must never be evicted by queue backpressure.
         self._ui_control_queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+        self._ui_drop_lock = threading.Lock()
         self._dropped_ui_events = 0
         self._cancel_event = RunCancellation()
         self._worker_thread: threading.Thread | None = None
@@ -910,11 +956,13 @@ class KyoukaAssetExplorerApp:
             except (tk.TclError, AttributeError):
                 continue
 
+    _busy_locked_options_entries = ("Edit User Aliases (user_aliases.json)...", "Reload Aliases")
+
     def _build_menubar(self) -> None:
         menubar = tk.Menu(self.root)
         options_menu = tk.Menu(menubar, tearoff=False)
         options_menu.add_command(
-            label="Edit User Aliases (user_aliases.json)...",
+            label=self._busy_locked_options_entries[0],
             command=self._edit_user_aliases,
         )
         options_menu.add_command(
@@ -923,7 +971,7 @@ class KyoukaAssetExplorerApp:
         )
         options_menu.add_separator()
         options_menu.add_command(
-            label="Reload Aliases",
+            label=self._busy_locked_options_entries[1],
             command=self._reload_aliases,
         )
         options_menu.add_separator()
@@ -989,6 +1037,8 @@ class KyoukaAssetExplorerApp:
 
     def _edit_user_aliases(self) -> None:
         """Ensure a valid template exists if missing (never overwriting corrupt JSON), then open it."""
+        if getattr(self, "_busy", False):
+            return
         try:
             target, created, warning = ensure_user_aliases_template()
         except TimeoutError as exc:
@@ -1035,6 +1085,8 @@ class KyoukaAssetExplorerApp:
 
     def _reload_aliases(self) -> None:
         """Clear cached AliasCatalog & IntentResolver instances, reload user_aliases.json, and refresh Glossary, Explorer, and Metadata."""
+        if getattr(self, "_busy", False):
+            return
         MetadataCatalog.clear_japanese_text_cache()
         self._invalidate_explorer_alias_cache()
         catalog = AliasCatalog()
@@ -4179,7 +4231,7 @@ class KyoukaAssetExplorerApp:
         win.columnconfigure(0, weight=1)
         win.rowconfigure(1, weight=1)
 
-        filter_var = tk.StringVar()
+        filter_var = tk.StringVar(master=win)
         top = ttk.Frame(win, style="Card.TFrame", padding=8)
         top.grid(row=0, column=0, sticky="ew", padx=12, pady=12)
         top.columnconfigure(1, weight=1)
@@ -4223,9 +4275,8 @@ class KyoukaAssetExplorerApp:
                     ),
                 )
 
-        filter_var.trace_add("write", _refill)
-        _refill()
-        ttk.Button(win, text="Close", command=win.destroy).grid(
+        close = _bind_inventory_filter(win, tree, filter_var, _refill)
+        ttk.Button(win, text="Close", command=close).grid(
             row=2, column=0, sticky="e", padx=12, pady=(0, 12)
         )
 
@@ -4271,7 +4322,7 @@ class KyoukaAssetExplorerApp:
             justify="left",
         ).grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
 
-        filter_var = tk.StringVar()
+        filter_var = tk.StringVar(master=win)
         top = ttk.Frame(win, style="Card.TFrame", padding=8)
         top.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
         top.columnconfigure(1, weight=1)
@@ -4327,9 +4378,8 @@ class KyoukaAssetExplorerApp:
                     ),
                 )
 
-        filter_var.trace_add("write", _refill)
-        _refill()
-        ttk.Button(win, text="Close", command=win.destroy).grid(
+        close = _bind_inventory_filter(win, tree, filter_var, _refill)
+        ttk.Button(win, text="Close", command=close).grid(
             row=3, column=0, sticky="e", padx=12, pady=(0, 12)
         )
 
@@ -6276,6 +6326,19 @@ class KyoukaAssetExplorerApp:
     def _set_busy(self, busy: bool) -> None:
         """Lock state-changing controls while keeping workspace navigation readable."""
         self._busy = busy
+        menu = getattr(self, "options_menu", None)
+        saved = getattr(self, "_saved_options_menu_states", {})
+        if menu is not None:
+            for label in self._busy_locked_options_entries:
+                try:
+                    if busy and label not in saved:
+                        saved[label] = menu.entrycget(label, "state")
+                        menu.entryconfigure(label, state="disabled")
+                    elif not busy and label in saved:
+                        menu.entryconfigure(label, state=saved.pop(label))
+                except (tk.TclError, AttributeError):
+                    continue
+        self._saved_options_menu_states = saved if busy else {}
         protected = {
             id(getattr(self, "btn_cancel", None)),
             id(getattr(self, "btn_minimize_tray", None)),
@@ -6486,6 +6549,13 @@ class KyoukaAssetExplorerApp:
         except Exception as exc:
             self._handle_ui_event("error", (on_error, exc))
 
+    # Shared fallback for lightweight instances constructed without __init__.
+    _ui_drop_lock = threading.Lock()
+
+    def _record_ui_drop(self) -> None:
+        with self._ui_drop_lock:
+            self._dropped_ui_events = getattr(self, "_dropped_ui_events", 0) + 1
+
     def _queue_ui_event(self, kind: str, payload: Any) -> None:
         """Queue UI activity with bounded loss, while preserving control signals."""
         event = (kind, payload)
@@ -6500,11 +6570,11 @@ class KyoukaAssetExplorerApp:
             except queue.Full:
                 try:
                     self._ui_queue.get_nowait()
-                    self._dropped_ui_events += 1
+                    self._record_ui_drop()
                 except queue.Empty:
                     continue
         # A producer racing the UI thread should not block a download/converter.
-        self._dropped_ui_events += 1
+        self._record_ui_drop()
 
     def _handle_ui_event(self, kind: str, payload: Any) -> None:
         """Apply one queued UI event on the Tk thread."""
@@ -6770,9 +6840,12 @@ class KyoukaAssetExplorerApp:
                     except Exception:
                         pass
 
-            if self._dropped_ui_events and self._ui_queue.empty():
-                dropped = self._dropped_ui_events
-                self._dropped_ui_events = 0
+            dropped = 0
+            if self._ui_queue.empty():
+                with self._ui_drop_lock:
+                    dropped = getattr(self, "_dropped_ui_events", 0)
+                    self._dropped_ui_events = 0
+            if dropped:
                 self._append_log(
                     "warn",
                     f"[GUI] {dropped:,} stale UI update(s) were discarded to keep the activity queue bounded.",
@@ -6868,6 +6941,8 @@ class KyoukaAssetExplorerApp:
         self.version_status_var.set("(Checking...)")
         probe = _StartupProbe(self._version_generation, Config.host, version_finder._issue_sequence(Config.host))
         if not version_finder._AUTOMATIC_SLOT.acquire(blocking=False):
+            # Retry on the next idle adoption, without spinning while slots are occupied.
+            self._refresh_requested = True
             self._version_failed("Another check is running")
             return
         self._automatic_probe = probe
@@ -8428,12 +8503,6 @@ class KyoukaAssetExplorerApp:
             footer.set_paused(False)
         self._consume_pending_completion_dialog()
 
-    def _set_preview_text(self, text: str) -> None:
-        self.preview_text.configure(state="normal")
-        self.preview_text.delete("1.0", "end")
-        self.preview_text.insert("1.0", text)
-        self.preview_text.configure(state="disabled")
-
     def _append_log(self, level: str, message: str) -> None:
         self._log_tab_ui.append(level, message)
 
@@ -8454,7 +8523,12 @@ class KyoukaAssetExplorerApp:
             self._append_log("success", f"Log saved to {dest}")
 
     def _on_close(self, *, force_quit: bool = False) -> None:
-        if getattr(self, "_close_when_idle", False) and not force_quit:
+        if getattr(self, "_close_when_idle", False):
+            if force_quit or messagebox.askyesno(
+                "Force Exit", "A background task is still shutting down. Force-close Kyouka now?",
+                parent=self.root,
+            ):
+                self._finish_close()
             return
         busy = bool(getattr(self, "_busy", False))
         minimize_on_close = bool(
@@ -8494,11 +8568,10 @@ class KyoukaAssetExplorerApp:
         self._in_tray = False
 
         if action == CLOSE_ACTION_CANCEL_AND_EXIT:
-            if getattr(self, "_close_when_idle", False):
-                return
             # Keep Tk alive while the worker observes cancellation, terminates
             # any converter process tree, and flushes its final queue state.
             self._close_when_idle = True
+            self._close_wait_started_at = time.monotonic()
             self._request_cancel()
             self._wait_for_cancelled_task_before_close()
             return
@@ -8512,19 +8585,32 @@ class KyoukaAssetExplorerApp:
             self._completion_dialog = None
         self.root.destroy()
 
+    def _finish_close(self) -> None:
+        if not self._close_when_idle:
+            return
+        self._close_when_idle = False
+        tray = getattr(self, "_tray_controller", None)
+        if tray is not None:
+            tray.stop()
+        self.root.destroy()
+
     def _wait_for_cancelled_task_before_close(self) -> None:
-        """Destroy the window only after the cancelled background task has drained."""
+        """Allow bounded time for cancellation and final UI events."""
         try:
             if not self.root.winfo_exists():
                 return
         except tk.TclError:
             return
 
-        if not self._busy:
-            tray = getattr(self, "_tray_controller", None)
-            if tray is not None:
-                tray.stop()
-            self.root.destroy()
+        worker = getattr(self, "_worker_thread", None)
+        if not self._busy and not (worker is not None and worker.is_alive()):
+            self._finish_close()
+            return
+        if time.monotonic() - self._close_wait_started_at >= CLOSE_DRAIN_TIMEOUT_SECONDS:
+            try:
+                self._append_log("warn", "Background worker did not stop within drain timeout; forcing exit.")
+            finally:
+                self._finish_close()
             return
 
         try:
