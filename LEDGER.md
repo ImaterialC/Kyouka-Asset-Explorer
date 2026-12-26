@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.0.146
+**Ledger revision:** 1.0.147
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
 
@@ -24,6 +24,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.0.147 — Explorer search, GUI lifecycle, and CLI polish hardening.** Explorer alias/glossary fallback keeps `.cdb`/`.sig` excluded (G-07); intent resolution reports honest Candidate provenance, Union Burst queries stay in UB slots only, and unit-ID probes honor `MAX_RESOLVED_UNIT_IDS`; the Options menu locks alias actions while busy, the Settings tab scrolls responsively with pinned Save/Reset, Tk `StringVar` traces detach on view destroy, cancel-and-exit drains within a bounded deadline with a `force_quit` escape hatch, and `--workers 0` clamps to `1`. See [Delta and GUI](docs/ledger/DELTA_AND_GUI.md) and [Inventory and evidence](docs/ledger/INVENTORY_AND_EVIDENCE.md).
 
 **1.0.146 — Unity/G-07, parser, CYSP, and CDB safety.** Local Unity entry points reject forbidden extensions and container magic before UnityPy; Story and JSON traversal budgets stop before excess decoding; CYSP reads enforce containment and byte/count limits; SQLite validation and staged promotion bind file identity and digest. See [Unity pipeline](docs/ledger/UNITY_PIPELINE.md) and [Master DB](docs/ledger/MASTER_DB.md).
 

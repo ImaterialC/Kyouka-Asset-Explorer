@@ -276,6 +276,37 @@ class IntentResolverTests(unittest.TestCase):
             bs_only = {tree.get_node(l).target.raw_path for l in tree.filter_tree("", intent_resolver=resolver, facet_filter="bond_story").visible_leaf_ids}
             self.assertEqual(bs_only, {"a/storydata_1036001.unity3d", "a/storydata_1036012.unity3d", "v/t/vo_adv_1036001.acb"})
 
+    def test_sqlite_catalog_and_event_prefix_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "master.db"
+            _create_synthetic_master_db(db_path)
+            resolver = IntentResolver(sqlite_path=db_path, event_aliases_path=None)
+            character = resolver.resolve_intent("kyouka")
+            self.assertIn(103601, character.active_variant_ids)
+            self.assertNotIn("Master DB not loaded", character.db_notice)
+            # Provide unit aliases without loading the fixture's event tables.
+            resolver = IntentResolver(
+                alias_catalog=AliasCatalog.from_sqlite(db_path, user_path=Path(tmp) / "aliases.json"),
+                event_aliases_path=None,
+            )
+            tree = cet.CdnExplorerTree.from_targets(_rich_cdn_targets())
+            for name in ("hatsune", "shiori"):
+                result = tree.filter_tree(f"{name} event", intent_resolver=resolver)
+                self.assertTrue(result.visible_leaf_ids)
+                intent = result.intent_resolution
+                self.assertFalse(intent.matched_events)
+                self.assertIn("filename prefix", intent.candidate_evidence_label)
+                self.assertIn("[Candidate", result.alias_banner_text)
+                self.assertIn("no Event Registry entry", intent.summary_note)
+                self.assertNotIn("Resolved '", result.alias_banner_text)
+            for query, ids in (("6* hatsune", None), ("hatsune", frozenset({101001}))):
+                result = tree.filter_tree(
+                    query, intent_resolver=resolver, facet_filter="event", selected_variant_ids=ids,
+                )
+                self.assertTrue(result.intent_resolution.is_character_plus_event_conflict)
+                self.assertFalse(result.visible_leaf_ids)
+                self.assertIn("Event chip", result.alias_banner_text)
+
     def test_hatsune_shiori_collision_and_variant_chip_disambiguation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "master.db"

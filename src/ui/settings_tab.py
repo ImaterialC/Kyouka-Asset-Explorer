@@ -12,6 +12,9 @@ from collections.abc import Callable, Sequence
 from tkinter import ttk
 from typing import Any
 
+from .palette import COLORS
+from .scroll_helper import attach_subtree_mousewheel
+
 
 def apply_master_db_custom_url_state(entry: Any, source_label: str) -> None:
     """Enable the custom HTTPS URL entry only when ``Custom URL`` is selected."""
@@ -52,11 +55,25 @@ class SettingsTab:
 
         self.frame = ttk.Frame(parent, padding=(8, 6))
         self.frame.columnconfigure(0, weight=1)
-        self.frame.columnconfigure(1, weight=1)
+        self.frame.rowconfigure(0, weight=1)
+        self._disposed = False
+        self._scroll_after_id: str | None = None
+        self._two_columns: bool | None = None
+        self.canvas = tk.Canvas(
+            self.frame, background=COLORS["bg"], highlightthickness=0, borderwidth=0,
+            width=1, height=1,
+        )
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar = ttk.Scrollbar(self.frame, orient="vertical", command=self.canvas.yview)
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.content = ttk.Frame(self.canvas)
+        self.content.columnconfigure(0, weight=1)
+        self._content_window = self.canvas.create_window((0, 0), window=self.content, anchor="nw")
 
         # Left: Paths & Stability
         left = ttk.LabelFrame(
-            self.frame, text="Output Folder, External Tools & Stability", padding=(8, 6)
+            self.content, text="Output Folder, External Tools & Stability", padding=(8, 6)
         )
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         left.columnconfigure(1, weight=1)
@@ -255,7 +272,7 @@ class SettingsTab:
 
         # Right: Default Conversion & Save
         right = ttk.LabelFrame(
-            self.frame, text="Default Conversion & Format", padding=(8, 6)
+            self.content, text="Default Conversion & Format", padding=(8, 6)
         )
         right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(1, weight=1)
@@ -419,7 +436,7 @@ class SettingsTab:
         self.btn_clear_typetree.grid(row=0, column=2, sticky="w")
 
         btn_save_row = ttk.Frame(self.frame, style="Card.TFrame", padding=(6, 4))
-        btn_save_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        btn_save_row.grid(row=1, column=0, sticky="ew", pady=(4, 0))
         self.btn_save_settings = ttk.Button(
             btn_save_row,
             text="Save Settings to kyouka_config.json",
@@ -543,7 +560,37 @@ class SettingsTab:
             ]
         )
         self.widgets: list[tk.Misc] = settings_widgets
+        self._left, self._right = left, right
+        self.scroll_controller = attach_subtree_mousewheel(self.canvas, self.content)
+        self.canvas.bind("<Configure>", self._schedule_layout, add="+")
+        self.content.bind("<Configure>", self._schedule_layout, add="+")
         self.frame.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _schedule_layout(self, _event: tk.Event) -> None:
+        if not self._disposed and self._scroll_after_id is None:
+            self._scroll_after_id = self.frame.after_idle(self._sync_layout)
+
+    def _sync_layout(self) -> None:
+        self._scroll_after_id = None
+        width = self.canvas.winfo_width()
+        self.canvas.itemconfigure(self._content_window, width=width)
+        needed = self._left.winfo_reqwidth() + self._right.winfo_reqwidth() + 18
+        two_columns = width >= max(860, needed)
+        if two_columns != self._two_columns:
+            self._two_columns = two_columns
+            self.content.columnconfigure(1, weight=int(two_columns))
+            self._left.grid_configure(
+                padx=(0, 6) if two_columns else 0, pady=0 if two_columns else (0, 6)
+            )
+            self._right.grid_configure(row=0 if two_columns else 1, column=int(two_columns))
+
+        height = self.content.winfo_reqheight()
+        self.canvas.configure(scrollregion=(0, 0, width, height))
+        if height > self.canvas.winfo_height() + 2:
+            self.scrollbar.grid()
+        else:
+            self.scrollbar.grid_remove()
+            self.canvas.yview_moveto(0.0)
 
     def _on_destroy(self, event: Any) -> None:
         if getattr(event, "widget", None) is self.frame:
@@ -556,7 +603,17 @@ class SettingsTab:
         )
 
     def dispose(self) -> None:
-        """Detach codec path variable traces cleanly."""
+        """Release pending layout work, mousewheel bindings and codec traces."""
+        if self._disposed:
+            return
+        self._disposed = True
+        if self._scroll_after_id is not None:
+            try:
+                self.frame.after_cancel(self._scroll_after_id)
+            except tk.TclError:
+                pass
+            self._scroll_after_id = None
+        self.scroll_controller.cleanup()
         if self._vgm_trace_id is not None:
             try:
                 self.set_vgm_path.trace_remove("write", self._vgm_trace_id)

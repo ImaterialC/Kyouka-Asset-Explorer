@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import Any, Callable, Mapping, Sequence
@@ -264,6 +264,24 @@ class DownloadRightPanelWidgets:
     delta_baseline_status_label: ttk.Label | None = None
     delta_options_hint_label: ttk.Label | None = None
     _last_wrap_width: int | None = None
+
+    _trace_bindings: list[tuple[tk.Variable, str]] = field(default_factory=list, init=False)
+    _disposed: bool = field(default=False, init=False)
+
+    def _watch(self, var: tk.Variable, callback: Callable[[], None]) -> None:
+        token = var.trace_add("write", lambda *_: callback())
+        self._trace_bindings.append((var, token))
+
+    def dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
+        for var, token in self._trace_bindings:
+            try:
+                var.trace_remove("write", token)
+            except (tk.TclError, ValueError):
+                pass
+        self._trace_bindings.clear()
 
     def set_advanced_expanded(self, expanded: bool) -> None:
         self.btn_advanced_toggle.configure(text=("▾" if expanded else "▸") + " Advanced Filters")
@@ -1295,7 +1313,6 @@ def build_download_right_panel(
     ):
         bind_tooltip(lbl_widget, lambda _event, value=filter_help[lbl_text]: value)
         bind_tooltip(entry_widget, lambda _event, value=filter_help[lbl_text]: value)
-        var.trace_add("write", lambda *_: on_manual_filter_edit())
 
     filter_scope_label = ttk.Label(filter_box, textvariable=filter_scope_var, style="Muted.TLabel")
     filter_scope_label.grid(row=5, column=0, columnspan=2, sticky="w")
@@ -1314,7 +1331,6 @@ def build_download_right_panel(
             "Matching is case-insensitive. This is a filename exclusion, not a content/object-type filter."
         ),
     )
-    except_filter_var.trace_add("write", lambda *_: (on_except_filter_edit or on_validate_filters)())
 
     content_box = ttk.LabelFrame(parent, text="Filter by Bundle Content", padding=(6, 4))
     content_box.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -1643,13 +1659,13 @@ def build_download_right_panel(
         "<<ComboboxSelected>>",
         lambda _event: widgets.sync_cdb_option_states(),
     )
-    cdb_export_scope_var.trace_add(
-        "write",
-        lambda *_args: widgets.sync_cdb_option_states(),
-    )
-    cdb_local_input_var.trace_add(
-        "write",
-        lambda *_args: widgets.update_cdb_default_path_hints(widgets._cdb_default_output_dir),
+    for var in (manifest_filter_var, bundle_filter_var, file_filter_var):
+        widgets._watch(var, on_manual_filter_edit)
+    widgets._watch(except_filter_var, on_except_filter_edit or on_validate_filters)
+    widgets._watch(cdb_export_scope_var, widgets.sync_cdb_option_states)
+    widgets._watch(
+        cdb_local_input_var,
+        lambda: widgets.update_cdb_default_path_hints(widgets._cdb_default_output_dir),
     )
     widgets.sync_cdb_option_states()
     widgets._wrap_action_rows(480)

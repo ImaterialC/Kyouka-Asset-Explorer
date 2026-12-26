@@ -37,6 +37,16 @@ class SpineTests(unittest.TestCase):
         next(w for w in self.widgets if isinstance(w, ttk.Button)
              and w.cget("text").startswith(caption)).invoke()
 
+    def test_destroy_releases_unit_trace(self):
+        tab = self.app._spine_tab_ui
+        self.assertTrue(tab.unit_var.trace_info())
+        tab.update_hint = Mock()
+        tab.frame.destroy()
+        self.assertEqual(tab.unit_var.trace_info(), [])
+        tab.unit_var.set("101001")
+        tab.update_hint.assert_not_called()
+        tab.dispose()
+
     def test_dispatch(self):
         app = self.app
         entry = next(w for w in self.widgets if isinstance(w, ttk.Entry))

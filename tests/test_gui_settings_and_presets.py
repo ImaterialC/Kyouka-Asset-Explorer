@@ -4,6 +4,7 @@ from __future__ import annotations
 import queue
 import tempfile
 import threading
+import tkinter as tk
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,19 +12,20 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import src.config as config_module
+from src.cli import PRESETS
 from src.config import RuntimeSettings
 from src.dataminer import DatamineSummary
 from src.delta_update import ManifestTarget
-from src.cli import PRESETS
 from src.gui import (
-    KyoukaAssetExplorerApp,
     COLORS,
     DANGER_TOOLTIP_COLORS,
     HoverTooltip,
-    is_danger_tooltip,
-    _preview_display_rows,
+    KyoukaAssetExplorerApp,
+    _compute_clamped_window_geometry,
     _delta_review_page_indices,
+    _preview_display_rows,
     describe_filter_scope,
+    is_danger_tooltip,
 )
 from src.preset_resolver import PresetResolutionError
 from src.ui import palette, tooltips
@@ -274,6 +276,80 @@ class GuiSettingsAndPresetTests(unittest.TestCase):
         self.assertIn("simulated completion callback failure", app._append_log.call_args.args[1])
         app.root.after.assert_called_once_with(60, app._drain_queue)
 
+    def test_clamped_window_geometry(self):
+        self.assertEqual(_compute_clamped_window_geometry(0, 900), (1180, 820, 980, 680))
+        self.assertEqual(_compute_clamped_window_geometry(1920, 1080), (1180, 820, 980, 680))
+        self.assertEqual(_compute_clamped_window_geometry(1024, 768), (984, 688, 980, 680))
+        self.assertEqual(_compute_clamped_window_geometry(800, 600), (760, 520, 760, 520))
+        self.assertEqual(_compute_clamped_window_geometry(200, 160), (320, 240, 320, 240))
+
+    def test_inventory_dialogs_release_filter_traces(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        root.report_callback_exception = Mock()
+        app = object.__new__(KyoukaAssetExplorerApp)
+        app.root = root
+        app._install_control_tooltips = Mock()
+        for show in (app._show_metadata_inventory, app._show_metadata_comment_inventory):
+            for by_button in (False, True):
+                variables = []
+                make_var = tk.StringVar
+
+                def capture(*args, _make_var=make_var, _vars=variables, **kwargs):
+                    variable = _make_var(*args, **kwargs)
+                    _vars.append(variable)
+                    return variable
+
+                with patch("src.gui.tk.StringVar", side_effect=capture):
+                    show([])
+                root.update_idletasks()
+                win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+                var, = variables
+                self.assertTrue(var.trace_info())
+                var.set("before")
+                if by_button:
+                    next(w for w in win.winfo_children() if w.winfo_class() == "TButton").invoke()
+                else:
+                    win.destroy()
+                self.assertEqual(var.trace_info(), [])
+                var.set("after")
+        root.report_callback_exception.assert_not_called()
+
+    def test_activity_drop_accounting_and_deferred_probe(self):
+        app = object.__new__(KyoukaAssetExplorerApp)
+        app._ui_queue = queue.Queue(maxsize=1)
+        app._ui_control_queue = queue.SimpleQueue()
+        app._append_log = Mock()
+        app.root = Mock()
+        app.stage_var = FakeValue()
+        for i in range(4):
+            app._queue_ui_event("stage", str(i))
+        self.assertEqual(app._dropped_ui_events, 3)
+        app._drain_queue()
+        self.assertEqual(app._dropped_ui_events, 0)
+        self.assertIn("3 stale", app._append_log.call_args.args[1])
+
+        app.settings = RuntimeSettings(version=None)
+        app._closing = app._busy = False
+        app._version_guard_depth = 0
+        app._automatic_probe = app._delta_review = None
+        app.version_status_var = Mock()
+        with patch("src.gui.version_finder._AUTOMATIC_SLOT") as slot:
+            slot.acquire.return_value = False
+            app._start_automatic_probe()
+        self.assertTrue(app._refresh_requested)
+        self.assertIsNone(app._automatic_probe)
+        app.version_status_var.set.assert_called_with("(Check failed · Retry)")
+        with patch.object(app, "_start_automatic_probe") as restart:
+            app._schedule_adoption()
+            app.root.after_idle.assert_called_once_with(app._try_adopt_probe)
+            app._try_adopt_probe()
+            restart.assert_called_once_with()
+
     def test_busy_state_locks_actions_but_preserves_cancel_and_save_log(self) -> None:
         action = FakeBusyWidget("TButton")
         clear_log = FakeBusyWidget("TButton")
@@ -295,7 +371,23 @@ class GuiSettingsAndPresetTests(unittest.TestCase):
         app._on_preset_selected = Mock()
         app._render_download_workspace = Mock()
 
+        states = dict.fromkeys((
+            "Edit User Aliases (user_aliases.json)...", "Reload Aliases",
+            "Open Alias Folder...", "Open Output Folder...", "Exit Kyouka",
+        ), "normal")
+        app.options_menu = Mock()
+        app.options_menu.entrycget.side_effect = lambda label, option: states[label]
+        app.options_menu.entryconfigure.side_effect = lambda label, state: states.update({label: state})
         KyoukaAssetExplorerApp._set_busy(app, True)
+        self.assertEqual([key for key, value in states.items() if value == "disabled"],
+                         ["Edit User Aliases (user_aliases.json)...", "Reload Aliases"])
+        with patch("src.gui.ensure_user_aliases_template") as edit, patch(
+            "src.gui.MetadataCatalog.clear_japanese_text_cache"
+        ) as reload_cache:
+            app._edit_user_aliases()
+            app._reload_aliases()
+            edit.assert_not_called()
+            reload_cache.assert_not_called()
         self.assertEqual(action.current_state, "disabled")
         self.assertEqual(clear_log.current_state, "disabled")
         self.assertEqual(readonly_combo.current_state, "disabled")
@@ -304,6 +396,8 @@ class GuiSettingsAndPresetTests(unittest.TestCase):
         self.assertEqual(cancel.current_state, "normal")
 
         KyoukaAssetExplorerApp._set_busy(app, False)
+        self.assertEqual(set(states.values()), {"normal"})
+        self.assertFalse(app._saved_options_menu_states)
         self.assertEqual(action.current_state, "normal")
         self.assertEqual(clear_log.current_state, "normal")
         self.assertEqual(readonly_combo.current_state, "readonly")
@@ -1675,6 +1769,7 @@ class GuiSettingsAndPresetTests(unittest.TestCase):
 
     def test_legacy_user_presets_coexist_nondestructively_with_stage2_builtins(self) -> None:
         import json
+
         from src.preset_store import load_user_presets
 
         with tempfile.TemporaryDirectory() as temp_dir:

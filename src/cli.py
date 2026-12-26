@@ -19,6 +19,7 @@ from . import __version__
 from .bundle_content_index import BundleContentProfile
 from .config import (
     Config,
+    MAX_DOWNLOAD_WORKERS,
     DownloadMode,
     RuntimeSettings,
     SETTINGS_PATH,
@@ -1296,8 +1297,8 @@ def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> 
         settings.enable_convert = True
     if args.no_convert:
         settings.enable_convert = False
-    if args.workers:
-        settings.max_workers = max(1, min(12, args.workers))
+    if args.workers is not None:
+        settings.max_workers = max(1, min(MAX_DOWNLOAD_WORKERS, args.workers))
     if args.convert_workers is not None:
         settings.max_convert_workers = max(1, min(8, args.convert_workers))
     if args.version:

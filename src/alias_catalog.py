@@ -70,8 +70,8 @@ _UNIT_DATA_KANA_ANCHORS: tuple[tuple[int, str], ...] = (
 _JAPANESE_CHAR_RE = re.compile(
     r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]"
 )
-_TRAILING_VARIANT_RE = re.compile(r"[（(]([^（）()]+)[）)]\s*$")
-_TOKEN_SPLIT_RE = re.compile(r"[\s._\-:()（）\[\]{}]+")
+_TRAILING_VARIANT_RE = re.compile(r"[\uff08(]([^\uff08\uff09()]+)[\uff09)]\s*$")
+_TOKEN_SPLIT_RE = re.compile(r"[\s._\-:()\uff08\uff09\[\]{}]+")
 
 _MACRON_TRANSLATION = str.maketrans({
     "ā": "a",
@@ -112,51 +112,51 @@ _ROMAJI_KUNREI_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 
 # Hiragana digraphs (two-character sequences) mapped to Hepburn Romaji.
 _DIGRAPH_MAP: dict[str, str] = {
-    "きゃ": "kya", "きゅ": "kyu", "きょ": "kyo",
-    "しゃ": "sha", "しゅ": "shu", "しょ": "sho",
-    "ちゃ": "cha", "ちゅ": "chu", "ちょ": "cho",
-    "にゃ": "nya", "にゅ": "nyu", "にょ": "nyo",
-    "ひゃ": "hya", "ひゅ": "hyu", "ひょ": "hyo",
-    "みゃ": "mya", "みゅ": "myu", "みょ": "myo",
-    "りゃ": "rya", "りゅ": "ryu", "りょ": "ryo",
-    "ぎゃ": "gya", "ぎゅ": "gyu", "ぎょ": "gyo",
-    "じゃ": "ja",  "じゅ": "ju",  "じょ": "jo",
-    "ぢゃ": "ja",  "ぢゅ": "ju",  "ぢょ": "jo",
-    "びゃ": "bya", "びゅ": "byu", "びょ": "byo",
-    "ぴゃ": "pya", "ぴゅ": "pyu", "ぴょ": "pyo",
+    "\u304d\u3083": "kya", "\u304d\u3085": "kyu", "\u304d\u3087": "kyo",
+    "\u3057\u3083": "sha", "\u3057\u3085": "shu", "\u3057\u3087": "sho",
+    "\u3061\u3083": "cha", "\u3061\u3085": "chu", "\u3061\u3087": "cho",
+    "\u306b\u3083": "nya", "\u306b\u3085": "nyu", "\u306b\u3087": "nyo",
+    "\u3072\u3083": "hya", "\u3072\u3085": "hyu", "\u3072\u3087": "hyo",
+    "\u307f\u3083": "mya", "\u307f\u3085": "myu", "\u307f\u3087": "myo",
+    "\u308a\u3083": "rya", "\u308a\u3085": "ryu", "\u308a\u3087": "ryo",
+    "\u304e\u3083": "gya", "\u304e\u3085": "gyu", "\u304e\u3087": "gyo",
+    "\u3058\u3083": "ja",  "\u3058\u3085": "ju",  "\u3058\u3087": "jo",
+    "\u3062\u3083": "ja",  "\u3062\u3085": "ju",  "\u3062\u3087": "jo",
+    "\u3073\u3083": "bya", "\u3073\u3085": "byu", "\u3073\u3087": "byo",
+    "\u3074\u3083": "pya", "\u3074\u3085": "pyu", "\u3074\u3087": "pyo",
     # Extended loanword / Katakana combinations
-    "ふぁ": "fa",  "ふぃ": "fi",  "ふぇ": "fe",  "ふぉ": "fo",  "ふゅ": "fyu",
-    "ゔぁ": "va",  "ゔぃ": "vi",  "ゔぇ": "ve",  "ゔぉ": "vo",  "ゔゅ": "vyu",
-    "うぃ": "wi",  "うぇ": "we",  "うぉ": "wo",
-    "てぃ": "ti",  "でぃ": "di",  "てゅ": "tyu", "でゅ": "dyu",
-    "とぅ": "tu",  "どぅ": "du",
-    "しぇ": "she", "じぇ": "je",  "ちぇ": "che",
-    "つぁ": "tsa", "つぃ": "tsi", "つぇ": "tse", "つぉ": "tso",
-    "くぁ": "kwa", "くぃ": "kwi", "くぇ": "kwe", "くぉ": "kwo",
-    "ぐぁ": "gwa",
-    "いぇ": "ye",  "きぇ": "kye", "びぇ": "bye", "ぴぇ": "pye",
+    "\u3075\u3041": "fa",  "\u3075\u3043": "fi",  "\u3075\u3047": "fe",  "\u3075\u3049": "fo",  "\u3075\u3085": "fyu",
+    "\u3094\u3041": "va",  "\u3094\u3043": "vi",  "\u3094\u3047": "ve",  "\u3094\u3049": "vo",  "\u3094\u3085": "vyu",
+    "\u3046\u3043": "wi",  "\u3046\u3047": "we",  "\u3046\u3049": "wo",
+    "\u3066\u3043": "ti",  "\u3067\u3043": "di",  "\u3066\u3085": "tyu", "\u3067\u3085": "dyu",
+    "\u3068\u3045": "tu",  "\u3069\u3045": "du",
+    "\u3057\u3047": "she", "\u3058\u3047": "je",  "\u3061\u3047": "che",
+    "\u3064\u3041": "tsa", "\u3064\u3043": "tsi", "\u3064\u3047": "tse", "\u3064\u3049": "tso",
+    "\u304f\u3041": "kwa", "\u304f\u3043": "kwi", "\u304f\u3047": "kwe", "\u304f\u3049": "kwo",
+    "\u3050\u3041": "gwa",
+    "\u3044\u3047": "ye",  "\u304d\u3047": "kye", "\u3073\u3047": "bye", "\u3074\u3047": "pye",
 }
 
 _MONOGRAPH_MAP: dict[str, str] = {
-    "あ": "a",  "い": "i",   "う": "u",   "え": "e",  "お": "o",
-    "ぁ": "a",  "ぃ": "i",   "ぅ": "u",   "ぇ": "e",  "ぉ": "o",
-    "か": "ka", "き": "ki",  "く": "ku",  "け": "ke", "こ": "ko",
-    "が": "ga", "ぎ": "gi",  "ぐ": "gu",  "げ": "ge", "ご": "go",
-    "さ": "sa", "し": "shi", "す": "su",  "せ": "se", "そ": "so",
-    "ざ": "za", "じ": "ji",  "ず": "zu",  "ぜ": "ze", "ぞ": "zo",
-    "た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
-    "だ": "da", "ぢ": "ji",  "づ": "zu",  "で": "de", "ど": "do",
-    "な": "na", "に": "ni",  "ぬ": "nu",  "ね": "ne", "の": "no",
-    "は": "ha", "ひ": "hi",  "ふ": "fu",  "へ": "he", "ほ": "ho",
-    "ば": "ba", "び": "bi",  "ぶ": "bu",  "べ": "be", "ぼ": "bo",
-    "ぱ": "pa", "ぴ": "pi",  "ぷ": "pu",  "ぺ": "pe", "ぽ": "po",
-    "ま": "ma", "み": "mi",  "む": "mu",  "め": "me", "も": "mo",
-    "や": "ya", "ゆ": "yu",  "よ": "yo",
-    "ゃ": "ya", "ゅ": "yu",  "ょ": "yo",
-    "ら": "ra", "り": "ri",  "る": "ru",  "れ": "re", "ろ": "ro",
-    "わ": "wa", "ゐ": "wi",  "ゑ": "we",  "を": "wo", "ゎ": "wa",
-    "ん": "n",  "ゔ": "vu",
-    "ヵ": "ka", "ヶ": "ke",
+    "\u3042": "a",  "\u3044": "i",   "\u3046": "u",   "\u3048": "e",  "\u304a": "o",
+    "\u3041": "a",  "\u3043": "i",   "\u3045": "u",   "\u3047": "e",  "\u3049": "o",
+    "\u304b": "ka", "\u304d": "ki",  "\u304f": "ku",  "\u3051": "ke", "\u3053": "ko",
+    "\u304c": "ga", "\u304e": "gi",  "\u3050": "gu",  "\u3052": "ge", "\u3054": "go",
+    "\u3055": "sa", "\u3057": "shi", "\u3059": "su",  "\u305b": "se", "\u305d": "so",
+    "\u3056": "za", "\u3058": "ji",  "\u305a": "zu",  "\u305c": "ze", "\u305e": "zo",
+    "\u305f": "ta", "\u3061": "chi", "\u3064": "tsu", "\u3066": "te", "\u3068": "to",
+    "\u3060": "da", "\u3062": "ji",  "\u3065": "zu",  "\u3067": "de", "\u3069": "do",
+    "\u306a": "na", "\u306b": "ni",  "\u306c": "nu",  "\u306d": "ne", "\u306e": "no",
+    "\u306f": "ha", "\u3072": "hi",  "\u3075": "fu",  "\u3078": "he", "\u307b": "ho",
+    "\u3070": "ba", "\u3073": "bi",  "\u3076": "bu",  "\u3079": "be", "\u307c": "bo",
+    "\u3071": "pa", "\u3074": "pi",  "\u3077": "pu",  "\u307a": "pe", "\u307d": "po",
+    "\u307e": "ma", "\u307f": "mi",  "\u3080": "mu",  "\u3081": "me", "\u3082": "mo",
+    "\u3084": "ya", "\u3086": "yu",  "\u3088": "yo",
+    "\u3083": "ya", "\u3085": "yu",  "\u3087": "yo",
+    "\u3089": "ra", "\u308a": "ri",  "\u308b": "ru",  "\u308c": "re", "\u308d": "ro",
+    "\u308f": "wa", "\u3090": "wi",  "\u3091": "we",  "\u3092": "wo", "\u308e": "wa",
+    "\u3093": "n",  "\u3094": "vu",
+    "\u30f5": "ka", "\u30f6": "ke",
 }
 
 _ASCII_CONSONANTS = frozenset("bcdfghjklmnpqrstvwxyz")
@@ -166,25 +166,25 @@ _ASCII_VOWELS = frozenset("aiueo")
 _BUILTIN_FALLBACK_CATALOG: dict[str, Any] = {
     "schema_version": SCHEMA_VERSION,
     "characters": {
-        "ペコリーヌ": ["pecorine", "peco"],
-        "キャル": ["karyl", "kyaru", "cal"],
-        "コッコロ": ["kokkoro", "kokoro"],
-        "キョウカ": ["kyouka", "kyoka"],
-        "ユイ": ["yui"],
-        "クリスティーナ": ["christina", "chris"],
-        "ネネカ": ["neneka"],
-        "アメス": ["ames", "amisu", "ameth", "fio"],
-        "アン": ["an", "anne"],
+        "\u30da\u30b3\u30ea\u30fc\u30cc": ["pecorine", "peco"],
+        "\u30ad\u30e3\u30eb": ["karyl", "kyaru", "cal"],
+        "\u30b3\u30c3\u30b3\u30ed": ["kokkoro", "kokoro"],
+        "\u30ad\u30e7\u30a6\u30ab": ["kyouka", "kyoka"],
+        "\u30e6\u30a4": ["yui"],
+        "\u30af\u30ea\u30b9\u30c6\u30a3\u30fc\u30ca": ["christina", "chris"],
+        "\u30cd\u30cd\u30ab": ["neneka"],
+        "\u30a2\u30e1\u30b9": ["ames", "amisu", "ameth", "fio"],
+        "\u30a2\u30f3": ["an", "anne"],
     },
     "variants": {
-        "サマー": ["summer", "swimsuit", "s.", "s"],
-        "ニューイヤー": ["new year", "newyear", "ny.", "ny"],
-        "プリンセス": ["princess", "prifes", "p.", "p"],
-        "ハロウィン": ["halloween", "hw.", "hw"],
-        "クリスマス": ["christmas", "xmas.", "xmas"],
-        "バレンタイン": ["valentine", "v.", "v"],
-        "オーエド": ["ooedo", "oedo", "o.", "o"],
-        "ワンダー": ["wonderland", "wonder", "w.", "w"],
+        "\u30b5\u30de\u30fc": ["summer", "swimsuit", "s.", "s"],
+        "\u30cb\u30e5\u30fc\u30a4\u30e4\u30fc": ["new year", "newyear", "ny.", "ny"],
+        "\u30d7\u30ea\u30f3\u30bb\u30b9": ["princess", "prifes", "p.", "p"],
+        "\u30cf\u30ed\u30a6\u30a3\u30f3": ["halloween", "hw.", "hw"],
+        "\u30af\u30ea\u30b9\u30de\u30b9": ["christmas", "xmas.", "xmas"],
+        "\u30d0\u30ec\u30f3\u30bf\u30a4\u30f3": ["valentine", "v.", "v"],
+        "\u30aa\u30fc\u30a8\u30c9": ["ooedo", "oedo", "o.", "o"],
+        "\u30ef\u30f3\u30c0\u30fc": ["wonderland", "wonder", "w.", "w"],
         "★6": ["star6", "6*", "6star"],
     },
     "features": {
@@ -314,6 +314,7 @@ class AliasResolution:
     blocked_reason: str = ""
     warnings: tuple[str, ...] = ()
     summary_note: str = ""
+    matched_feature_key: str = ""
 
     @property
     def has_expansion(self) -> bool:
@@ -361,7 +362,7 @@ def _transliterate_hiragana(text: str) -> str:
     index = 0
     while index < length:
         ch = text[index]
-        if ch == "っ":
+        if ch == "\u3063":
             next_syllable = ""
             if index + 2 < length and text[index + 1 : index + 3] in _DIGRAPH_MAP:
                 next_syllable = _DIGRAPH_MAP[text[index + 1 : index + 3]]
@@ -375,7 +376,7 @@ def _transliterate_hiragana(text: str) -> str:
             index += 1
             continue
 
-        if ch == "ー":
+        if ch == "\u30fc":
             if out:
                 prev_tail = out[-1][-1:]
                 if prev_tail in _ASCII_VOWELS:
@@ -431,7 +432,7 @@ def normalize_romaji(text: str) -> str:
     """Normalize Kana or Latin/Romaji input into a canonical ASCII lookup key.
 
     Handles full-width/half-width NFKC conversion, Hiragana/Katakana digraphs,
-    geminate ``ッ``/``っ``, long vowel ``ー``, ``ン``/``ん``, and Kunrei/Hepburn +
+    geminate ``\u30c3``/``\u3063``, long vowel ``\u30fc``, ``\u30f3``/``\u3093``, and Kunrei/Hepburn +
     long-vowel equivalences (``ou``/``oo``/``o``, ``uu``/``u``, ``shi``/``si``,
     ``chi``/``ti``, ``tsu``/``tu``, ``fu``/``hu``, ``ji``/``zi``).
     """
@@ -457,7 +458,7 @@ def _is_pure_kana(text: str) -> bool:
     if not text:
         return False
     for ch in text:
-        if ch.isspace() or ch in "ー・･":
+        if ch.isspace() or ch in "\u30fc\u30fb\uff65":
             continue
         code = ord(ch)
         if not (0x3040 <= code <= 0x309F or 0x30A0 <= code <= 0x30FF):
@@ -1675,6 +1676,7 @@ class AliasCatalog:
                 normalized_query=norm_phrase,
                 matched_aliases=(trimmed,),
                 expanded_terms=expanded,
+                matched_feature_key=spec.key,
                 suggested_tables=spec.tables,
                 suggested_categories=spec.categories,
                 cdn_prefixes=spec.cdn_prefixes,
@@ -1741,7 +1743,7 @@ class AliasCatalog:
 
             if not self._units and not expanded_list and not is_rarity_hint:
                 for base_jp in base_names:
-                    composite_jp = f"{base_jp}（{variant_jp}）"
+                    composite_jp = f"{base_jp}\uff08{variant_jp}\uff09"
                     if composite_jp not in expanded_list:
                         expanded_list.append(composite_jp)
             elif is_rarity_hint:
