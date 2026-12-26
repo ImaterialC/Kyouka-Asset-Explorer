@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Pattern
 
 from .bundle_content_index import BundleContentProfile
+from .cli_json_reports import record_existing_output, record_written_output
 from .raw_cleanup import note_output, veto_cleanup
 from .config import RuntimeSettings
 from .derivative_layout import (
@@ -2453,12 +2454,14 @@ def extract_monobehaviour_structures(
                 target_key = _path_key(target_path)
 
             if target_path.exists() and not should_overwrite:
+                record_existing_output(target_path)
                 emitted_paths_in_bundle.add(target_key)
                 skipped += 1
                 continue
 
             _write_json_atomic(target_path, item.payload)
             note_output(target_path)
+            record_written_output(target_path)
             emitted_paths_in_bundle.add(target_key)
             extracted += 1
             _emit_log(on_log, "success", f"EX {target_path.name} -> {target_path.absolute()}")

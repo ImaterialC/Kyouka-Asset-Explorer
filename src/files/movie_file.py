@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..abc import AbstractManifestFile
+from ..cli_json_reports import record_existing_output, record_written_output
 from ..raw_cleanup import note_output
 from ..config import AssetType, Config, RuntimeSettings, usmtoolkit_adx_test_exe_path
 from ..downloader import RobustDownloader
@@ -119,6 +120,7 @@ class MovieFile(AbstractManifestFile, Extractable):
             else (settings.overwrite if settings is not None else False)
         )
         if not should_overwrite and extract_path.exists():
+            record_existing_output(extract_path)
             return "skipped"
 
         previous_output_signature = None
@@ -235,6 +237,7 @@ class MovieFile(AbstractManifestFile, Extractable):
             # Install only after conversion succeeds. Existing output survives cancel.
             staged_output.replace(extract_path)
             note_output(extract_path)
+            record_written_output(extract_path)
 
         msg = f"EX {self.name} -> {extract_path.absolute()}"
         if on_log:

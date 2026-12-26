@@ -219,7 +219,7 @@ def default_conversion_workers() -> int:
     return max(1, min(MAX_CONVERSION_WORKERS, responsive_count))
 
 
-def runtime_state_path(filename: str) -> Path:
+def runtime_state_path(filename: str, *, migrate: bool = True) -> Path:
     """Return an application-root path, adopting a legacy CWD file when present.
 
     Older versions wrote small runtime state files into the launcher's current
@@ -236,6 +236,9 @@ def runtime_state_path(filename: str) -> Path:
     legacy = Path.cwd() / requested.name
     if canonical.exists() or legacy.resolve() == canonical.resolve():
         return canonical
+
+    if not migrate:
+        return legacy if legacy.is_file() else canonical
 
     try:
         canonical.parent.mkdir(parents=True, exist_ok=True)

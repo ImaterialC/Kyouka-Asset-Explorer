@@ -738,6 +738,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cli", action="store_true", help="Launch the interactive terminal menu")
     parser.add_argument("--manifest", help="Filter manifest names")
     parser.add_argument("--bundle", default="", help="Filter asset bundles")
+    parser.add_argument(
+        "--bundle-list",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Path to a UTF-8 newline-separated file of exact literal bundle names to match "
+            "(mutually exclusive with --bundle and --literal)"
+        ),
+    )
+    parser.add_argument(
+        "--list-bundles",
+        action="store_true",
+        help="List matching published CDN manifest entries read-only without downloading files or writing to disk",
+    )
     parser.add_argument("--file", default="", help="Filter files inside bundles, audio, or video")
     parser.add_argument(
         "--content-profile",
@@ -945,7 +959,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit exactly one UTF-8 JSON result object on stdout (requires --update-master-db)",
+        help="Emit exactly one UTF-8 JSON result object on stdout (requires --update-master-db, --list-bundles, or --manifest)",
     )
     parser.add_argument(
         "--force",
@@ -1127,9 +1141,440 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
     return exit_code
 
 
+def _run_list_bundles(args: argparse.Namespace, settings: RuntimeSettings) -> int:
+    import contextlib
+    import json
+
+    from .cli_json_reports import (
+        BundleInventoryResult,
+        classify_exception,
+        load_bundle_name_list,
+    )
+
+    emit_json = bool(getattr(args, "json", False))
+    manifest_filter = str(getattr(args, "manifest", "") or "")
+    bundle_filter = str(getattr(args, "bundle", "") or "")
+    bundle_list_path = getattr(args, "bundle_list", None)
+    file_filter = str(getattr(args, "file", "") or "")
+    except_filter = str(getattr(args, "except_filter", "") or "")
+    literal = bool(getattr(args, "literal", False))
+    explicit_version = getattr(args, "version", None)
+
+    if emit_json and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def _on_log(level: str, message: str) -> None:
+        print(f"[{str(level).upper()}] {message}", file=sys.stderr)
+
+    bundle_names: frozenset[str] | None = None
+    if bundle_list_path is not None:
+        try:
+            bundle_names = load_bundle_name_list(bundle_list_path)
+        except ValueError as exc:
+            if emit_json:
+                err_result = BundleInventoryResult(
+                    status="error",
+                    truth_version=str(explicit_version) if explicit_version is not None else None,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    error=classify_exception(exc, default_stage="request"),
+                )
+                print(
+                    json.dumps(
+                        err_result.to_json_dict(application_version=__version__),
+                        ensure_ascii=False,
+                    )
+                )
+                return 1
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+
+    redirect_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if emit_json
+        else contextlib.nullcontext()
+    )
+    with redirect_ctx:
+        try:
+            result = Dataminer.list_bundles_readonly(
+                manifest_filter=manifest_filter,
+                assetbundle_filter=bundle_filter,
+                bundle_names=bundle_names,
+                file_filter=file_filter,
+                except_filter=except_filter,
+                literal=literal,
+                version=explicit_version,
+                settings=settings,
+                on_log=_on_log,
+            )
+        except KeyboardInterrupt as exc:
+            result = BundleInventoryResult(
+                status="cancelled",
+                truth_version=str(explicit_version) if explicit_version is not None else None,
+                manifest_filter=manifest_filter,
+                manifests_matched=(),
+                complete=False,
+                error=classify_exception(exc, default_stage="cancelled"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = BundleInventoryResult(
+                status="error",
+                truth_version=str(explicit_version) if explicit_version is not None else None,
+                manifest_filter=manifest_filter,
+                manifests_matched=(),
+                complete=False,
+                error=classify_exception(exc, default_stage="manifest"),
+            )
+
+    if emit_json:
+        print(
+            json.dumps(
+                result.to_json_dict(application_version=__version__),
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(
+            f"TruthVersion: {result.truth_version or 'unknown'} | "
+            f"Status: {result.status} | Complete: {result.complete} | "
+            f"Manifests: {len(result.manifests_matched)} | Entries: {len(result.entries)}"
+        )
+        for entry in result.entries:
+            size_label = str(entry.size_bytes) if entry.size_bytes is not None else "-"
+            print(f"{entry.manifest}\t{entry.raw_path}\t{size_label}")
+        for warning in result.warnings:
+            print(f"[WARNING] {warning}", file=sys.stderr)
+        if result.error is not None:
+            print(f"[ERROR] {result.error.message}", file=sys.stderr)
+
+    if result.status == "ok":
+        return 0
+    if result.status == "cancelled":
+        return 130
+    return 1
+
+
+def _run_sync_bundles_json(args: argparse.Namespace, settings: RuntimeSettings) -> int:
+    import contextlib
+    import json
+
+    from .cli_json_reports import (
+        BundleSyncItemResult,
+        BundleSyncReport,
+        CliJsonError,
+        classify_exception,
+        load_bundle_name_list,
+    )
+    from .dataminer import DatamineCallbacks
+
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    manifest_filter = str(getattr(args, "manifest", "") or "")
+    bundle_filter = str(getattr(args, "bundle", "") or "")
+    bundle_list_path = getattr(args, "bundle_list", None)
+    file_filter = str(getattr(args, "file", "") or "")
+    except_filter = str(getattr(args, "except_filter", "") or "")
+    literal = bool(getattr(args, "literal", False))
+    output_dir_str = settings.resolve_output_dir().as_posix()
+
+    try:
+        canonical_image_format = normalize_image_format(settings.image_format)
+    except ValueError:
+        canonical_image_format = ".png"
+
+    effective_settings: dict[str, object] = {
+        "mode": settings.mode.value,
+        "enable_convert": bool(settings.enable_convert),
+        "convert_images": bool(settings.enable_convert and settings.convert_images),
+        "image_format": canonical_image_format,
+        "flatten_extracted_output": bool(settings.flatten_extracted_output),
+        "prefix_extracted_filenames": bool(settings.prefix_extracted_filenames),
+        "content_profile": settings.asset_content_profile,
+        "delete_raw_after_convert": False,
+    }
+
+    def _on_log(level: str, message: str) -> None:
+        print(f"[{str(level).upper()}] {message}", file=sys.stderr)
+
+    def _emit_report(report: BundleSyncReport) -> None:
+        print(
+            json.dumps(
+                report.to_json_dict(application_version=__version__),
+                ensure_ascii=False,
+            )
+        )
+
+    truth_version_str: str | None = (
+        str(settings.version) if settings.version is not None else None
+    )
+    matched_manifests: tuple[str, ...] = ()
+    recorded_results: list[BundleSyncItemResult] = []
+    warnings: list[str] = []
+
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            bundle_names: frozenset[str] | None = None
+            if bundle_list_path is not None:
+                bundle_names = load_bundle_name_list(bundle_list_path)
+            compile_filter(manifest_filter, literal=literal)
+            if bundle_names is None:
+                compile_filter(bundle_filter, literal=literal)
+            compile_filter(file_filter, literal=literal)
+        except ValueError as exc:
+            report = BundleSyncReport(
+                status="error",
+                truth_version=truth_version_str,
+                manifest_filter=manifest_filter,
+                manifests_matched=(),
+                output_dir=output_dir_str,
+                effective_settings=effective_settings,
+                complete=False,
+                results=(),
+                warnings=(),
+                error=classify_exception(exc, default_stage="request"),
+            )
+            exit_code = 1
+        else:
+            try:
+                dm = Dataminer(version=settings.version, settings=settings, on_log=_on_log)
+                truth_version_str = str(dm.version)
+                callbacks = DatamineCallbacks(on_log=_on_log)
+                preview = dm.preview_targets(
+                    manifest_filter=manifest_filter,
+                    assetbundle_filter=bundle_filter,
+                    bundle_names=bundle_names,
+                    file_filter=file_filter,
+                    except_filter=except_filter,
+                    literal=literal,
+                    settings=settings,
+                    callbacks=callbacks,
+                )
+                matched_manifests = tuple(preview.matched_manifests)
+                manifest_cli_errors: list[CliJsonError] = []
+                for m_name, m_msg, m_exc in preview.manifest_errors:
+                    err_obj = (
+                        classify_exception(m_exc, default_stage="manifest")
+                        if m_exc is not None
+                        else CliJsonError("manifest", "unknown", "unknown", m_msg[:500])
+                    )
+                    manifest_cli_errors.append(err_obj)
+                    warnings.append(f"Manifest {m_name} failed: {err_obj.message}")
+
+                if preview.cancelled:
+                    report = BundleSyncReport(
+                        status="cancelled",
+                        truth_version=truth_version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=matched_manifests,
+                        output_dir=output_dir_str,
+                        effective_settings=effective_settings,
+                        complete=False,
+                        results=(),
+                        warnings=tuple(warnings),
+                        error=CliJsonError(
+                            stage="cancelled",
+                            cause_code="cancelled",
+                            retryable=False,
+                            message="Sync cancelled by user.",
+                        ),
+                    )
+                    exit_code = 130
+                elif not matched_manifests and not manifest_cli_errors:
+                    report = BundleSyncReport(
+                        status="no_manifest",
+                        truth_version=truth_version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=(),
+                        output_dir=output_dir_str,
+                        effective_settings=effective_settings,
+                        complete=False,
+                        results=(),
+                        warnings=tuple(warnings),
+                        error=CliJsonError(
+                            stage="manifest",
+                            cause_code="bad_request",
+                            retryable=False,
+                            message=(
+                                f"No manifests matched filter '{manifest_filter}' "
+                                f"for TruthVersion {truth_version_str}."
+                            ),
+                        ),
+                    )
+                    exit_code = 1
+                else:
+                    summary = dm.datamine(
+                        manifest_filter=manifest_filter,
+                        assetbundle_filter=bundle_filter,
+                        bundle_names=bundle_names,
+                        file_filter=file_filter,
+                        except_filter=except_filter,
+                        literal=literal,
+                        settings=settings,
+                        preview=preview,
+                        callbacks=callbacks,
+                        sync_recorder=recorded_results,
+                    )
+                    results_tuple = tuple(recorded_results)
+                    if summary.cancelled:
+                        report = BundleSyncReport(
+                            status="cancelled",
+                            truth_version=truth_version_str,
+                            manifest_filter=manifest_filter,
+                            manifests_matched=matched_manifests,
+                            output_dir=output_dir_str,
+                            effective_settings=effective_settings,
+                            complete=False,
+                            results=results_tuple,
+                            warnings=tuple(warnings),
+                            error=CliJsonError(
+                                stage="cancelled",
+                                cause_code="cancelled",
+                                retryable=False,
+                                message="Sync cancelled by user.",
+                            ),
+                        )
+                        exit_code = 130
+                    elif manifest_cli_errors and not results_tuple:
+                        report = BundleSyncReport(
+                            status="error",
+                            truth_version=truth_version_str,
+                            manifest_filter=manifest_filter,
+                            manifests_matched=matched_manifests,
+                            output_dir=output_dir_str,
+                            effective_settings=effective_settings,
+                            complete=False,
+                            results=(),
+                            warnings=tuple(warnings),
+                            error=manifest_cli_errors[0],
+                        )
+                        exit_code = 1
+                    elif not results_tuple:
+                        report = BundleSyncReport(
+                            status="no_matches",
+                            truth_version=truth_version_str,
+                            manifest_filter=manifest_filter,
+                            manifests_matched=matched_manifests,
+                            output_dir=output_dir_str,
+                            effective_settings=effective_settings,
+                            complete=True,
+                            results=(),
+                            warnings=tuple(warnings),
+                            error=None,
+                        )
+                        exit_code = 0
+                    else:
+                        failed_items = [
+                            item
+                            for item in results_tuple
+                            if item.download_status == "failed"
+                            or item.conversion_status == "failed"
+                        ]
+                        has_manifest_err = bool(manifest_cli_errors)
+                        complete_flag = not has_manifest_err
+                        if not failed_items and not has_manifest_err:
+                            report = BundleSyncReport(
+                                status="ok",
+                                truth_version=truth_version_str,
+                                manifest_filter=manifest_filter,
+                                manifests_matched=matched_manifests,
+                                output_dir=output_dir_str,
+                                effective_settings=effective_settings,
+                                complete=True,
+                                results=results_tuple,
+                                warnings=tuple(warnings),
+                                error=None,
+                            )
+                            exit_code = 0
+                        else:
+                            first_item_err = next(
+                                (item.error for item in failed_items if item.error is not None),
+                                None,
+                            )
+                            base_err = first_item_err or (
+                                manifest_cli_errors[0] if manifest_cli_errors else None
+                            )
+                            total_matched = len(results_tuple)
+                            fail_count = len(failed_items)
+                            if fail_count == total_matched:
+                                status_val = "error"
+                            else:
+                                status_val = "partial"
+                            if fail_count > 0:
+                                job_msg = (
+                                    f"{fail_count} of {total_matched} matched bundle(s) failed."
+                                )
+                            else:
+                                job_msg = (
+                                    f"{len(manifest_cli_errors)} matched manifest(s) failed to load."
+                                )
+                            job_err = CliJsonError(
+                                stage=base_err.stage if base_err is not None else "download",
+                                cause_code=base_err.cause_code if base_err is not None else "unknown",
+                                retryable=base_err.retryable if base_err is not None else "unknown",
+                                message=job_msg,
+                            )
+                            report = BundleSyncReport(
+                                status=status_val,
+                                truth_version=truth_version_str,
+                                manifest_filter=manifest_filter,
+                                manifests_matched=matched_manifests,
+                                output_dir=output_dir_str,
+                                effective_settings=effective_settings,
+                                complete=complete_flag,
+                                results=results_tuple,
+                                warnings=tuple(warnings),
+                                error=job_err,
+                            )
+                            exit_code = 1
+            except KeyboardInterrupt as exc:
+                report = BundleSyncReport(
+                    status="cancelled",
+                    truth_version=truth_version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=matched_manifests,
+                    output_dir=output_dir_str,
+                    effective_settings=effective_settings,
+                    complete=False,
+                    results=tuple(recorded_results),
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="cancelled"),
+                )
+                exit_code = 130
+            except Exception as exc:  # noqa: BLE001
+                err_stage = "version" if truth_version_str is None else "manifest"
+                classified = classify_exception(exc, default_stage=err_stage)
+                is_cancel = classified.cause_code == "cancelled"
+                report = BundleSyncReport(
+                    status="cancelled" if is_cancel else "error",
+                    truth_version=truth_version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=matched_manifests,
+                    output_dir=output_dir_str,
+                    effective_settings=effective_settings,
+                    complete=False,
+                    results=tuple(recorded_results),
+                    warnings=tuple(warnings),
+                    error=classified,
+                )
+                exit_code = 130 if is_cancel else 1
+
+    _emit_report(report)
+    return exit_code
+
+
 def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> int:
     if getattr(args, "update_master_db", False):
         return _run_update_master_db(args, settings)
+    if getattr(args, "list_bundles", False):
+        return _run_list_bundles(args, settings)
 
     export_unity_target = getattr(args, "export_unity_text", None)
     if export_unity_target:
@@ -1312,22 +1757,36 @@ def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> 
     if getattr(args, "typetree_path", None) is not None:
         settings.typetree_path = args.typetree_path
 
-    dm = Dataminer(version=settings.version, settings=settings)
-
-    if args.retry_failed:
-        summary = dm.retry_failed(settings=settings)
-        _print_summary(summary)
-        return _summary_exit_code(summary)
-
     if args.manifest is not None:
+        if getattr(args, "json", False):
+            return _run_sync_bundles_json(args, settings)
+        bundle_list_path = getattr(args, "bundle_list", None)
+        bundle_names: frozenset[str] | None = None
+        if bundle_list_path is not None:
+            from .cli_json_reports import load_bundle_name_list
+
+            try:
+                bundle_names = load_bundle_name_list(bundle_list_path)
+            except ValueError as exc:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 2
+        dm = Dataminer(version=settings.version, settings=settings)
         summary = dm.datamine(
             manifest_filter=args.manifest,
             assetbundle_filter=args.bundle,
+            bundle_names=bundle_names,
             file_filter=args.file,
             except_filter=args.except_filter,
             literal=args.literal,
             settings=settings,
         )
+        _print_summary(summary)
+        return _summary_exit_code(summary)
+
+    dm = Dataminer(version=settings.version, settings=settings)
+
+    if args.retry_failed:
+        summary = dm.retry_failed(settings=settings)
         _print_summary(summary)
         return _summary_exit_code(summary)
 
@@ -1460,6 +1919,7 @@ def main(argv: list[str] | None = None) -> None:
     has_export_unity = bool(args.export_unity_text)
     has_resolve_alias = args.resolve_alias is not None
     has_update_master_db = bool(args.update_master_db)
+    has_list_bundles = bool(args.list_bundles)
     selected_ops = sum(
         bool(x)
         for x in (
@@ -1469,18 +1929,66 @@ def main(argv: list[str] | None = None) -> None:
             args.export_unity_text,
             has_resolve_alias,
             has_update_master_db,
+            has_list_bundles,
         )
     )
     if selected_ops > 1:
         parser.error(
             "Use only one of --validate-sample, --inspect-cdb, --export-cdb-text, "
-            "--export-unity-text, --resolve-alias, or --update-master-db"
+            "--export-unity-text, --resolve-alias, --update-master-db, or --list-bundles"
         )
     if not has_update_master_db and (
-        args.json or args.force or args.check_only or args.lock_timeout is not None
+        args.force or args.check_only or args.lock_timeout is not None
     ):
         parser.error(
-            "--json, --force, --check-only, and --lock-timeout require --update-master-db"
+            "--force, --check-only, and --lock-timeout require --update-master-db"
+        )
+    if args.json and not (
+        has_update_master_db or has_list_bundles or args.manifest is not None
+    ):
+        parser.error(
+            "--json requires --update-master-db, --list-bundles, or --manifest"
+        )
+    if args.convert and args.no_convert:
+        parser.error("--convert cannot be combined with --no-convert")
+    if args.version is not None and args.version <= 0:
+        parser.error("--version must be a positive integer TruthVersion")
+    if has_list_bundles:
+        if args.manifest is None:
+            parser.error("--list-bundles requires --manifest")
+        if any(
+            (
+                args.gui,
+                args.cli,
+                args.retry_failed,
+                bool(args.explain),
+                args.mode is not None,
+                args.convert,
+                args.no_convert,
+                args.workers is not None,
+                args.convert_workers is not None,
+                args.output is not None,
+                args.content_profile is not None,
+                args.skip_unindexed_content_bundles,
+                bool(getattr(args, "typetree_path", None)),
+            )
+        ):
+            parser.error(
+                "--list-bundles cannot be combined with download, conversion, or interactive options"
+            )
+    if args.bundle_list is not None:
+        if not (has_list_bundles or args.manifest is not None):
+            parser.error("--bundle-list requires --list-bundles or --manifest")
+        if bool(args.bundle) or args.literal:
+            parser.error("--bundle-list cannot be combined with --bundle or --literal")
+    if (
+        args.json
+        and args.manifest is not None
+        and not has_list_bundles
+        and any((args.gui, args.cli, args.retry_failed, bool(args.explain)))
+    ):
+        parser.error(
+            "--manifest with --json cannot be combined with --gui, --cli, --retry-failed, or --explain"
         )
     if args.check_only and args.force:
         parser.error("--check-only cannot be combined with --force")
@@ -1596,7 +2104,7 @@ def main(argv: list[str] | None = None) -> None:
     if not has_sample_cmd and args.max_text_samples != 20:
         parser.error("--max-text-samples requires --validate-sample or --inspect-cdb")
 
-    if has_update_master_db:
+    if has_update_master_db or has_list_bundles:
         # Read-only load of active user settings (provider, timeouts, output_dir);
         # never writes kyouka_config.json.
         settings = RuntimeSettings.load()

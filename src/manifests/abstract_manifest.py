@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABCMeta, abstractmethod
+from collections.abc import Sequence
 import logging
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -20,6 +21,7 @@ def parse_manifest_row(
     row: str,
     *,
     manifest_name: str,
+    errors_out: list[str] | None = None,
 ) -> tuple[str, str, str, int] | None:
     """Parse one manifest record, skipping malformed entries without aborting the file."""
     line = row.strip()
@@ -27,33 +29,31 @@ def parse_manifest_row(
         return None
     parts = line.split(",")
     if len(parts) < 5:
-        _LOGGER.warning(
-            "Skipping malformed %s row: expected at least 5 columns, got %d.",
-            manifest_name,
-            len(parts),
-        )
+        msg = f"Malformed {manifest_name} row: expected at least 5 columns, got {len(parts)}."
+        _LOGGER.warning("Skipping %s", msg)
+        if errors_out is not None:
+            errors_out.append(msg)
         return None
     path, first_hash, second_hash, _flags, raw_size, *_ = parts
     if not path.strip():
-        _LOGGER.warning("Skipping malformed %s row with an empty asset path.", manifest_name)
+        msg = f"Malformed {manifest_name} row with an empty asset path."
+        _LOGGER.warning("Skipping %s", msg)
+        if errors_out is not None:
+            errors_out.append(msg)
         return None
     try:
         size = int(raw_size)
     except (TypeError, ValueError, OverflowError):
-        _LOGGER.warning(
-            "Skipping malformed %s row for %s: invalid size %r.",
-            manifest_name,
-            path,
-            raw_size,
-        )
+        msg = f"Malformed {manifest_name} row for {path}: invalid size {raw_size!r}."
+        _LOGGER.warning("Skipping %s", msg)
+        if errors_out is not None:
+            errors_out.append(msg)
         return None
     if size < 0:
-        _LOGGER.warning(
-            "Skipping malformed %s row for %s: negative size %d.",
-            manifest_name,
-            path,
-            size,
-        )
+        msg = f"Malformed {manifest_name} row for {path}: negative size {size}."
+        _LOGGER.warning("Skipping %s", msg)
+        if errors_out is not None:
+            errors_out.append(msg)
         return None
     return path, first_hash, second_hash, size
 
@@ -132,6 +132,32 @@ class AbstractManifest(
     @abstractmethod
     def _read(self) -> list[T]:
         ...
+
+    @abstractmethod
+    def _parse_lines(
+        self,
+        rows: Sequence[str],
+        *,
+        parse_errors: list[str] | None = None,
+    ) -> list[T]:
+        ...
+
+    def read_in_memory(
+        self,
+        downloader: RobustDownloader | None = None,
+        *,
+        parse_errors: list[str] | None = None,
+    ) -> list[T]:
+        """Fetch and parse manifest entries completely in memory with zero disk writes."""
+        active_dl = downloader or self._downloader
+        owns_dl = active_dl is None
+        dl = active_dl or RobustDownloader()
+        try:
+            text = dl.fetch_text(self.url, expected_size=self.size)
+            return self._parse_lines(text.splitlines(), parse_errors=parse_errors)
+        finally:
+            if owns_dl:
+                dl.close()
 
     def download(
         self,

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..abc import AbstractManifestFile
+from ..cli_json_reports import record_existing_output, record_written_output
 from ..raw_cleanup import note_output
 from ..config import AssetType, Config, RuntimeSettings
 from ..downloader import RobustDownloader
@@ -187,8 +188,12 @@ class SoundFile(AbstractManifestFile, Extractable):
         # Any existing subsong output means this AWB has already produced at
         # least one track. Skip the whole conversion unless overwrite is explicit;
         # checking only the first two names can overwrite a later partial track.
-        if not should_overwrite and _candidate_wave_outputs(extract_dir, include_planned=True):
-            return "skipped"
+        if not should_overwrite:
+            existing_waves = _candidate_wave_outputs(extract_dir, include_planned=True)
+            if existing_waves:
+                for existing_wave in sorted(existing_waves):
+                    record_existing_output(existing_wave)
+                return "skipped"
 
         previous_output_signatures: dict[Path, tuple[int, int]] = {}
         if should_overwrite:
@@ -294,6 +299,7 @@ class SoundFile(AbstractManifestFile, Extractable):
             for source, target in planned_outputs:
                 output_file = source.replace(target)
                 note_output(output_file)
+                record_written_output(output_file)
                 msg = f"EX {self.name} -> {output_file.absolute()}"
                 if on_log:
                     on_log("success", msg)

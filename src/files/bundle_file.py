@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from src.story_deserializer import deserialize_story
 
+from ..cli_json_reports import record_existing_output, record_written_output
 from ..raw_cleanup import note_output, veto_cleanup
 from ..config import BundleType, Config, RuntimeSettings, normalize_image_format
 from ..bundle_content_index import BundleContentProfile, classify_text_asset_name
@@ -372,6 +373,7 @@ class BundleFile(Extractable):
                 layout_session=layout_session,
             )
             if target_path.exists() and not should_overwrite:
+                record_existing_output(target_path)
                 return "skipped"
         else:
             # Fast lazy skip check when default .skel target already exists on disk.
@@ -382,6 +384,7 @@ class BundleFile(Extractable):
                     layout_session=layout_session,
                 )
                 if preliminary_path.exists():
+                    record_existing_output(preliminary_path)
                     return "skipped"
 
         self.process_data()
@@ -425,6 +428,7 @@ class BundleFile(Extractable):
                     layout_session=layout_session,
                 )
             if target_path.exists() and not should_overwrite:
+                record_existing_output(target_path)
                 self.script = None
                 return "skipped"
             if sniff_warn is not None:
@@ -438,6 +442,7 @@ class BundleFile(Extractable):
         if self.image is not None:
             self._extract_image(target_path)
             note_output(target_path)
+            record_written_output(target_path)
             msg = f"EX {target_path.name} -> {target_path.absolute()}"
             if on_log:
                 on_log("success", msg)
@@ -447,6 +452,7 @@ class BundleFile(Extractable):
         if self.script is not None:
             self._extract_text(target_path, overwrite=should_overwrite)
             note_output(target_path)
+            record_written_output(target_path)
             msg = f"EX {target_path.name} -> {target_path.absolute()}"
             if on_log:
                 on_log("success", msg)

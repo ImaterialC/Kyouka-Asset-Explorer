@@ -351,9 +351,11 @@ def _load_version_cache(path, *, writing: bool = False) -> dict[str, int]:
     return versions
 
 
-def get_cached_version(host: PricoHost) -> int | None:
+def get_cached_version(host: PricoHost, *, read_only: bool = False) -> int | None:
     with _VERSION_CACHE_LOCK:
-        return _load_version_cache(runtime_state_path("versions.json")).get(host.value)
+        return _load_version_cache(
+            runtime_state_path("versions.json", migrate=not read_only)
+        ).get(host.value)
 
 
 def _discover_version(
@@ -362,6 +364,7 @@ def _discover_version(
     cancel_event: threading.Event | None,
     automatic: bool = False,
     sequence: int | None = None,
+    read_only_cache: bool = False,
 ) -> _VersionResult:
     """Select evidence for the exact candidate. Never publish a probe here."""
     _check_cancel(cancel_event)
@@ -375,13 +378,18 @@ def _discover_version(
                     cancel_event=cancel_event,
                     automatic=True,
                     sequence=sequence,
+                    read_only_cache=read_only_cache,
                 )
         finally:
             _AUTOMATIC_SLOT.release()
 
     if sequence is None:
         sequence = _issue_sequence(host)
-    cached = get_cached_version(host)
+    cached = (
+        get_cached_version(host, read_only=True)
+        if read_only_cache
+        else get_cached_version(host)
+    )
     result = _VersionResult(host, sequence, cached or 10068510, "cache" if cached else "builtin")
     try:
         endpoint = find_version_fallback(host, cancel_event=cancel_event)
@@ -447,12 +455,14 @@ def _publish_version(
     return result
 
 
-def get_latest_version(
+def get_latest_version_detailed(
     host: PricoHost,
     *,
     on_log: Callable[[str, str], None] | None = None,
     cancel_event: threading.Event | None = None,
-) -> int:
+    persist_cache: bool = True,
+) -> _VersionResult:
+    """Discover the latest TruthVersion and optionally publish it to versions.json."""
     def _log(level: str, msg: str) -> None:
         if on_log is not None:
             on_log(level, msg)
@@ -461,11 +471,35 @@ def get_latest_version(
 
     _check_cancel(cancel_event)
     _log("info", "Detecting the latest TruthVersion from the CDN...")
-    result = _publish_version(_discover_version(host, cancel_event=cancel_event), cancel_event)
+    discovered = _discover_version(
+        host,
+        cancel_event=cancel_event,
+        read_only_cache=not persist_cache,
+    )
+    result = (
+        _publish_version(discovered, cancel_event)
+        if persist_cache
+        else discovered
+    )
     if result.diagnostic:
         _log("warn", result.diagnostic)
     if result.confirmed:
         _log("success", f"Active TruthVersion: {result.version}")
     else:
         _log("warn", f"Unable to confirm live TruthVersion. Using {result.source}: {result.version}")
-    return result.version
+    return result
+
+
+def get_latest_version(
+    host: PricoHost,
+    *,
+    on_log: Callable[[str, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    persist_cache: bool = True,
+) -> int:
+    return get_latest_version_detailed(
+        host,
+        on_log=on_log,
+        cancel_event=cancel_event,
+        persist_cache=persist_cache,
+    ).version

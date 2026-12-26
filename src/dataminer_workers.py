@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from .asset_bundle import AssetBundle
 from .bundle_content_index import BundleContentSummary
+from .cli_json_reports import capture_conversion_outputs
 from .config import (
     MAX_CONVERSION_WORKERS,
     Config,
@@ -135,11 +136,26 @@ def _convert_target_worker(
     *,
     cancel_event: Any | None = None,
 ) -> dict[str, Any]:
-    if len(payload) == 8 and payload[-1] is True:
-        with capture_outputs() as written:
-            result = _convert_file(payload[:-1], cancel_event=cancel_event)
-            result["written_outputs"] = written
-            return result
+    if len(payload) == 8:
+        mode = payload[-1]
+        if mode is True:
+            with capture_outputs() as written:
+                result = _convert_file(payload[:-1], cancel_event=cancel_event)
+                result["written_outputs"] = written
+                return result
+        if mode == "capture_paths":
+            with capture_conversion_outputs() as captured:
+                result = _convert_file(payload[:-1], cancel_event=cancel_event)
+                result["output_paths_written"] = list(captured.written)
+                result["output_paths_existing"] = list(captured.existing)
+                return result
+        if mode == "cleanup_and_paths":
+            with capture_outputs() as written, capture_conversion_outputs() as captured:
+                result = _convert_file(payload[:-1], cancel_event=cancel_event)
+                result["written_outputs"] = written
+                result["output_paths_written"] = list(captured.written)
+                result["output_paths_existing"] = list(captured.existing)
+                return result
     return _convert_file(payload, cancel_event=cancel_event)
 
 
