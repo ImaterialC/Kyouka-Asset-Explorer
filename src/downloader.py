@@ -619,3 +619,93 @@ class RobustDownloader:
             # Also clean up after KeyboardInterrupt or other BaseException paths.
             part_path.unlink(missing_ok=True)
 
+    def fetch_text(
+        self,
+        url: str,
+        *,
+        expected_size: int = 0,
+        expected_md5: str = "",
+        max_bytes: int = 64 * 1024 * 1024,
+        encoding: str = "utf-8",
+    ) -> str:
+        """Fetch a bounded text resource completely in memory with zero disk writes."""
+        if isinstance(max_bytes, bool) or int(max_bytes) <= 0:
+            raise ValueError("max_bytes must be a positive integer.")
+        byte_limit = int(max_bytes)
+        if expected_size > byte_limit:
+            raise DownloadSizeLimitExceeded(
+                f"Manifest size ({expected_size:,} bytes) exceeds the in-memory ceiling "
+                f"({byte_limit:,} bytes)."
+            )
+        if self._cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled by user.")
+
+        normalized_md5 = self._normalize_expected_md5(expected_md5)
+        timeout = (self.settings.connect_timeout, self.settings.read_timeout)
+        attempts = max(1, self.settings.max_retries + 1)
+
+        for attempt in range(1, attempts + 1):
+            if self._cancel_event.is_set():
+                raise DownloadCancelledError("Download cancelled by user.")
+            try:
+                buffer = bytearray()
+                digest = hashlib.md5(usedforsecurity=False) if normalized_md5 else None
+                with self._get_session().get(url, stream=True, timeout=timeout) as resp:
+                    resp.raise_for_status()
+                    response_headers = getattr(resp, "headers", None) or {}
+                    raw_cl = response_headers.get("Content-Length")
+                    if raw_cl not in (None, ""):
+                        try:
+                            parsed_cl = int(str(raw_cl).strip())
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_cl = 0
+                        if parsed_cl > byte_limit:
+                            raise DownloadSizeLimitExceeded(
+                                f"In-memory response declares {parsed_cl:,} bytes; "
+                                f"ceiling is {byte_limit:,} bytes."
+                            )
+                    for chunk in resp.iter_content(chunk_size=64 * 1024):
+                        if self._cancel_event.is_set():
+                            raise DownloadCancelledError("Download cancelled by user.")
+                        if chunk:
+                            next_size = len(buffer) + len(chunk)
+                            if next_size > byte_limit:
+                                raise DownloadSizeLimitExceeded(
+                                    f"In-memory response exceeded ceiling of {byte_limit:,} bytes."
+                                )
+                            if expected_size > 0 and next_size > expected_size:
+                                raise DownloadIntegrityError(
+                                    f"In-memory fetch exceeded expected size: "
+                                    f"expected {expected_size} bytes, received at least {next_size} bytes"
+                                )
+                            buffer.extend(chunk)
+                            if digest is not None:
+                                digest.update(chunk)
+
+                if expected_size > 0 and len(buffer) != expected_size:
+                    raise DownloadIntegrityError(
+                        f"Incomplete in-memory fetch: expected {expected_size} bytes, got {len(buffer)} bytes"
+                    )
+                if digest is not None:
+                    actual_md5 = digest.hexdigest()
+                    if actual_md5 != normalized_md5:
+                        raise DownloadIntegrityError(
+                            f"Content MD5 mismatch: expected {normalized_md5}, got {actual_md5}"
+                        )
+                return bytes(buffer).decode(encoding, errors="replace")
+            except DownloadCancelledError:
+                raise
+            except Exception as exc:
+                if not self._is_retryable_error(exc) or attempt >= attempts:
+                    raise
+                sleep_s = min(10.0, 1.5 * (2 ** (attempt - 1)))
+                waited = 0.0
+                while waited < sleep_s:
+                    if self._cancel_event.is_set():
+                        raise DownloadCancelledError("Download cancelled by user.")
+                    step = min(0.25, sleep_s - waited)
+                    time.sleep(step)
+                    waited += step
+
+        raise RuntimeError("Downloader exited its in-memory retry loop unexpectedly.")
+

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from ..config import ManifestType
@@ -23,13 +24,15 @@ class SoundManifest(AbstractManifest[SoundFile]):
             base_dir=base_dir,
         )
 
-    def _read(self) -> list[SoundFile]:
-        self.download(quiet=True)
-        with self.path.open("r", encoding="utf-8", errors="replace") as f:
-            rows = f.readlines()
+    def _parse_lines(
+        self,
+        rows: Sequence[str],
+        *,
+        parse_errors: list[str] | None = None,
+    ) -> list[SoundFile]:
         files: list[SoundFile] = []
         for row in rows:
-            parsed = parse_manifest_row(row, manifest_name=self.name)
+            parsed = parse_manifest_row(row, manifest_name=self.name, errors_out=parse_errors)
             if parsed is None:
                 continue
             path, _old_hash, new_hash, size = parsed
@@ -44,3 +47,9 @@ class SoundManifest(AbstractManifest[SoundFile]):
                 ),
             )
         return files
+
+    def _read(self) -> list[SoundFile]:
+        self.download(quiet=True)
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
+            rows = f.readlines()
+        return self._parse_lines(rows)

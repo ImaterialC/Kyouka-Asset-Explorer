@@ -99,7 +99,8 @@ Splash artwork convention: assets/Splash_1.jpg, Splash_2.jpg, and so on. assets/
 | :--- | :--- | :--- |
 | Launchers | priconne_asset_extractor.py, kyouka_asset_explorer.py, pae_gui.py | Dispatch GUI/CLI and preserve compatibility. |
 | GUI | src/gui.py | Tkinter tabs, controls, previews, result tables, queues, dialogs, background callbacks. |
-| CLI | src/cli.py | Interactive/non-interactive downloads, previews, presets, manifests, glossary, Spine builder, retries, local Parser Validation Lab, and headless `--update-master-db` JSON/check/force operations. |
+| CLI | src/cli.py | Interactive/non-interactive downloads, previews, presets, manifests, glossary, Spine builder, retries, local Parser Validation Lab, and headless `--update-master-db`/`--list-bundles`/`--manifest` JSON operations. |
+| CLI JSON reports | src/cli_json_reports.py | Schema-v1 dataclasses for `--list-bundles --json` inventory and `--manifest ... --json` sync reports, error redaction, bounded `--bundle-list` loading, and opt-in conversion-output tracking via `ContextVar`. |
 | Pipeline orchestration | src/dataminer.py | Coordinate CDN discovery, downloads, retries, extraction, indexing, and metadata cross-checks. |
 | Settings | src/config.py | Host/manifest enums, dependency detection, persistent settings, path migration, image-format allowlist. |
 | Path safety | src/path_safety.py | Output-root containment, cross-platform Windows path-component validation, and RFC 8089 SQLite file URI normalization via `build_sqlite_file_uri` for Windows extended-length paths. |

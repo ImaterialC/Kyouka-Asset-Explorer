@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 from pathlib import Path, PurePosixPath
 
@@ -59,13 +60,15 @@ class Manifest(
             transfer_name=transfer_name,
         )
 
-    def _read(self) -> list[AssetBundle | CdbFile]:
-        self.download(downloader=self._downloader, mode=self._download_mode, quiet=True)
-        with self.path.open("r", encoding="utf-8", errors="replace") as f:
-            rows = f.readlines()
+    def _parse_lines(
+        self,
+        rows: Sequence[str],
+        *,
+        parse_errors: list[str] | None = None,
+    ) -> list[AssetBundle | CdbFile]:
         files: list[AssetBundle | CdbFile] = []
         for row in rows:
-            parsed = parse_manifest_row(row, manifest_name=self.name)
+            parsed = parse_manifest_row(row, manifest_name=self.name, errors_out=parse_errors)
             if parsed is None:
                 continue
             path, content_md5, pool_token, size = parsed
@@ -84,12 +87,10 @@ class Manifest(
                         )
                     )
                 except ValueError as exc:
-                    _LOGGER.warning(
-                        "Skipping malformed Master Data CDB row in %s (path=%s): %s",
-                        self.name,
-                        path,
-                        exc,
-                    )
+                    msg = f"Malformed Master Data CDB row in {self.name} (path={path}): {exc}"
+                    _LOGGER.warning("Skipping %s", msg)
+                    if parse_errors is not None:
+                        parse_errors.append(msg)
                     continue
             else:
                 files.append(
@@ -104,3 +105,9 @@ class Manifest(
                     )
                 )
         return files
+
+    def _read(self) -> list[AssetBundle | CdbFile]:
+        self.download(downloader=self._downloader, mode=self._download_mode, quiet=True)
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
+            rows = f.readlines()
+        return self._parse_lines(rows)

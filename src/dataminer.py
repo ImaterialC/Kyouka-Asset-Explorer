@@ -23,6 +23,18 @@ from .asset_inventory import (
     _local_file_integrity,
 )
 from .bundle_content_index import BundleContentIndex, BundleContentProfile, BundleContentSummary
+from .cli_json_reports import (
+    BundleInventoryEntry,
+    BundleInventoryResult,
+    BundleSyncItemResult,
+    CliJsonError,
+    IntegrityCheckReport,
+    classify_conversion_error_messages,
+    classify_exception,
+    normalize_optional_md5,
+    normalize_optional_size,
+    safe_relative_posix,
+)
 from .typetree_provider import load_typetree_provider
 from .config import (
     Config,
@@ -140,6 +152,9 @@ class DataminePreview:
     asset_inventory_failures: int = 0
     # Appended to preserve positional compatibility of the pre-existing fields.
     cdb_files: list[CdbFile] = field(default_factory=list)
+    manifest_errors: list[tuple[str, str, BaseException | None]] = field(default_factory=list)
+    cancelled: bool = False
+    policy_skipped_bundles: list[AssetBundle] = field(default_factory=list)
 
     @property
     def total_files(self) -> int:
@@ -233,6 +248,7 @@ def _preview_request_key(
     settings: RuntimeSettings,
     resolved_version: int,
     cdn_path_filter: str = "*",
+    bundle_names: frozenset[str] | None = None,
 ) -> tuple[Any, ...]:
     return (
         manifest_filter,
@@ -247,6 +263,82 @@ def _preview_request_key(
         str(settings.resolve_output_dir()),
         settings.version,
         resolved_version,
+        tuple(sorted(bundle_names)) if bundle_names is not None else None,
+    )
+
+
+def _manifest_item_kind(item: Any) -> str:
+    if isinstance(item, CdbFile):
+        return "cdb"
+    if isinstance(item, SoundFile):
+        return "sound"
+    if isinstance(item, MovieFile):
+        return "movie"
+    return "asset_bundle"
+
+
+def _download_integrity_outcome(
+    status: str,
+    effective_mode: DownloadMode,
+    expected_size: int,
+    content_md5: str,
+    exc: BaseException | None,
+    pool_token: str,
+) -> tuple[str, IntegrityCheckReport, CliJsonError | None]:
+    norm_md5 = normalize_optional_md5(content_md5)
+    has_size = (
+        isinstance(expected_size, int)
+        and not isinstance(expected_size, bool)
+        and expected_size > 0
+    )
+    if status == "downloaded":
+        passed: bool | None = True if (has_size or norm_md5 is not None) else None
+        return (
+            "downloaded",
+            IntegrityCheckReport(
+                size_checked=has_size,
+                md5_checked=norm_md5 is not None,
+                passed=passed,
+            ),
+            None,
+        )
+    if status == "skipped":
+        if effective_mode == DownloadMode.SKIP_ANY:
+            return ("skipped", IntegrityCheckReport(False, False, None), None)
+        if has_size or norm_md5 is not None:
+            return (
+                "reused_cache",
+                IntegrityCheckReport(
+                    size_checked=has_size,
+                    md5_checked=norm_md5 is not None,
+                    passed=True,
+                ),
+                None,
+            )
+        return ("skipped", IntegrityCheckReport(False, False, None), None)
+    if status == "cancelled":
+        err = (
+            classify_exception(exc, default_stage="cancelled", redact_tokens=(pool_token,))
+            if exc is not None
+            else CliJsonError("cancelled", "cancelled", False, "Download cancelled by user.")
+        )
+        return ("cancelled", IntegrityCheckReport(False, False, None), err)
+    if exc is not None:
+        err = classify_exception(exc, default_stage="download", redact_tokens=(pool_token,))
+        if err.cause_code == "integrity_mismatch":
+            is_md5_err = "md5" in str(exc).casefold()
+            checks = IntegrityCheckReport(
+                size_checked=has_size,
+                md5_checked=bool(norm_md5 is not None and is_md5_err),
+                passed=False,
+            )
+        else:
+            checks = IntegrityCheckReport(False, False, None)
+        return ("failed", checks, err)
+    return (
+        "failed",
+        IntegrityCheckReport(False, False, None),
+        CliJsonError("download", "unknown", "unknown", "Download failed."),
     )
 
 
@@ -1306,11 +1398,284 @@ class Dataminer:
         finally:
             dl.close()
 
+    @classmethod
+    def list_bundles_readonly(
+        cls,
+        *,
+        manifest_filter: str,
+        assetbundle_filter: str = "",
+        bundle_names: frozenset[str] | None = None,
+        file_filter: str = "",
+        except_filter: str = "",
+        literal: bool = False,
+        version: int | None = None,
+        settings: RuntimeSettings | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BundleInventoryResult:
+        """List published CDN manifest entries strictly in memory with zero disk writes."""
+        try:
+            manifest_regex = compile_filter(manifest_filter, literal=literal)
+            if bundle_names is None:
+                bundle_regex = compile_filter(assetbundle_filter, literal=literal)
+            else:
+                bundle_regex = None
+            file_regex = compile_filter(file_filter, literal=literal)
+            except_terms = parse_exclude_terms(except_filter)
+        except ValueError as exc:
+            return BundleInventoryResult(
+                status="error",
+                truth_version=str(version) if version is not None else None,
+                manifest_filter=manifest_filter,
+                manifests_matched=(),
+                complete=False,
+                error=classify_exception(exc, default_stage="request"),
+            )
+
+        active = settings if settings is not None else RuntimeSettings()
+        warnings: list[str] = []
+        resolved_version: int | None = version
+        if resolved_version is None:
+            try:
+                ver_res = version_finder.get_latest_version_detailed(
+                    Config.host,
+                    on_log=on_log,
+                    cancel_event=cancel_event,
+                    persist_cache=False,
+                )
+                resolved_version = ver_res.version
+                if not ver_res.confirmed:
+                    warnings.append(
+                        f"Live TruthVersion could not be confirmed; using {ver_res.source} {ver_res.version}."
+                    )
+            except (KeyboardInterrupt, version_finder.VersionDetectionCancelled) as exc:
+                return BundleInventoryResult(
+                    status="cancelled",
+                    truth_version=None,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="cancelled"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BundleInventoryResult(
+                    status="error",
+                    truth_version=None,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="version"),
+                )
+
+        version_str = str(resolved_version)
+        dl = RobustDownloader(active, cancel_event=cancel_event, on_log=on_log)
+        try:
+            top_parse_errors: list[str] = []
+            try:
+                asset_index = AssetManifest(resolved_version, downloader=dl)
+                sub_manifests = asset_index.read_in_memory(dl, parse_errors=top_parse_errors)
+            except (KeyboardInterrupt, DownloadCancelledError) as exc:
+                return BundleInventoryResult(
+                    status="cancelled",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="cancelled"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BundleInventoryResult(
+                    status="error",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="manifest"),
+                )
+
+            complete = True
+            first_error: CliJsonError | None = None
+            if top_parse_errors:
+                complete = False
+                warnings.extend(top_parse_errors[:10])
+                if len(top_parse_errors) > 10:
+                    warnings.append(
+                        f"Skipped {len(top_parse_errors) - 10} additional malformed manifest_assetmanifest row(s)."
+                    )
+                first_error = CliJsonError(
+                    stage="manifest",
+                    cause_code="unknown",
+                    retryable="unknown",
+                    message=(
+                        f"manifest_assetmanifest had {len(top_parse_errors)} malformed row(s); "
+                        "inventory may be incomplete."
+                    ),
+                )
+
+            matched_manifests: list[Manifest | SoundManifest | MovieManifest] = []
+            for sub in sub_manifests:
+                if manifest_regex is None or manifest_regex.search(sub.name):
+                    matched_manifests.append(sub)
+            for extra in (
+                SoundManifest(resolved_version, downloader=dl),
+                MovieManifest(resolved_version, downloader=dl),
+            ):
+                if manifest_regex is None or manifest_regex.search(extra.name):
+                    matched_manifests.append(extra)
+
+            if not matched_manifests:
+                return BundleInventoryResult(
+                    status="no_manifest",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=first_error
+                    or CliJsonError(
+                        stage="manifest",
+                        cause_code="bad_request",
+                        retryable=False,
+                        message=f"No manifests matched filter '{manifest_filter}' for TruthVersion {version_str}.",
+                    ),
+                )
+
+            entries: list[BundleInventoryEntry] = []
+            matched_names = tuple(m.name for m in matched_manifests)
+            for manifest in matched_manifests:
+                if cancel_event is not None and cancel_event.is_set():
+                    return BundleInventoryResult(
+                        status="cancelled",
+                        truth_version=version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=matched_names,
+                        complete=False,
+                        entries=tuple(entries),
+                        warnings=tuple(warnings),
+                        error=CliJsonError(
+                            stage="cancelled",
+                            cause_code="cancelled",
+                            retryable=False,
+                            message="Bundle listing cancelled by user.",
+                        ),
+                    )
+                sub_parse_errors: list[str] = []
+                try:
+                    raw_items = manifest.read_in_memory(dl, parse_errors=sub_parse_errors)
+                except (KeyboardInterrupt, DownloadCancelledError) as exc:
+                    return BundleInventoryResult(
+                        status="cancelled",
+                        truth_version=version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=matched_names,
+                        complete=False,
+                        entries=tuple(entries),
+                        warnings=tuple(warnings),
+                        error=classify_exception(exc, default_stage="cancelled"),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    complete = False
+                    err = classify_exception(exc, default_stage="manifest")
+                    if first_error is None:
+                        first_error = err
+                    warnings.append(f"Failed to read manifest {manifest.name}: {err.message}")
+                    continue
+
+                if sub_parse_errors:
+                    complete = False
+                    warnings.extend(sub_parse_errors[:10])
+                    if len(sub_parse_errors) > 10:
+                        warnings.append(
+                            f"Skipped {len(sub_parse_errors) - 10} additional malformed row(s) in {manifest.name}."
+                        )
+                    if first_error is None:
+                        first_error = CliJsonError(
+                            stage="manifest",
+                            cause_code="unknown",
+                            retryable="unknown",
+                            message=(
+                                f"Manifest {manifest.name} had {len(sub_parse_errors)} malformed row(s); "
+                                "inventory may be incomplete."
+                            ),
+                        )
+
+                if isinstance(manifest, Manifest):
+                    if bundle_names is not None:
+                        selected = [item for item in raw_items if item.name in bundle_names]
+                    elif bundle_regex is not None:
+                        selected = [item for item in raw_items if bundle_regex.search(item.name)]
+                    else:
+                        selected = list(raw_items)
+                else:
+                    if file_regex is not None:
+                        selected = [item for item in raw_items if file_regex.search(item.name)]
+                    else:
+                        selected = list(raw_items)
+
+                included, _excluded = exclude_files_by_terms(selected, except_terms)
+                for item in included:
+                    entries.append(
+                        BundleInventoryEntry(
+                            name=str(item.name),
+                            raw_path=_manifest_raw_path(item),
+                            manifest=manifest.name,
+                            kind=_manifest_item_kind(item),
+                            size_bytes=normalize_optional_size(getattr(item, "size", None)),
+                            content_md5=normalize_optional_md5(getattr(item, "content_md5", None)),
+                        )
+                    )
+
+            name_counts: dict[str, int] = {}
+            for entry in entries:
+                name_counts[entry.name] = name_counts.get(entry.name, 0) + 1
+            dup_names = [name for name, cnt in name_counts.items() if cnt > 1]
+            for dup_name in dup_names[:10]:
+                warnings.append(
+                    f"Duplicate literal bundle name detected ({name_counts[dup_name]} entries): {dup_name}"
+                )
+            if len(dup_names) > 10:
+                warnings.append(
+                    f"{len(dup_names) - 10} additional duplicate literal bundle name(s) detected."
+                )
+
+            if complete:
+                status = "ok"
+                final_error = None
+            elif entries:
+                status = "partial"
+                final_error = first_error
+            else:
+                status = "error"
+                final_error = first_error or CliJsonError(
+                    stage="manifest",
+                    cause_code="unknown",
+                    retryable="unknown",
+                    message="Failed to build complete bundle inventory.",
+                )
+
+            return BundleInventoryResult(
+                status=status,
+                truth_version=version_str,
+                manifest_filter=manifest_filter,
+                manifests_matched=matched_names,
+                complete=complete,
+                entries=tuple(entries),
+                warnings=tuple(warnings),
+                error=final_error,
+            )
+        finally:
+            dl.close()
+
     def preview_targets(
         self,
         *,
         manifest_filter: str,
         assetbundle_filter: str = "",
+        bundle_names: frozenset[str] | None = None,
         file_filter: str = "",
         except_filter: str = "",
         literal: bool = False,
@@ -1321,7 +1686,8 @@ class Dataminer:
     ) -> DataminePreview:
         """Resolve targets using CDN path, filename, and content filters before asset downloads."""
         compile_filter(manifest_filter, literal=literal)
-        compile_filter(assetbundle_filter, literal=literal)
+        if bundle_names is None:
+            compile_filter(assetbundle_filter, literal=literal)
         compile_filter(file_filter, literal=literal)
         except_terms = parse_exclude_terms(except_filter)
 
@@ -1338,6 +1704,7 @@ class Dataminer:
             active,
             self.version,
             cdn_path_filter,
+            bundle_names,
         )
         content_index = (
             BundleContentIndex(active.resolve_output_dir() / ".kyouka_bundle_index.json")
@@ -1392,6 +1759,7 @@ class Dataminer:
             total_m = len(manifests)
             for idx, manifest in enumerate(manifests, start=1):
                 if cancel_event is not None and cancel_event.is_set():
+                    preview.cancelled = True
                     break
                 preview.matched_manifests.append(manifest.name)
                 _emit_stage(
@@ -1400,8 +1768,13 @@ class Dataminer:
                 )
                 try:
                     if isinstance(manifest, Manifest):
+                        raw_selected = (
+                            [item for item in manifest.files if item.name in bundle_names]
+                            if bundle_names is not None
+                            else manifest.get_files(assetbundle_filter, literal=literal)
+                        )
                         selected = filter_files_by_cdn_path(
-                            manifest.get_files(assetbundle_filter, literal=literal),
+                            raw_selected,
                             cdn_path_filter,
                         )
                         included, excluded = exclude_files_by_terms(selected, except_terms)
@@ -1584,6 +1957,7 @@ class Dataminer:
                                 if content is None:
                                     if active.skip_unindexed_content_bundles:
                                         preview.unknown_content_skipped += 1
+                                        preview.policy_skipped_bundles.append(bundle)
                                     else:
                                         preview.unknown_content_bundles += 1
                                         preview.bundles.append(bundle)
@@ -1601,6 +1975,7 @@ class Dataminer:
                                     preview.bundles.append(bundle)
                                 else:
                                     preview.content_filtered_bundles += 1
+                                    preview.policy_skipped_bundles.append(bundle)
                     elif isinstance(manifest, SoundManifest):
                         selected = filter_files_by_cdn_path(
                             manifest.get_files(file_filter, literal=literal),
@@ -1618,8 +1993,12 @@ class Dataminer:
                         preview.movies.extend(included)
                         preview.excluded_targets += excluded
                 except DownloadCancelledError:
+                    preview.cancelled = True
                     break
                 except Exception as exc:
+                    preview.manifest_errors.append(
+                        (manifest.name, f"{type(exc).__name__}: {exc}", exc)
+                    )
                     _emit_log(
                         callbacks,
                         "warn",
@@ -1659,6 +2038,7 @@ class Dataminer:
         *,
         manifest_filter: str,
         assetbundle_filter: str = "",
+        bundle_names: frozenset[str] | None = None,
         file_filter: str = "",
         except_filter: str = "",
         literal: bool = False,
@@ -1668,6 +2048,7 @@ class Dataminer:
         callbacks: DatamineCallbacks | None = None,
         delete_raw_after_convert: bool = False,
         cancel_event: threading.Event | None = None,
+        sync_recorder: list[BundleSyncItemResult] | None = None,
     ) -> DatamineSummary:
         """
         Execute a resilient 3-stage streaming datamine pipeline:
@@ -1692,6 +2073,7 @@ class Dataminer:
             active,
             self.version,
             cdn_path_filter,
+            bundle_names,
         )
         resolved = (
             preview
@@ -1699,6 +2081,7 @@ class Dataminer:
             else self.preview_targets(
                 manifest_filter=manifest_filter,
                 assetbundle_filter=assetbundle_filter,
+                bundle_names=bundle_names,
                 file_filter=file_filter,
                 except_filter=except_filter,
                 literal=literal,
@@ -1709,7 +2092,7 @@ class Dataminer:
             )
         )
 
-        if cancel_event is not None and cancel_event.is_set():
+        if resolved.cancelled or (cancel_event is not None and cancel_event.is_set()):
             return DatamineSummary(cancelled=True)
 
         return self._run_pipeline(
@@ -1730,6 +2113,8 @@ class Dataminer:
                 delete_raw_after_convert is True and not resolved.asset_inventory_failures
             ),
             indexed_local_bundles=resolved.indexed_local_bundles,
+            policy_skipped_bundles=resolved.policy_skipped_bundles,
+            sync_recorder=sync_recorder,
             callbacks=callbacks,
             cancel_event=cancel_event,
         )
@@ -2507,8 +2892,12 @@ class Dataminer:
         callbacks: DatamineCallbacks | None = None,
         delete_raw_after_convert: bool = False,
         cancel_event: threading.Event | None = None,
+        policy_skipped_bundles: list[AssetBundle] | None = None,
+        sync_recorder: list[BundleSyncItemResult] | None = None,
     ) -> DatamineSummary:
         cdb_files = list(cdb_files or ())
+        policy_skipped = list(policy_skipped_bundles or ())
+        output_dir = settings.resolve_output_dir()
         summary = DatamineSummary(
             total_targets=len(bundles) + len(cdb_files) + len(sounds) + len(movies),
             excluded_targets=excluded_targets,
@@ -2518,6 +2907,29 @@ class Dataminer:
             content_indexed_bundles=indexed_local_bundles,
         )
         if summary.total_targets == 0:
+            if sync_recorder is not None and policy_skipped:
+                for skipped_bundle in policy_skipped:
+                    b_path = (
+                        safe_relative_posix(skipped_bundle.path, output_dir)
+                        if Path(skipped_bundle.path).is_file()
+                        else None
+                    )
+                    sync_recorder.append(
+                        BundleSyncItemResult(
+                            name=str(skipped_bundle.name),
+                            raw_path=_manifest_raw_path(skipped_bundle),
+                            manifest=str(getattr(skipped_bundle, "manifest_name", "") or ""),
+                            kind="asset_bundle",
+                            size_bytes=normalize_optional_size(getattr(skipped_bundle, "size", None)),
+                            content_md5=normalize_optional_md5(getattr(skipped_bundle, "content_md5", None)),
+                            bundle_path=b_path,
+                            download_status="skipped",
+                            integrity_checks=IntegrityCheckReport(False, False, None),
+                            conversion_status="skipped_by_policy",
+                            output_paths=(),
+                            error=None,
+                        )
+                    )
             _emit_log(callbacks, "warn", "No files matched the selected filter.")
             return summary
 
@@ -2527,6 +2939,63 @@ class Dataminer:
             + [("sound", s) for s in sounds]
             + [("movie", m) for m in movies]
         )
+        sync_order: list[tuple[str, Any]] = []
+        sync_state: dict[int, dict[str, Any]] = {}
+        download_meta_lock = threading.Lock()
+        download_meta: dict[int, tuple[DownloadMode, BaseException | None]] = {}
+        if sync_recorder is not None:
+            for skipped_bundle in policy_skipped:
+                sync_order.append(("asset_bundle", skipped_bundle))
+                sync_state[id(skipped_bundle)] = {
+                    "download_status": "skipped",
+                    "integrity_checks": IntegrityCheckReport(False, False, None),
+                    "conversion_status": "skipped_by_policy",
+                    "output_paths": (),
+                    "error": None,
+                }
+            for t_kind, t_item in targets:
+                sync_order.append((t_kind, t_item))
+                sync_state[id(t_item)] = {
+                    "download_status": "cancelled",
+                    "integrity_checks": IntegrityCheckReport(False, False, None),
+                    "conversion_status": "not_run",
+                    "output_paths": (),
+                    "error": None,
+                }
+
+        def _finalize_sync_recorder() -> None:
+            if sync_recorder is None:
+                return
+            for t_kind, t_item in sync_order:
+                st = sync_state[id(t_item)]
+                dl_status = str(st["download_status"])
+                b_path: str | None = None
+                if dl_status in {"downloaded", "reused_cache", "skipped"}:
+                    item_local = Path(t_item.path)
+                    if item_local.is_file():
+                        b_path = safe_relative_posix(item_local, output_dir)
+                manifest_name = str(getattr(t_item, "manifest_name", "") or "")
+                if not manifest_name:
+                    if t_kind == "sound":
+                        manifest_name = "soundmanifest"
+                    elif t_kind == "movie":
+                        manifest_name = "movie2manifest"
+                sync_recorder.append(
+                    BundleSyncItemResult(
+                        name=str(t_item.name),
+                        raw_path=_manifest_raw_path(t_item),
+                        manifest=manifest_name,
+                        kind=t_kind,
+                        size_bytes=normalize_optional_size(getattr(t_item, "size", None)),
+                        content_md5=normalize_optional_md5(getattr(t_item, "content_md5", None)),
+                        bundle_path=b_path,
+                        download_status=dl_status,
+                        integrity_checks=st["integrity_checks"],
+                        conversion_status=str(st["conversion_status"]),
+                        output_paths=tuple(st["output_paths"]),
+                        error=st["error"],
+                    )
+                )
         if target_identities:
             # Distinct manifest rows must never race to replace the same raw file.
             destinations: set[Path] = set()
@@ -2549,7 +3018,6 @@ class Dataminer:
         convert_workers = _conversion_worker_count(settings, convert_task_count)
 
         content_filtering_active = content_profile != BundleContentProfile.ALL.value
-        output_dir = settings.resolve_output_dir()
 
         content_index: BundleContentIndex | None = (
             BundleContentIndex(output_dir / ".kyouka_bundle_index.json")
@@ -2668,11 +3136,11 @@ class Dataminer:
         def _download_item(
             kind: str, item: AssetBundle | CdbFile | SoundFile | MovieFile
         ) -> tuple[str, AssetBundle | CdbFile | SoundFile | MovieFile, str, str]:
+            item_mode = settings.mode
+            if kind == "cdb" and item_mode == DownloadMode.SKIP_ANY:
+                # CDB acquisition never permits the explicit cache-integrity bypass.
+                item_mode = DownloadMode.SKIP
             try:
-                item_mode = settings.mode
-                if kind == "cdb" and item_mode == DownloadMode.SKIP_ANY:
-                    # CDB acquisition never permits the explicit cache-integrity bypass.
-                    item_mode = DownloadMode.SKIP
                 if isinstance(item, AbstractManifestFile) and _download_accepts_target_id(
                     item.download
                 ):
@@ -2684,10 +3152,19 @@ class Dataminer:
                     )
                 else:
                     status = item.download(downloader=dl, mode=item_mode, quiet=True)
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, None)
                 return kind, item, status, ""
             except DownloadCancelledError as exc:
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, exc)
                 return kind, item, "cancelled", str(exc)
             except Exception as exc:
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, exc)
                 return kind, item, "failed", f"{type(exc).__name__}: {exc}"
 
         def _record_conversion_failure(
@@ -2700,6 +3177,13 @@ class Dataminer:
                 summary.failed_converts += 1
                 summary.errors.append(err_msg)
                 _emit_log(callbacks, "error", f"  [CONV-FAIL] {err_msg}")
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "failed"
+                    sync_state[id(item)]["output_paths"] = ()
+                    sync_state[id(item)]["error"] = classify_conversion_error_messages(
+                        (err_msg,),
+                        redact_tokens=(str(getattr(item, "hash", "") or ""),),
+                    )
                 pending_failed_records.append(
                     _failed_record_for_target(
                         kind,
@@ -2713,6 +3197,9 @@ class Dataminer:
                 )
             else:
                 summary.skipped_convert += 1
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "disabled"
+                    sync_state[id(item)]["output_paths"] = ()
                 _record_target(kind, item)
             convert_done += 1
             _emit_telemetry(
@@ -2744,6 +3231,9 @@ class Dataminer:
             if cancelled:
                 return
             if not settings.enable_convert:
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "disabled"
+                    sync_state[id(item)]["output_paths"] = ()
                 _record_target(kind, item)
                 if kind == "asset_bundle" and (needs_stage2 or index_asset_inventory):
                     _emit_telemetry(
@@ -2827,9 +3317,15 @@ class Dataminer:
                             "name": item.name,
                         },
                     )
+                    if sync_recorder is not None and id(item) in sync_state:
+                        sync_state[id(item)]["conversion_status"] = "skipped_by_policy"
+                        sync_state[id(item)]["output_paths"] = ()
                     return
 
             summary.content_filtered_bundles += 1
+            if sync_recorder is not None and id(item) in sync_state:
+                sync_state[id(item)]["conversion_status"] = "skipped_by_policy"
+                sync_state[id(item)]["output_paths"] = ()
             _record_target("asset_bundle", item, excluded=True)
             _emit_telemetry(
                 callbacks,
@@ -3318,6 +3814,52 @@ class Dataminer:
                     cleanup.converted(item, result)
                 _record_target(kind, item)
 
+            if sync_recorder is not None and id(item) in sync_state:
+                st = sync_state[id(item)]
+                if worker_errors:
+                    st["conversion_status"] = "failed"
+                    st["output_paths"] = ()
+                    st["error"] = classify_conversion_error_messages(
+                        worker_errors,
+                        redact_tokens=(str(getattr(item, "hash", "") or ""),),
+                    )
+                elif not _conversion_enabled_for_kind(kind, settings):
+                    st["conversion_status"] = "disabled"
+                    st["output_paths"] = ()
+                else:
+                    written_rel = [
+                        rel
+                        for p in (result.get("output_paths_written") or ())
+                        if (rel := safe_relative_posix(p, output_dir)) is not None
+                    ]
+                    existing_rel = [
+                        rel
+                        for p in (result.get("output_paths_existing") or ())
+                        if (rel := safe_relative_posix(p, output_dir)) is not None
+                    ]
+                    if written_rel or int(result.get("converted", 0) or 0) > 0:
+                        st["conversion_status"] = "written"
+                        st["output_paths"] = tuple(sorted(set(written_rel + existing_rel)))
+                    elif existing_rel:
+                        st["conversion_status"] = "skipped_existing"
+                        st["output_paths"] = tuple(sorted(set(existing_rel)))
+                    elif kind == "asset_bundle" and (
+                        content_profile == BundleContentProfile.IMAGES_ONLY.value
+                        or (
+                            settings.convert_images
+                            and not (
+                                settings.convert_text
+                                or settings.convert_storydata
+                                or settings.convert_spine
+                            )
+                        )
+                    ):
+                        st["conversion_status"] = "no_matching_images"
+                        st["output_paths"] = ()
+                    else:
+                        st["conversion_status"] = "skipped_by_policy"
+                        st["output_paths"] = ()
+
             _emit_telemetry(
                 callbacks,
                 {
@@ -3460,8 +4002,13 @@ class Dataminer:
                         literal,
                         content_profile,
                     )
-                    if cleanup is not None and id(c_item) in cleanup.originals:
+                    wants_cleanup = cleanup is not None and id(c_item) in cleanup.originals
+                    if wants_cleanup and sync_recorder is not None:
+                        payload += ("cleanup_and_paths",)
+                    elif wants_cleanup:
                         payload += (True,)
+                    elif sync_recorder is not None:
+                        payload += ("capture_paths",)
                     if use_patched_iter:
                         try:
                             for _idx, res, err in _iter_worker_results(
@@ -3651,6 +4198,24 @@ class Dataminer:
                             "name": obj.name,
                         },
                     )
+                    if sync_recorder is not None and id(obj) in sync_state:
+                        with download_meta_lock:
+                            eff_mode, dl_exc = download_meta.pop(id(obj), (settings.mode, None))
+                        dl_stat, checks, dl_err = _download_integrity_outcome(
+                            status,
+                            eff_mode,
+                            int(getattr(obj, "size", 0) or 0),
+                            str(getattr(obj, "content_md5", "") or ""),
+                            dl_exc,
+                            str(getattr(obj, "hash", "") or ""),
+                        )
+                        sync_state[id(obj)]["download_status"] = dl_stat
+                        sync_state[id(obj)]["integrity_checks"] = checks
+                        sync_state[id(obj)]["error"] = dl_err
+                        if dl_stat in {"failed", "cancelled"}:
+                            sync_state[id(obj)]["conversion_status"] = "not_run"
+                        elif k == "cdb":
+                            sync_state[id(obj)]["conversion_status"] = "disabled"
                     if status == "cancelled":
                         _initiate_cancel()
                     elif not cancelled and len(ready_targets_sink) > ready_count_before:
@@ -3759,9 +4324,11 @@ class Dataminer:
 
         if summary.cancelled or effective_cancel_event.is_set():
             summary.cancelled = True
+            _finalize_sync_recorder()
             _emit_stage(callbacks, "Cancelled by user.")
             return summary
 
+        _finalize_sync_recorder()
         if not settings.enable_convert:
             _emit_log(
                 callbacks,

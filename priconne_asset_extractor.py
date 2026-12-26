@@ -34,36 +34,110 @@ def _read_application_version_fallback() -> str:
     return "unknown"
 
 
+def _has_flag(args: Sequence[str], flag: str) -> bool:
+    prefix = f"{flag}="
+    return any(item == flag or item.startswith(prefix) for item in args)
+
+
+def _flag_value(args: Sequence[str], flag: str) -> str:
+    prefix = f"{flag}="
+    for idx, item in enumerate(args):
+        if item == flag and idx + 1 < len(args):
+            return str(args[idx + 1])
+        if item.startswith(prefix):
+            return item[len(prefix) :]
+    return ""
+
+
 def _ensure_requests(args: Sequence[str] = ()) -> None:
     if importlib.util.find_spec("requests") is None:
-        if "--update-master-db" in args and "--json" in args:
+        missing_msg = (
+            "The 'requests' package is not installed. "
+            "Run: python -m pip install -r requirements.txt"
+        )
+        has_json = "--json" in args
+        if has_json and (
+            "--update-master-db" in args
+            or "--list-bundles" in args
+            or _has_flag(args, "--manifest")
+        ):
             if hasattr(sys.stdout, "reconfigure"):
                 try:
                     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
                 except Exception:  # noqa: BLE001, S110
                     pass
-            payload = {
-                "schema_version": 1,
-                "application_version": _read_application_version_fallback(),
-                "status": "error",
-                "updated": False,
-                "provider": "official_cdb",
-                "db_path": "",
-                "previous_truth_version": None,
-                "truth_version": None,
-                "previous_sha256": None,
-                "sha256": None,
-                "adapter_schema_version": None,
-                "adapter_contract_sha256": None,
-                "table_count": None,
-                "rsa_signature_status": None,
-                "aes_gcm_status": None,
-                "warnings": [],
-                "error": (
-                    "The 'requests' package is not installed. "
-                    "Run: python -m pip install -r requirements.txt"
-                ),
-            }
+            app_ver = _read_application_version_fallback()
+            if "--update-master-db" in args:
+                payload: dict[str, object] = {
+                    "schema_version": 1,
+                    "application_version": app_ver,
+                    "status": "error",
+                    "updated": False,
+                    "provider": "official_cdb",
+                    "db_path": "",
+                    "previous_truth_version": None,
+                    "truth_version": None,
+                    "previous_sha256": None,
+                    "sha256": None,
+                    "adapter_schema_version": None,
+                    "adapter_contract_sha256": None,
+                    "table_count": None,
+                    "rsa_signature_status": None,
+                    "aes_gcm_status": None,
+                    "warnings": [],
+                    "error": missing_msg,
+                }
+            elif "--list-bundles" in args:
+                payload = {
+                    "schema_version": 1,
+                    "application_version": app_ver,
+                    "command": "list_bundles",
+                    "status": "error",
+                    "truth_version": _flag_value(args, "--version") or None,
+                    "manifest_filter": _flag_value(args, "--manifest"),
+                    "manifests_matched": [],
+                    "complete": False,
+                    "count": 0,
+                    "entries": [],
+                    "warnings": [],
+                    "error": {
+                        "stage": "request",
+                        "cause_code": "bad_request",
+                        "retryable": False,
+                        "message": missing_msg,
+                    },
+                }
+            else:
+                payload = {
+                    "schema_version": 1,
+                    "application_version": app_ver,
+                    "command": "sync_bundles",
+                    "status": "error",
+                    "truth_version": _flag_value(args, "--version") or None,
+                    "manifest_filter": _flag_value(args, "--manifest"),
+                    "manifests_matched": [],
+                    "output_dir": _flag_value(args, "--output"),
+                    "effective_settings": {},
+                    "match_count": 0,
+                    "complete": False,
+                    "summary": {
+                        "matched": 0,
+                        "downloaded": 0,
+                        "reused": 0,
+                        "converted": 0,
+                        "skipped": 0,
+                        "failed_downloads": 0,
+                        "failed_conversions": 0,
+                    },
+                    "results": [],
+                    "warnings": [],
+                    "error": {
+                        "stage": "request",
+                        "cause_code": "bad_request",
+                        "retryable": False,
+                        "message": missing_msg,
+                    },
+                }
             print(json.dumps(payload, ensure_ascii=False))
             sys.exit(1)
         print(
@@ -80,8 +154,14 @@ def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     _ensure_requests(args)
 
+    has_headless_op = (
+        "--update-master-db" in args
+        or "--list-bundles" in args
+        or ("--json" in args and _has_flag(args, "--manifest"))
+    )
+
     # Explicit GUI flag or zero arguments -> launch Desktop GUI with CLI fallback
-    if not args or ("--gui" in args and "--update-master-db" not in args):
+    if not args or ("--gui" in args and not has_headless_op):
         try:
             import tkinter as tk
 
@@ -109,7 +189,7 @@ def main(argv: list[str] | None = None) -> None:
             run_interactive()
             return
 
-    if "--cli" in args and "--update-master-db" not in args:
+    if "--cli" in args and not has_headless_op:
         args = [a for a in args if a != "--cli"]
 
     from src.cli import main as cli_main

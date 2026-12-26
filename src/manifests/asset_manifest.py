@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 from pathlib import Path
 
@@ -27,10 +28,12 @@ class AssetManifest(AbstractManifest[Manifest]):
             base_dir=base_dir,
         )
 
-    def _read(self) -> list[Manifest]:
-        self.download(quiet=True)
-        with self.path.open("r", encoding="utf-8", errors="replace") as f:
-            rows = f.readlines()
+    def _parse_lines(
+        self,
+        rows: Sequence[str],
+        *,
+        parse_errors: list[str] | None = None,
+    ) -> list[Manifest]:
         files: list[Manifest] = []
         for row_number, row in enumerate(rows, start=1):
             line = row.strip()
@@ -38,40 +41,40 @@ class AssetManifest(AbstractManifest[Manifest]):
                 continue
             parts = line.split(",")
             if len(parts) < 5:
-                _LOGGER.warning(
-                    "Skipping malformed %s row %d: expected at least 5 columns, got %d.",
-                    self.name,
-                    row_number,
-                    len(parts),
+                msg = (
+                    f"Malformed {self.name} row {row_number}: "
+                    f"expected at least 5 columns, got {len(parts)}."
                 )
+                _LOGGER.warning("Skipping %s", msg)
+                if parse_errors is not None:
+                    parse_errors.append(msg)
                 continue
             path, hash_, _, _, raw_size, *_ = parts
             if not path.strip():
-                _LOGGER.warning(
-                    "Skipping malformed %s row %d with an empty manifest path.",
-                    self.name,
-                    row_number,
-                )
+                msg = f"Malformed {self.name} row {row_number} with an empty manifest path."
+                _LOGGER.warning("Skipping %s", msg)
+                if parse_errors is not None:
+                    parse_errors.append(msg)
                 continue
             try:
                 size = int(raw_size)
             except (TypeError, ValueError, OverflowError):
-                _LOGGER.warning(
-                    "Skipping malformed %s row %d for %s: invalid size %r.",
-                    self.name,
-                    row_number,
-                    path,
-                    raw_size,
+                msg = (
+                    f"Malformed {self.name} row {row_number} for {path}: "
+                    f"invalid size {raw_size!r}."
                 )
+                _LOGGER.warning("Skipping %s", msg)
+                if parse_errors is not None:
+                    parse_errors.append(msg)
                 continue
             if size < 0:
-                _LOGGER.warning(
-                    "Skipping malformed %s row %d for %s: negative size %d.",
-                    self.name,
-                    row_number,
-                    path,
-                    size,
+                msg = (
+                    f"Malformed {self.name} row {row_number} for {path}: "
+                    f"negative size {size}."
                 )
+                _LOGGER.warning("Skipping %s", msg)
+                if parse_errors is not None:
+                    parse_errors.append(msg)
                 continue
             manifest = Manifest(
                 path,
@@ -84,3 +87,9 @@ class AssetManifest(AbstractManifest[Manifest]):
             )
             files.append(manifest)
         return files
+
+    def _read(self) -> list[Manifest]:
+        self.download(quiet=True)
+        with self.path.open("r", encoding="utf-8", errors="replace") as f:
+            rows = f.readlines()
+        return self._parse_lines(rows)

@@ -151,3 +151,11 @@ The standard GUI Filter path can pass `delete_raw_after_convert=True` to `datami
 - Queue updates are atomic and preserve unprocessed entries when a run is cancelled.
 - Queue mutations are serialized across independent application processes by a persistent per-queue OS lock file (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX), in addition to the in-process RLock. The lock covers the complete read/merge/replace/delete transaction. Writes use unique sibling staging files. Read-only loads rely on atomic replacement and do not take the process lock.
 
+
+### Headless CLI JSON contracts (1.0.148)
+
+`src/cli.py` exposes two machine-readable `schema_version: 1` interfaces through `src/cli_json_reports.py`; both write exactly one JSON object to stdout while progress logs stay on stderr, and both classify failures into `error.stage`/`cause_code`/`retryable`/`message` with URLs and pool tokens redacted.
+
+- **`--list-bundles [--manifest REGEX] [--bundle REGEX | --bundle-list PATH] --json`** (`command: "list_bundles"`) returns a read-only manifest-entry inventory (`entries[]` with `name`, `raw_path`, `manifest`, `kind`, `size_bytes`, `content_md5`). It parses manifests in memory via `RobustDownloader.fetch_text()` and never creates runtime state: `runtime_state_path(..., migrate=False)` and the `read_only`/`persist_cache=False` version-cache seams keep `versions.json` untouched.
+- **`--manifest REGEX [--bundle/--bundle-list/--file ...] [--no-convert] --json`** (`command: "sync_bundles"`) runs the normal preview/pipeline and reports per-target `results[]` (`bundle_path`, `download_status`, honest `integrity_checks`, `conversion_status`, `output_paths`, sanitized `error`) plus reconciled `summary` counts and `effective_settings` (`enable_convert`, `delete_raw_after_convert`, resolved `convert_images`). `conversion_status` distinguishes `written`, `skipped_existing`, `skipped_by_policy`, `no_matching_images`, `disabled`, `failed`, and `not_run`; conversion output paths are captured only when JSON recording is opt-in via the `capture_conversion_outputs` `ContextVar`, leaving non-JSON worker payloads unchanged.
+- **`--bundle-list PATH`** accepts a bounded UTF-8 newline-delimited file of exact literal manifest entry names (max 10,000 entries / 2 MiB), mutually exclusive with `--bundle` and `--literal`, and usable with both interfaces.
