@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -26,7 +27,7 @@ def _write_png(path: Path, size: tuple[int, int], color=(0, 0, 0, 0)) -> None:
 class AtlasUtilityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.page = self.root / "atlas.png"
         self.meta = self.root / "atlas.atlas.json"
         image = Image.new("RGBA", (8, 6), (11, 22, 33, 255))
@@ -223,7 +224,7 @@ compact
             return real_import(name, *args, **kwargs)
 
         # Pillow is already imported by the fixture, but load_atlas uses only PNG headers.
-        with unittest.mock.patch("builtins.__import__", side_effect=guarded):
+        with mock.patch("builtins.__import__", side_effect=guarded):
             self.assertEqual(load_atlas(self.meta).regions[0].name, "hero")
 
 
