@@ -21,55 +21,66 @@ import time
 import tkinter as tk
 import weakref
 import webbrowser
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import Any, Callable, Mapping, MutableMapping
+from typing import Any, NamedTuple
+
+from assets import KyoukaSplashScreen, SupportAuthorDialog, apply_window_icon
 
 from . import __version__, version_finder
-from assets import KyoukaSplashScreen, SupportAuthorDialog, apply_window_icon
 from .alias_catalog import AliasCatalog, ensure_user_aliases_template
-from .intent_resolver import IntentResolver
+from .bundle_content_index import BundleContentProfile
 from .cdb_anchor_map import (
     EXPORT_CATEGORIES as CDB_EXPORT_CATEGORIES,
+)
+from .cdb_anchor_map import (
     export_cdb_nonstory_texts,
     format_cdb_export_summary,
     resolve_default_cdb_export_dir,
 )
-from .cli import PRESETS, _format_bytes
-from .download_handoff import (
-    DownloadQueueSummary, DownloadTabEvent, DownloadTabState, QueuedDownloadItem, QueueOrigin,
-    build_queue_preview_rows, compute_advanced_filter_badge, merge_queued_items,
-    queue_item_identity, reconcile_queue_after_run, reduce_download_tab_state,
-    summarize_download_queue,
+from .cdn_explorer_tree import (
+    CdnExplorerTree,
+    ExplorerHandoffPlan,
+    explorer_target_to_metadata_match,
 )
-from .bundle_content_index import BundleContentProfile
+from .cli import PRESETS, _format_bytes
 from .coneshell_v3 import CdbError, inspect_cdb_v3
 from .config import (
     APP_ROOT,
-    Config,
-    DownloadMode,
     HAS_UNITYPY,
     MASTER_DB_SOURCE_CUSTOM,
     MASTER_DB_SOURCE_OFFICIAL_CDB,
     MASTER_DB_SOURCE_ROBO_NINON,
     MAX_CONVERSION_WORKERS,
     MAX_DOWNLOAD_WORKERS,
+    SETTINGS_PATH,
+    Config,
+    DownloadMode,
     RuntimeSettings,
     available_cpu_count,
-    SETTINGS_PATH,
     normalize_image_format,
     runtime_state_path,
     usmtoolkit_adx_test_exe_path,
 )
-from .raw_cleanup import RunCancellation
 from .dataminer import (
     DatamineCallbacks,
     DataminePreview,
     Dataminer,
     DatamineSummary,
+)
+from .db_updater import (
+    MASTER_CDB_DERIVED_PATH,
+    MASTER_DB_PATH,
+    MIN_DERIVED_TABLES,
+    MIN_EXPECTED_TABLES,
+    DatabaseUpdateCancelledError,
+    DatabaseUpdateError,
+    DatabaseUpdater,
+    bundled_database_candidates,
+    master_db_source_details,
 )
 from .delta_update import (
     ManifestTarget,
@@ -80,15 +91,39 @@ from .delta_update import (
     resolve_delta_targets,
     resolve_master_translation_records,
 )
-from .downloader import DownloadCancelledError, RobustDownloader, TransferTelemetryMailbox
-from .manifests.asset_manifest import AssetManifest
-from .manifests.sound_manifest import SoundManifest
-from .manifests.movie_manifest import MovieManifest
-from .cdn_explorer_tree import (
-    CdnExplorerTree,
-    ExplorerHandoffPlan,
-    explorer_target_to_metadata_match,
+from .download_handoff import (
+    DownloadQueueSummary,
+    DownloadTabEvent,
+    DownloadTabState,
+    QueuedDownloadItem,
+    QueueOrigin,
+    build_queue_preview_rows,
+    compute_advanced_filter_badge,
+    merge_queued_items,
+    queue_item_identity,
+    reconcile_queue_after_run,
+    reduce_download_tab_state,
+    summarize_download_queue,
 )
+from .downloader import (
+    DownloadCancelledError,
+    RobustDownloader,
+    TransferTelemetryMailbox,
+)
+from .files.file_container import compile_filter, parse_exclude_terms
+from .intent_resolver import IntentResolver
+from .manifests.asset_manifest import AssetManifest
+from .manifests.movie_manifest import MovieManifest
+from .manifests.sound_manifest import SoundManifest
+from .master_db_translation import iter_category_translation_entries
+from .metadata_asset_links import MetadataAssetMatch, build_metadata_search_plan
+from .metadata_catalog import (
+    CATEGORY_TABLES,
+    MetadataAudit,
+    MetadataCatalog,
+    MetadataSearchResult,
+)
+from .metadata_unity_links import build_unity_inspection_target
 from .preset_capabilities import (
     CDB_ASSETBUNDLE_FILTER,
     CDB_CDN_PATH_FILTER,
@@ -99,6 +134,12 @@ from .preset_capabilities import (
     resolve_preset_capability,
     sanitize_filters_for_capability,
     sanitize_settings_for_capability,
+)
+from .preset_resolver import (
+    PresetResolutionError,
+    build_exact_target_filters,
+    manifest_cdn_path_filter,
+    resolve_preset_targets,
 )
 from .preset_store import (
     PresetStoreError,
@@ -111,14 +152,49 @@ from .progress_telemetry import (
     canonical_telemetry_target_id,
     compute_proc_eligible,
 )
+from .raw_cleanup import RunCancellation
+from .translation_export import (
+    extract_translation_entries,
+    write_translation_entries_table,
+)
+from .typetree_provider import preflight_typetree_path
+from .ui import (
+    CLOSE_ACTION_CANCEL_AND_EXIT,
+    CLOSE_ACTION_MINIMIZE_TO_TRAY,
+    CLOSE_ACTION_PROMPT_BUSY,
+    TRAY_ACTION_QUIT,
+    TRAY_ACTION_RESTORE,
+    DownloadCompleteDialog,
+    DownloadRightPanelWidgets,
+    ExplorerTabWidgets,
+    GlossaryAliasesPanelWidgets,
+    MetadataFooterWidgets,  # noqa: F401 - compatibility export
+    ProgressTelemetryFooter,
+    SubtreeScrollController,
+    TrayController,
+    build_explorer_tab,
+    build_metadata_footer,  # noqa: F401 - compatibility export
+    build_progress_telemetry_footer,
+    cdb_export_scope_code,
+    cdb_export_scope_label,
+    flash_window,
+    resolve_close_action,
+    resolve_completion_attention,
+)
+from .ui.atlas_tab import AtlasInspectRequest, AtlasOperationRequest, AtlasRow, AtlasTab
 from .ui.delta_review_dialog import DeltaReviewDialog
 from .ui.download_tab import DownloadTab, apply_preset_tree_rows
 from .ui.failed_tab import FailedTab
 from .ui.glossary_tab import GlossaryTab
+from .ui.local_converter_tab import LocalConverterTab, LocalConvertRequest
 from .ui.log_tab import LogTab
 from .ui.manifest_inspect_dialog import (
     DELTA_REVIEW_PAGE_SIZE as DELTA_REVIEW_PAGE_SIZE,  # noqa: PLC0414
+)
+from .ui.manifest_inspect_dialog import (
     ManifestInspectDialog,
+)
+from .ui.manifest_inspect_dialog import (
     delta_review_page_indices as _delta_review_page_indices,  # noqa: F401 - compatibility export
 )
 from .ui.manifests_tab import ManifestsTab
@@ -134,71 +210,17 @@ from .ui.metadata_tab import (
     populate_metadata_tree,
     write_metadata_detail,
 )
-from .ui.preview_tab import PreviewTab, clear_preview_tree, populate_preview_rows
-from .ui.settings_tab import SettingsTab, apply_master_db_custom_url_state
-from .ui.spine_tab import SpineTab
-from .ui.local_converter_tab import LocalConvertRequest, LocalConverterTab
 from .ui.palette import COLORS, DANGER_TOOLTIP_COLORS, is_danger_tooltip  # noqa: F401
+from .ui.preview_tab import PreviewTab, clear_preview_tree, populate_preview_rows
 from .ui.quick_guide_dialog import (
     QUICK_GUIDE_SECTIONS as QUICK_GUIDE_SECTIONS,  # noqa: PLC0414
+)
+from .ui.quick_guide_dialog import (
     show_quick_guide,
 )
+from .ui.settings_tab import SettingsTab, apply_master_db_custom_url_state
+from .ui.spine_tab import SpineTab
 from .ui.tooltips import HoverTooltip
-from .ui import (
-    CLOSE_ACTION_CANCEL_AND_EXIT,
-    CLOSE_ACTION_MINIMIZE_TO_TRAY,
-    CLOSE_ACTION_PROMPT_BUSY,
-    DownloadCompleteDialog,
-    DownloadRightPanelWidgets,
-    ExplorerTabWidgets,
-    GlossaryAliasesPanelWidgets,
-    MetadataFooterWidgets,  # noqa: F401 - compatibility export
-    ProgressTelemetryFooter,
-    SubtreeScrollController,
-    TRAY_ACTION_QUIT,
-    TRAY_ACTION_RESTORE,
-    TrayController,
-    build_explorer_tab,
-    build_metadata_footer,  # noqa: F401 - compatibility export
-    build_progress_telemetry_footer,
-    cdb_export_scope_code,
-    cdb_export_scope_label,
-    flash_window,
-    resolve_close_action,
-    resolve_completion_attention,
-)
-from .db_updater import (
-    DatabaseUpdateCancelledError,
-    DatabaseUpdateError,
-    DatabaseUpdater,
-    MASTER_CDB_DERIVED_PATH,
-    MASTER_DB_PATH,
-    MIN_DERIVED_TABLES,
-    MIN_EXPECTED_TABLES,
-    bundled_database_candidates,
-    master_db_source_details,
-)
-from .metadata_asset_links import MetadataAssetMatch, build_metadata_search_plan
-from .metadata_unity_links import build_unity_inspection_target
-from .typetree_provider import preflight_typetree_path
-from .preset_resolver import (
-    PresetResolutionError,
-    build_exact_target_filters,
-    manifest_cdn_path_filter,
-    resolve_preset_targets,
-)
-from .metadata_catalog import (
-    CATEGORY_TABLES,
-    MetadataAudit,
-    MetadataSearchResult,
-    MetadataCatalog,
-)
-from .files.file_container import compile_filter, parse_exclude_terms
-from .translation_export import (
-    extract_translation_entries,
-    write_translation_entries_table,
-)
-from .master_db_translation import iter_category_translation_entries
 
 # Matches masterdata_master_0003.cdb without false-triggering on .cdb.sig
 _CDB_0003_DOWNLOAD_ERROR_RE = re.compile(
@@ -552,6 +574,39 @@ def _bind_inventory_filter(
     return close
 
 
+class _AtlasOutcome(NamedTuple):
+    status: str
+    value: Any
+
+
+def _atlas_display_name(name: str, index: int) -> str:
+    return name if index < 0 else f"{name} [#{index}]"
+
+
+def _format_atlas_result_rows(operation: str, details: Sequence[Mapping[str, Any]]) -> list[AtlasRow]:
+    rows = []
+    for row in details:
+        status = row["status"]
+        path = row.get("path", "")
+        name = _atlas_display_name(row.get("name", path), row.get("index", -1))
+        size = row.get("size")
+        expected = row.get("expected")
+        dimensions = f"{size[0]} x {size[1]}" if size else "-"
+        if status == "wrong_size" and size and expected:
+            dimensions = f"{size[0]}x{size[1]} (exp {expected[0]}x{expected[1]})"
+        parts = [path] if path and status != "extra" else []
+        if operation == "slice" and row.get("mode") == "restored":
+            parts.append("restored")
+        if changes := row.get("changes"):
+            parts.append("Geometry: " + ", ".join(changes))
+        if row.get("changed_pixels") is not None:
+            parts.append(f"changed_pixels={row['changed_pixels']}")
+        if row.get("bbox") is not None:
+            parts.append(f"bbox={row['bbox']}")
+        rows.append((name, row.get("page", "-"), dimensions, status, " · ".join(parts)))
+    return rows
+
+
 class KyoukaAssetExplorerApp:
     """Main Tkinter desktop application for Kyouka Asset Explorer Beta."""
 
@@ -602,7 +657,9 @@ class KyoukaAssetExplorerApp:
         self._download_tab_ui: DownloadTab | None = None
         self._preview_tab_ui: PreviewTab | None = None
         self._preview_render_generation_fallback = 0
+        self._converter_notebook: ttk.Notebook | None = None
         self._local_converter_tab: LocalConverterTab | None = None
+        self._atlas_tab: AtlasTab | None = None
         self._support_dialog: SupportAuthorDialog | None = None
         self._completion_dialog: DownloadCompleteDialog | None = None
         self._pending_completion_data: tuple[DatamineSummary, float | None] | None = None
@@ -875,7 +932,9 @@ class KyoukaAssetExplorerApp:
             "Download": "One continuous target-selection workspace. Double-click an ordinary preset to verify/apply its filters only; edit Manifest, AssetBundle, and File filters, set filename exclusions, post-download bundle content, and download options. Use the separate Preview tab, then Start Download.",
             "Explorer": "Browse all CDN manifests (AssetBundles, Sound, Movie) in a 2-pane folder-and-file Explorer with clickable breadcrumbs, global alias/glossary search, Raw CDN Path toggle, tri-state checkboxes, bounded pagination, and exact handoff to Download without blanket CDN downloads.",
             "Manifests": "Browse the CDN manifest index for the active TruthVersion. Load or refresh manifest lists, inspect individual entries, and send exact targets to Download.",
-            "Converter": "Convert existing .unity3d, .awb, and .usm files from disk without downloading them from the CDN.",
+            "Converter": "Convert local raw assets or inspect, slice, compare and rebuild atlas pages.",
+            "Offline Files": "Convert existing .unity3d, .awb, and .usm files from disk without a CDN download.",
+            "Atlas": "Inspect NGUI or Spine metadata, extract sprites, compare edits or rebuild new PNG pages.",
             "Glossary": "Decode common asset paths, Story IDs, Unit IDs, and project naming conventions. Use this when a filename or identifier is unfamiliar.",
             "Failed": "Review saved download and conversion failures. Retry routes each task through its failed stage and keeps unresolved work in the list.",
             "Spine": "Download the CYSP dependencies for a Unit and build its Spine .skel skeleton file.",
@@ -2049,16 +2108,59 @@ class KyoukaAssetExplorerApp:
         self.notebook.add(self._manifests_tab_ui.frame, text="Manifests")
 
     # ------------------------------------------------------------------
-    # Tab 3: Local Offline Converter
+    # Tab 3: Converter
     # ------------------------------------------------------------------
     def _build_tab_local_converter(self) -> None:
+        converter_host = ttk.Frame(self.notebook, padding=(4, 4))
+        converter_host.columnconfigure(0, weight=1)
+        converter_host.rowconfigure(0, weight=1)
+        self._converter_notebook = ttk.Notebook(converter_host, style="Section.TNotebook")
+        self._converter_notebook.grid(row=0, column=0, sticky="nsew")
+
         self._local_converter_tab = LocalConverterTab(
-            self.notebook,
+            self._converter_notebook,
             on_submit=self._dispatch_local_convert,
             register_tooltip=self._register_widget_tooltip,
             colors=COLORS,
         )
-        self.notebook.add(self._local_converter_tab.frame, text="Converter")
+        self._fit_offline_converter(self._local_converter_tab)
+        self._converter_notebook.add(self._local_converter_tab.frame, text="Offline Files")
+        self._atlas_tab = AtlasTab(
+            self._converter_notebook,
+            on_submit=self._dispatch_atlas_operation,
+            on_inspect=self._dispatch_atlas_inspect,
+            register_tooltip=self._register_widget_tooltip,
+            colors=COLORS,
+        )
+        self._converter_notebook.add(self._atlas_tab.frame, text="Atlas")
+        self.notebook.add(converter_host, text="Converter")
+
+    @staticmethod
+    def _fit_offline_converter(tab: LocalConverterTab) -> None:
+        """Recover the inner notebook's trim and wrap the six options at high DPI."""
+        tab.frame.configure(padding=(6, 4))
+        for card in tab.frame.winfo_children():
+            if isinstance(card, ttk.LabelFrame):
+                card.configure(padding=(6, 3))
+        tab.listbox.master.grid_configure(pady=3)
+        checks = tuple(tab.conversion_checks.values())
+        checks[0].master.grid_configure(pady=3)
+        columns = 0
+
+        def fit_checks(event: tk.Event) -> None:
+            nonlocal columns
+            needed = sum(c.winfo_reqwidth() + 8 for c in checks)
+            desired = len(checks) if needed <= event.width - 36 else 3
+            if columns == desired:
+                return
+            if not columns:
+                for check in checks:
+                    check.pack_forget()
+            columns = desired
+            for i, check in enumerate(checks):
+                check.grid(row=i // columns, column=i % columns, sticky="w", padx=(0, 8))
+
+        tab.frame.bind("<Configure>", fit_checks, add="+")
 
     # ------------------------------------------------------------------
     # Tab 4: Glossary & ID Decoder
@@ -6729,6 +6831,9 @@ class KyoukaAssetExplorerApp:
             was_cancelled = bool(getattr(res, "cancelled", False)) or bool(
                 cancel_ev is not None and cancel_ev.is_set()
             )
+            if isinstance(res, _AtlasOutcome):
+                # A Cancel click after the worker finished cannot undo published pages.
+                was_cancelled = res.status == "cancelled"
             tel_state = getattr(self, "_pipeline_telemetry", None)
             footer = getattr(self, "_telemetry_footer", None)
             pre_mode = tel_state.snapshot(None).mode if tel_state is not None else ""
@@ -8261,6 +8366,118 @@ class KyoukaAssetExplorerApp:
         self._run_in_background(_task, on_done=self._on_pipeline_finished, show_log=True, pipeline_mode=True)
 
     # ------------------------------------------------------------------
+    # Actions: Atlas
+    # ------------------------------------------------------------------
+    def _dispatch_atlas_inspect(self, request: AtlasInspectRequest) -> None:
+        def inspect(cancel: threading.Event) -> Any:
+            from .atlas_utility import load_atlas
+
+            return load_atlas(request.metadata_path, page=request.page_override, cancel=cancel)
+
+        self._run_atlas_job("inspect", inspect)
+
+    def _dispatch_atlas_operation(self, request: AtlasOperationRequest) -> None:
+        def run(cancel: threading.Event) -> Any:
+            from .atlas_utility import compare_atlas, rebuild_atlas, slice_atlas
+
+            if request.operation == "slice" and request.output_dir:
+                return slice_atlas(
+                    request.metadata_path, request.output_dir, page=request.page_override,
+                    restore_canvas=request.restore_canvas, cancel=cancel,
+                )
+            if request.operation == "compare" and request.target_path:
+                return compare_atlas(
+                    request.metadata_path, request.target_path, page=request.page_override,
+                    target_page=request.target_page_override, cancel=cancel,
+                )
+            if request.operation == "rebuild" and request.sprites_dir and request.output_dir:
+                return rebuild_atlas(
+                    request.metadata_path, request.sprites_dir, request.output_dir,
+                    page=request.page_override, cancel=cancel,
+                )
+            raise ValueError("Invalid or incomplete atlas operation.")
+
+        self._run_atlas_job(request.operation, run)
+
+    def _run_atlas_job(self, operation: str, run: Callable[[threading.Event], Any]) -> None:
+        tab = self._atlas_tab
+        if getattr(self, "_closing", False) or tab is None or tab.is_disposed:
+            return
+
+        def active() -> bool:
+            return not getattr(self, "_closing", False) and self._atlas_tab is tab and not tab.is_disposed
+
+        def worker(_cb: DatamineCallbacks, cancel: threading.Event) -> _AtlasOutcome:
+            from .atlas_utility import AtlasCancelled
+
+            try:
+                return _AtlasOutcome("ok", run(cancel))
+            except AtlasCancelled:
+                return _AtlasOutcome("cancelled", operation)
+
+        def done(outcome: _AtlasOutcome) -> None:
+            if not active():
+                return
+            status, result = outcome
+            if status == "cancelled":
+                tab.set_cancelled(operation)
+                self.stage_var.set("Atlas operation cancelled.")
+                self._append_log("warn", f"[WARN] Atlas {operation} cancelled.")
+                return
+
+            if operation == "inspect":
+                diagnostics = [
+                    f"{page.name}: premultiplied alpha, preserve stored RGBA in edits"
+                    for page in result.pages if page.pma
+                ]
+                tab.set_inspect_result(
+                    format_name=result.format,
+                    page_count=len(result.pages),
+                    region_count=len(result.regions),
+                    rows=[
+                        (
+                            _atlas_display_name(r.name, r.index), r.page, f"{r.width} x {r.height}",
+                            "Ready", f"({r.x}, {r.y}) rot={r.rotation}",
+                        )
+                        for r in result.regions
+                    ],
+                    diagnostics=diagnostics,
+                )
+                stage = f"Atlas · {tab.summary_var.get()}"
+            else:
+                diagnostics = result.diagnostics
+                if operation == "compare":
+                    differences = len(result.details) - result.counts["unchanged"]
+                    stage = f"Atlas compare · {differences} of {len(result.details)} rows differ"
+                elif operation == "rebuild":
+                    stage = f"Atlas rebuild · {result.counts['replaced']} replaced"
+                else:
+                    stage = f"Atlas slice · {result.counts['sliced']} sprites"
+                tab.set_operation_result(
+                    operation=operation, counts=result.counts,
+                    rows=_format_atlas_result_rows(operation, result.details),
+                    diagnostics=diagnostics,
+                )
+            self.stage_var.set(stage)
+            self._append_log("info", f"[INFO] Atlas · {tab.summary_var.get()}")
+            for warning in diagnostics:
+                self._append_log("warn", f"[WARN] {warning}")
+
+        def error(exc: Exception) -> None:
+            if not active():
+                return
+            # The shared error dispatcher has already logged the exception.
+            tab.set_error(operation, str(exc))
+            self.stage_var.set(f"Atlas {operation} failed.")
+            messagebox.showerror("Error", str(exc))
+
+        # Leave the busy notice to the shared runner without changing the active job's status.
+        if not getattr(self, "_busy", False):
+            tab.set_running(operation)
+            self.stage_var.set(f"Running atlas {operation}...")
+        self._run_in_background(worker, on_done=done, on_error=error, show_log=False, pipeline_mode=False)
+
+    # ------------------------------------------------------------------
     # Actions: Retry Failed
     # ------------------------------------------------------------------
     def _refresh_failed_table(self) -> None:
@@ -8561,6 +8778,9 @@ class KyoukaAssetExplorerApp:
             action = CLOSE_ACTION_CANCEL_AND_EXIT
 
         self._closing = True
+        atlas_tab = getattr(self, "_atlas_tab", None)
+        if atlas_tab is not None:
+            atlas_tab.dispose()
         self._supersede_probe()
         tray = getattr(self, "_tray_controller", None)
         if tray is not None:

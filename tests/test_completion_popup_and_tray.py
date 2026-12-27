@@ -19,13 +19,13 @@ from src.gui import KyoukaAssetExplorerApp
 from src.ui.completion_dialog import (
     DEFAULT_DONE_GIF_PATH,
     DONE_GIF_PATHS,
-    format_total_download_size,
-    DownloadCompleteDialog,
     MAX_GIF_FRAMES,
     MAX_GIF_SIZE,
+    DownloadCompleteDialog,
     build_completion_header,
     compute_gif_budget,
     format_elapsed_duration,
+    format_total_download_size,
     resolve_completion_output_dir,
 )
 from src.ui.tray_controller import (
@@ -212,6 +212,7 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
             "import src.ui.delta_review_dialog; "
             "import src.ui.local_converter_tab; "
             "import src.ui.quick_guide_dialog; "
+            "import src.ui.atlas_tab; "
             "assert 'PIL' not in sys.modules; "
             "import src.ui.tray_controller; "
             "import src.ui.completion_dialog; "
