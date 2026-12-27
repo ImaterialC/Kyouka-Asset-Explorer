@@ -56,8 +56,13 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
             "Run: python -m pip install -r requirements.txt"
         )
         has_json = "--json" in args
+        atlas_op = next(
+            (op for op in ("slice", "compare", "rebuild") if _has_flag(args, f"--atlas-{op}")),
+            None,
+        )
         if has_json and (
-            "--update-master-db" in args
+            atlas_op is not None
+            or "--update-master-db" in args
             or "--list-bundles" in args
             or _has_flag(args, "--manifest")
         ):
@@ -67,8 +72,16 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
                 except Exception:  # noqa: BLE001, S110
                     pass
             app_ver = _read_application_version_fallback()
-            if "--update-master-db" in args:
+            if atlas_op is not None:
                 payload: dict[str, object] = {
+                    "operation": atlas_op,
+                    "outcome": "error",
+                    "counts": {},
+                    "details": [],
+                    "diagnostics": [missing_msg],
+                }
+            elif "--update-master-db" in args:
+                payload = {
                     "schema_version": 1,
                     "application_version": app_ver,
                     "status": "error",
@@ -155,7 +168,8 @@ def main(argv: list[str] | None = None) -> None:
     _ensure_requests(args)
 
     has_headless_op = (
-        "--update-master-db" in args
+        any(item.startswith(("--atlas-", "--restore-canvas")) for item in args)
+        or "--update-master-db" in args
         or "--list-bundles" in args
         or ("--json" in args and _has_flag(args, "--manifest"))
     )

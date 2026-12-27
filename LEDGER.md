@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.0.148
+**Ledger revision:** 1.0.149
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
 
@@ -24,6 +24,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.0.149 — M-08A offline Atlas Utility.** Adds bounded Slice, Compare, and Rebuild operations for NGUI/Spine atlas metadata and PNG derivatives through `src.atlas_utility` and the headless CLI. Source PNGs and atlas metadata remain read-only; writes are preflighted and confined to user-selected output paths. See [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map) and [Unity pipeline](docs/ledger/UNITY_PIPELINE.md#offline-atlas-utility).
 
 **1.0.148 — CLI bundle inventory and sync JSON.** `--list-bundles --json` emits a read-only schema-v1 manifest-entry inventory and `--manifest ... --json` emits a per-bundle sync report with honest integrity checks, conversion outcomes, and sanitized errors; `--bundle-list <path>` adds bounded exact-literal multi-bundle targeting, and read-only paths never create or migrate runtime state. See [Download pipeline](docs/ledger/DOWNLOAD_PIPELINE.md#headless-cli-json-contracts-10148) and [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map).
 
