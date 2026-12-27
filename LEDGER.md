@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.0.150
+**Ledger revision:** 1.0.151
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
 
@@ -24,6 +24,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.0.151 — Merged-PR Riri teardown dispatch.** The slices workflow dispatches Riri teardown against the default branch for same-repository merged PRs, targeting the PR-specific mirror.
 
 **1.0.150 — M-08B Converter Atlas UI.** Adds an Atlas sub-tab beside Offline Files in Converter. `AtlasTab` owns form state, immutable requests, bounded result rendering, and disposal; `src/gui.py` lazily dispatches the existing Atlas Utility through the shared background runner. See [Delta and GUI](docs/ledger/DELTA_AND_GUI.md) and [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map).
 

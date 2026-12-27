@@ -21,7 +21,32 @@ on:
 permissions: {}
 
 jobs:
+  # Merged PRs use the base branch ref. Riri v4.0.74 accepts only
+  # refs/pull/<number>/{merge,head} for direct PR events.
+  merged-cleanup:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref != 'ai-slices' &&
+      !endsWith(github.event.pull_request.head.ref, '-ai-slices')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Riri teardown on the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          gh workflow run riri-ai-slices.yml --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" -f mode=teardown -f "pr_number=$PR_NUMBER"
+
   publish:
+    if: github.event_name != 'pull_request' || github.event.action != 'closed' || !github.event.pull_request.merged
     permissions:
       contents: write
     uses: ImaterialC/Riri-the-splitter/.github/workflows/publish-ai-slices.yml@0e9d5ddae0be3a6f3593662541012903f1f507dc # v4.0.74
