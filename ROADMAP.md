@@ -32,7 +32,7 @@ Slice 0 adds 46 skill-column anchors to the derived Master DB adapter. Sparse fi
 
 ### 2. M-08 — All-in-One Atlas Utility
 
-**Status:** owner-approved Option B scope amendment; execute after M-09.
+**Status:** Complete at v1.0.150 (M-08A backend/CLI in v1.0.149; M-08B Converter Atlas UI in v1.0.150).
 
 - Build a clean-room, cross-platform Python + Pillow utility with no .NET 6 dependency.
 - Support **Slice**, **Compare**, and **Rebuild PNG derivative** for both:

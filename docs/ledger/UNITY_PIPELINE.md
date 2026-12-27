@@ -2,6 +2,10 @@
 
 ## Content-aware Unity inspection and extraction
 
+## Offline Atlas Utility
+
+`src/atlas_utility.py` provides bounded Slice, Compare, and Rebuild operations for supported NGUI and Spine atlas metadata with PNG pages. The headless CLI exposes `--atlas-slice`, `--atlas-compare`, and `--atlas-rebuild` with optional JSON results. Operations preserve source metadata/pages; Rebuild preflights replacement PNGs and output paths before writing new pages. Restored Slice canvases are inspection outputs and are rejected as Rebuild replacements.
+
 Local Unity loading checks an explicit non-Unity extension denylist and rejects SQLite, Coneshell, and CDB magic before calling UnityPy. Extensionless CDN bundles remain supported. TextAsset JSON fallback uses one bounded parse and reports partial extraction when invalid nested values are skipped. Story command walking enforces per-command and total argument limits, with exact-limit input reported as complete. TypeTree provider reuse revalidates file content before accepting a cached fingerprint.
 
 CYSP conversion resolves parts beneath the configured root, validates regular-file identity across open/read, and charges full file sizes including cached bases against aggregate limits. Animation counts are checked before payload reads.

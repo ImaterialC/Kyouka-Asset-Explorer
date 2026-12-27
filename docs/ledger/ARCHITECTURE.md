@@ -98,7 +98,8 @@ Splash artwork convention: assets/Splash_1.jpg, Splash_2.jpg, and so on. assets/
 | Area | Main files | Responsibility |
 | :--- | :--- | :--- |
 | Launchers | priconne_asset_extractor.py, kyouka_asset_explorer.py, pae_gui.py | Dispatch GUI/CLI and preserve compatibility. |
-| GUI | src/gui.py | Tkinter tabs, controls, previews, result tables, queues, dialogs, background callbacks. |
+| Offline atlas utility | src/atlas_utility.py, src/cli.py | Slice, compare, and rebuild PNG atlases from supported NGUI/Spine metadata without modifying source files. |
+| GUI | src/gui.py, src/ui/atlas_tab.py | Tkinter shell and workflows; Converter keeps Offline Files first and hosts Atlas as a lazy, background-dispatched view. |
 | CLI | src/cli.py | Interactive/non-interactive downloads, previews, presets, manifests, glossary, Spine builder, retries, local Parser Validation Lab, and headless `--update-master-db`/`--list-bundles`/`--manifest` JSON operations. |
 | CLI JSON reports | src/cli_json_reports.py | Schema-v1 dataclasses for `--list-bundles --json` inventory and `--manifest ... --json` sync reports, error redaction, bounded `--bundle-list` loading, and opt-in conversion-output tracking via `ContextVar`. |
 | Pipeline orchestration | src/dataminer.py | Coordinate CDN discovery, downloads, retries, extraction, indexing, and metadata cross-checks. |
