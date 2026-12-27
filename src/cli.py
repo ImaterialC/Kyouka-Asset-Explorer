@@ -799,7 +799,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Number of parallel parsing/conversion worker processes (1-8)",
     )
     parser.add_argument("--version", type=int, help="Override TruthVersion manually")
-    parser.add_argument("--output", help="Output folder for downloaded files")
+    parser.add_argument("--output", help="Download folder or new atlas output directory")
+    atlas = parser.add_argument_group("Offline PNG atlas utility")
+    actions = atlas.add_mutually_exclusive_group()
+    actions.add_argument("--atlas-slice", metavar="META", help="Slice upright PNGs into --output")
+    actions.add_argument("--atlas-compare", metavar="META", help="Compare with --atlas-target")
+    actions.add_argument("--atlas-rebuild", metavar="META", help="Rebuild PNG pages into --output")
+    atlas.add_argument("--atlas-page", metavar="PNG", help="Override a single input page")
+    atlas.add_argument("--atlas-target", metavar="META_OR_FOLDER", help="Atlas or tight sprite folder")
+    atlas.add_argument("--atlas-target-page", metavar="PNG", help="Override a single target page")
+    atlas.add_argument("--atlas-sprites", metavar="DIR", help="Partial tight replacements for Rebuild")
+    atlas.add_argument("--restore-canvas", action="store_true", help="Restore margins for Slice inspection")
     parser.add_argument(
         "--retry-failed",
         action="store_true",
@@ -959,7 +969,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit exactly one UTF-8 JSON result object on stdout (requires --update-master-db, --list-bundles, or --manifest)",
+        help="Emit one UTF-8 JSON object for an atlas, --update-master-db, --list-bundles, or --manifest operation",
     )
     parser.add_argument(
         "--force",
@@ -1911,9 +1921,85 @@ def run_interactive() -> None:
             print("Unknown selection. Enter a number from 0 to 7.")
 
 
+def _run_atlas(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: list[str]) -> int:
+    import json
+    from pathlib import Path
+
+    from .atlas_utility import AtlasCancelled, compare_atlas, rebuild_atlas, slice_atlas
+
+    operations = {
+        "slice": (args.atlas_slice, {"--output"}, {"--restore-canvas"}),
+        "compare": (args.atlas_compare, {"--atlas-target"}, {"--atlas-target-page"}),
+        "rebuild": (args.atlas_rebuild, {"--atlas-sprites", "--output"}, set()),
+    }
+    operation = next((op for op, (meta, _, _) in operations.items() if meta is not None), None)
+    if operation is None:
+        parser.error("Atlas options require --atlas-slice, --atlas-compare, or --atlas-rebuild")
+    metadata, required, optional = operations[operation]
+    option = f"--atlas-{operation}"
+    allowed = {option, "--atlas-page", "--json"} | required | optional
+    # Inspect explicit switches, including values equal to downloader defaults.
+    seen = set()
+    for token in argv:
+        if token.startswith("--"):
+            flag = token.partition("=")[0]
+            if flag not in allowed or flag in seen:
+                parser.error(f"Unexpected or repeated option for {option}: {flag}")
+            seen.add(flag)
+    for flag in sorted(required | {option}):
+        if flag not in seen:
+            parser.error(f"{option} requires {flag}")
+    for flag in seen - {"--restore-canvas", "--json"}:
+        if not getattr(args, flag[2:].replace("-", "_")).strip():
+            parser.error(f"{flag} requires a nonempty path")
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+    try:
+        if operation == "slice":
+            result = slice_atlas(metadata, args.output, page=args.atlas_page, restore_canvas=args.restore_canvas)
+        elif operation == "compare":
+            if args.atlas_target_page and Path(args.atlas_target).expanduser().is_dir():
+                parser.error("--atlas-target-page requires a metadata target")
+            result = compare_atlas(metadata, args.atlas_target, page=args.atlas_page,
+                                   target_page=args.atlas_target_page)
+        else:
+            result = rebuild_atlas(metadata, args.atlas_sprites, args.output, page=args.atlas_page)
+        payload = {"outcome": "ok", **vars(result)}
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+        cancelled = isinstance(exc, (AtlasCancelled, KeyboardInterrupt))
+        payload = {
+            "operation": operation,
+            "outcome": "cancelled" if cancelled else "error",
+            "counts": {},
+            "details": [],
+            "diagnostics": [(str(exc) or type(exc).__name__)[:4096]],
+        }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"Atlas {operation} {payload['outcome']}", *(f"{k}={v}" for k, v in payload["counts"].items()))
+        for message in payload["diagnostics"]:
+            print(message, file=sys.stderr)
+        if operation == "compare":
+            for row in payload["details"]:
+                if row["status"] != "unchanged":
+                    print(json.dumps(row, ensure_ascii=False))
+    return 0 if payload["outcome"] == "ok" else 1
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = _build_arg_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if any(item.startswith(("--atlas-", "--restore-canvas")) for item in argv):
+        parser.allow_abbrev = False
+        if "--app-version" in argv:
+            parser.error("Atlas operations cannot be combined with --app-version")
     args = parser.parse_args(argv)
+    if args.restore_canvas or any(k.startswith("atlas_") and v is not None for k, v in vars(args).items()):
+        sys.exit(_run_atlas(parser, args, argv))
     has_sample_cmd = bool(args.validate_sample or args.inspect_cdb)
     has_export_cdb = bool(args.export_cdb_text)
     has_export_unity = bool(args.export_unity_text)
