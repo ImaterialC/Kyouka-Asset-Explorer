@@ -1,13 +1,13 @@
 """Characterization tests for the offline Converter tab (M-09 PR 2)."""
 from __future__ import annotations
 
-from contextlib import nullcontext
-from pathlib import Path
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tkinter import ttk
 from unittest.mock import Mock, patch
 
 from src.config import DownloadMode, RuntimeSettings
@@ -137,7 +137,15 @@ class LocalConverterTabCharacterizationTests(unittest.TestCase):
                 converter_tab = root.nametowidget(tab_id)
                 break
         self.assertIsNotNone(converter_tab)
-        controls = _find_converter_controls(converter_tab)
+        self.assertEqual(
+            [app._converter_notebook.tab(tab, "text") for tab in app._converter_notebook.tabs()],
+            ["Offline Files", "Atlas"],
+        )
+        self.assertEqual(
+            app._converter_notebook.select(),
+            str(app._local_converter_tab.frame),
+        )
+        controls = _find_converter_controls(app._local_converter_tab.frame)
         return root, app, controls
 
     def test_defaults_and_empty_submit_shows_info_without_dispatch(self) -> None:
@@ -451,6 +459,7 @@ class LocalConverterTabStandaloneTests(unittest.TestCase):
 
     def test_callback_lifecycle_immutable_snapshot_and_tooltips(self) -> None:
         from dataclasses import FrozenInstanceError
+
         from src.ui.local_converter_tab import CLEAR_LIST_TOOLTIP, OVERWRITE_TOOLTIP
 
         f1 = Path("C:/tmp/sample_1.unity3d")

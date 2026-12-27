@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.0.149
+**Ledger revision:** 1.0.150
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
 
@@ -24,6 +24,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.0.150 — M-08B Converter Atlas UI.** Adds an Atlas sub-tab beside Offline Files in Converter. `AtlasTab` owns form state, immutable requests, bounded result rendering, and disposal; `src/gui.py` lazily dispatches the existing Atlas Utility through the shared background runner. See [Delta and GUI](docs/ledger/DELTA_AND_GUI.md) and [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map).
 
 **1.0.149 — M-08A offline Atlas Utility.** Adds bounded Slice, Compare, and Rebuild operations for NGUI/Spine atlas metadata and PNG derivatives through `src.atlas_utility` and the headless CLI. Source PNGs and atlas metadata remain read-only; writes are preflighted and confined to user-selected output paths. See [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map) and [Unity pipeline](docs/ledger/UNITY_PIPELINE.md#offline-atlas-utility).
 
