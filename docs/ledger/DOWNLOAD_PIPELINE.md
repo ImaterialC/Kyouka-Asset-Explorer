@@ -31,6 +31,8 @@ For JP AssetBundle manifest rows in the currently inspected five/six-column form
 
 A bundle downloaded in normal Skip mode with a valid manifest MD5 can be reported as size-and-MD5 verified. A file deliberately accepted under Skip Any must not be described as integrity-verified. For research samples, keep the manifest snapshot and independently recorded file identity alongside the verification result.
 
+For missing raw `.unity3d` targets in normal Skip mode, the pipeline can reuse an exact size and manifest-MD5 match under the output root. It probes stripped sibling names first, then searches a bounded lazy size index. It rechecks the copy before atomic publication and preserves the source bytes. A hit counts as skipped, retains the reused raw file during cleanup, and reports `reused_cache` with size and MD5 verification in manifest JSON. Redownload and Skip Any bypass this search.
+
 ### Filters: do not conflate their scope
 
 | Filter | Asset manifest | Sound/movie manifest |

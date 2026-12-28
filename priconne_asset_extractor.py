@@ -49,6 +49,12 @@ def _flag_value(args: Sequence[str], flag: str) -> str:
     return ""
 
 
+def _has_bundle_name_option(args: Sequence[str]) -> bool:
+    return any(_has_flag(args, flag) for flag in (
+        "--normalize-bundle-names", "--revert-bundle-names", "--bundle-family", "--batch-id", "--apply",
+    ))
+
+
 def _ensure_requests(args: Sequence[str] = ()) -> None:
     if importlib.util.find_spec("requests") is None:
         missing_msg = (
@@ -62,6 +68,7 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
         )
         if has_json and (
             atlas_op is not None
+            or _has_bundle_name_option(args)
             or "--update-master-db" in args
             or "--list-bundles" in args
             or _has_flag(args, "--manifest")
@@ -79,6 +86,23 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
                     "counts": {},
                     "details": [],
                     "diagnostics": [missing_msg],
+                }
+            elif _has_bundle_name_option(args):
+                undo = _has_flag(args, "--revert-bundle-names")
+                payload = {
+                    "schema_version": 1,
+                    "application_version": app_ver,
+                    "command": "revert_bundle_names" if undo else "normalize_bundle_names",
+                    "dry_run": not _has_flag(args, "--apply"),
+                    "outcome": "error",
+                    "root": _flag_value(args, "--revert-bundle-names" if undo else "--normalize-bundle-names"),
+                    "mode": "revert" if undo else (_flag_value(args, "--bundle-family") or "auto"),
+                    "batch_id": _flag_value(args, "--batch-id") or None,
+                    "journal_path": None,
+                    "counts": {},
+                    "items": [],
+                    "warnings": [],
+                    "error": missing_msg,
                 }
             elif "--update-master-db" in args:
                 payload = {
@@ -169,6 +193,7 @@ def main(argv: list[str] | None = None) -> None:
 
     has_headless_op = (
         any(item.startswith(("--atlas-", "--restore-canvas")) for item in args)
+        or _has_bundle_name_option(args)
         or "--update-master-db" in args
         or "--list-bundles" in args
         or ("--json" in args and _has_flag(args, "--manifest"))

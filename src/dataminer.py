@@ -14,15 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from . import version_finder
-from .raw_cleanup import RawCleanup
 from .abc.abstract_manifest_file import AbstractManifestFile
 from .asset_bundle import AssetBundle
 from .asset_inventory import (
-    AssetInventory,
     INVENTORY_FILENAME,
+    AssetInventory,
     _local_file_integrity,
 )
-from .bundle_content_index import BundleContentIndex, BundleContentProfile, BundleContentSummary
+from .bundle_content_index import (
+    BundleContentIndex,
+    BundleContentProfile,
+    BundleContentSummary,
+)
 from .cli_json_reports import (
     BundleInventoryEntry,
     BundleInventoryResult,
@@ -35,71 +38,102 @@ from .cli_json_reports import (
     normalize_optional_size,
     safe_relative_posix,
 )
-from .typetree_provider import load_typetree_provider
 from .config import (
-    Config,
-    DownloadMode,
+    APP_ROOT,
     HAS_UNITYPY,
     MASTER_DB_SOURCE_OFFICIAL_CDB,
     MAX_DOWNLOAD_WORKERS,
-    available_cpu_count,
+    Config,
+    DownloadMode,
     RuntimeSettings,
+    available_cpu_count,
     get_master_db_path,
     runtime_state_path,
 )
 from .cysp2skel import Cysp2Skel
 from .dataminer_workers import (
-    MAX_BUNDLE_INSPECTION_WORKERS,
     _IN_PROCESS_UNITYPY_LOCK,  # noqa: F401
     _ORIG_CONVERT_TARGET_WORKER,  # noqa: F401
     _ORIG_INSPECT_BUNDLE_CONTENT_WORKER,  # noqa: F401
-    _StreamingStagePool,
-    _bundle_inspection_worker_count as _bundle_inspection_worker_count_impl,
-    _conversion_worker_count as _conversion_worker_count_impl,
+    MAX_BUNDLE_INSPECTION_WORKERS,
     _convert_file,  # noqa: F401
     _convert_target_worker,
     _get_process_pool_cancel_event,  # noqa: F401
     _initialize_process_pool_cancel_event,  # noqa: F401
     _inspect_bundle_content_worker,
     _is_external_process_cancelled,
-    _iter_worker_results as _iter_worker_results_impl,
     _run_thread_convert_worker,  # noqa: F401
+    _StreamingStagePool,
 )
-from .db_updater import DatabaseUpdater, MASTER_DB_PATH, bundled_database_candidates
-from .downloader import DownloadCancelledError, RobustDownloader, TransferTelemetryMailbox
-from .download_handoff import is_cdb_or_sig_path, queue_item_identity, validate_queue_match
+from .dataminer_workers import (
+    _bundle_inspection_worker_count as _bundle_inspection_worker_count_impl,
+)
+from .dataminer_workers import (
+    _conversion_worker_count as _conversion_worker_count_impl,
+)
+from .dataminer_workers import (
+    _iter_worker_results as _iter_worker_results_impl,
+)
+from .db_updater import MASTER_DB_PATH, DatabaseUpdater, bundled_database_candidates
+from .download_handoff import (
+    is_cdb_or_sig_path,
+    queue_item_identity,
+    validate_queue_match,
+)
+from .downloader import (
+    DownloadCancelledError,
+    RobustDownloader,
+    TransferTelemetryMailbox,
+)
 from .failed_task_store import (
     FAILED_TASKS_LOCK as _FAILED_TASKS_LOCK,
+)
+from .failed_task_store import (
     clear_failed_records as _clear_failed_records_at_path,
+)
+from .failed_task_store import (
     failed_record_for_target as _failed_record_for_target,
+)
+from .failed_task_store import (
     failed_record_identity as _failed_record_identity,  # noqa: F401
+)
+from .failed_task_store import (
     failed_tasks_process_lock as _failed_tasks_process_lock,
+)
+from .failed_task_store import (
     load_failed_records as _load_failed_records_at_path,
+)
+from .failed_task_store import (
     save_failed_records as _save_failed_records_at_path,
 )
 from .files import CdbFile, MovieFile, SoundFile
 from .files.file_container import (
     compile_filter,
-    filter_files_by_cdn_path,
     exclude_files_by_terms,
+    filter_files_by_cdn_path,
     parse_exclude_terms,
 )
+from .local_bundle_reuse import LocalBundleReuseIndex, LocalReuseCancelled
 from .local_convert_planner import (
     build_local_conversion_record,
-    conversion_enabled_for_kind as _conversion_enabled_for_kind,
-    discover_local_conversion_files as _discover_local_conversion_files,  # noqa: F401
     prepare_local_conversion_plan,
+)
+from .local_convert_planner import (
+    conversion_enabled_for_kind as _conversion_enabled_for_kind,
+)
+from .local_convert_planner import (
+    discover_local_conversion_files as _discover_local_conversion_files,  # noqa: F401
 )
 from .manifests import AssetManifest, Manifest, MovieManifest, SoundManifest
 from .mdb import MDB
-from .metadata_catalog import MetadataCatalog
 from .metadata_asset_links import (
     MetadataAssetMatch,
     MetadataAssetQuery,
     build_exact_regex,
+    build_metadata_search_plan,
     iter_manifest_asset_matches,
 )
-from .metadata_asset_links import build_metadata_search_plan
+from .metadata_catalog import MetadataCatalog
 from .metadata_unity_links import (
     build_metadata_unity_link_rows,
     collect_metadata_japanese_texts,
@@ -110,14 +144,18 @@ from .progress_telemetry import (
     compute_proc_eligible,
     item_canonical_telemetry_id,
 )
+from .raw_cleanup import RawCleanup
 from .retry_planner import (
     build_cdn_conversion_retry_jobs,
     build_cdn_download_retry_batch,
-    build_retry_target as _build_retry_target,  # noqa: F401
     build_retry_telemetry_plan,
     plan_cdn_conversion_retry_group,
     plan_retry_groups,
 )
+from .retry_planner import (
+    build_retry_target as _build_retry_target,  # noqa: F401
+)
+from .typetree_provider import load_typetree_provider
 
 
 def _metadata_manifest_kind(manifest: object) -> str:
@@ -3011,6 +3049,13 @@ class Dataminer:
         effective_cancel_event = (
             cancel_event if cancel_event is not None else threading.Event()
         )
+        reuse_index = None
+        if settings.mode == DownloadMode.SKIP:
+            # resolve_output_dir() resolves links. Do not scan through a configured alias.
+            raw_dir = settings.output_dir if isinstance(settings.output_dir, str) else "."
+            configured = Path(raw_dir.strip() or ".").expanduser()
+            if APP_ROOT / configured == output_dir:
+                reuse_index = LocalBundleReuseIndex(output_dir, cancel_event=effective_cancel_event)
         download_workers = max(1, min(MAX_DOWNLOAD_WORKERS, int(workers)))
         bundle_task_count = max(1, len(bundles))
         inspect_workers = _bundle_inspection_worker_count(settings, bundle_task_count)
@@ -3141,7 +3186,29 @@ class Dataminer:
                 # CDB acquisition never permits the explicit cache-integrity bypass.
                 item_mode = DownloadMode.SKIP
             try:
-                if isinstance(item, AbstractManifestFile) and _download_accepts_target_id(
+                hit = None
+                if (
+                    reuse_index is not None and item_mode == DownloadMode.SKIP
+                    and kind == "asset_bundle"
+                    and normalize_optional_md5(getattr(item, "content_md5", ""))
+                    and item.size > 0
+                    and not is_cdb_or_sig_path(_manifest_raw_path(item), item.name)
+                ):
+                    dest = Path(item.path)
+                    if dest.suffix.casefold() == ".unity3d" and not dest.exists():
+                        try:
+                            hit = reuse_index.try_reuse_into(
+                                dest, expected_size=item.size, expected_md5=item.content_md5
+                            )
+                        except LocalReuseCancelled as exc:
+                            raise DownloadCancelledError(str(exc)) from exc
+                if hit is not None:
+                    source_rel = hit.source_path.relative_to(output_dir).as_posix()
+                    dest_rel = hit.destination_path.relative_to(output_dir).as_posix()
+                    _emit_log(callbacks, "info", f"[REUSE] Reused verified local bundle "
+                              f"({source_rel}) -> {dest_rel} (size + MD5 matched)")
+                    status = "skipped"
+                elif isinstance(item, AbstractManifestFile) and _download_accepts_target_id(
                     item.download
                 ):
                     status = item.download(
