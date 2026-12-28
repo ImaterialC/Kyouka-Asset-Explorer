@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 import sqlite3
 import subprocess
@@ -164,7 +166,7 @@ class UnitJsonlExportTests(unittest.TestCase):
             self.assertEqual(payload["status"], "ok")
             self.assertGreater(payload["entry_count"], 0)
 
-            # Missing required --db/--output yields exit code 2
+            # Missing required --output yields exit code 2
             bad = subprocess.run(
                 [
                     sys.executable,
@@ -182,13 +184,30 @@ class UnitJsonlExportTests(unittest.TestCase):
             # Missing requests fallback emits 13-key JSON error on stdout
             import priconne_asset_extractor as entry
 
+            req_out = io.StringIO()
             with (
-                patch.object(sys, "argv", ["priconne_asset_extractor.py", "--export-unit-jsonl", "103601", "--db", str(db), "--output", str(out), "--json"]),
-                patch.dict(sys.modules, {"requests": None}),
+                patch.object(entry.importlib.util, "find_spec", return_value=None),
+                contextlib.redirect_stdout(req_out),
                 self.assertRaises(SystemExit) as cm,
             ):
-                entry._ensure_requests()
+                entry._ensure_requests(
+                    [
+                        "--export-unit-jsonl",
+                        "103601",
+                        "--db",
+                        str(db),
+                        "--output",
+                        str(out),
+                        "--json",
+                    ]
+                )
             self.assertEqual(cm.exception.code, 1)
+            err_payload = json.loads(req_out.getvalue())
+            self.assertEqual(len(err_payload), 13)
+            self.assertEqual(err_payload["command"], "export_unit_jsonl")
+            self.assertEqual(err_payload["status"], "error")
+            self.assertEqual(err_payload["unit_id"], 103601)
+            self.assertIn("requests", err_payload["error"])
 
 
 if __name__ == "__main__":
