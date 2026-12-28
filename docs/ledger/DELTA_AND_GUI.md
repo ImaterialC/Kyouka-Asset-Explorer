@@ -71,6 +71,12 @@ Modules: `src/ui/log_tab.py`, `src/ui/spine_tab.py`, `src/ui/failed_tab.py`, `sr
 - **Preview and retry.** Preview Queue resolves every local path with `resolve_output_path()` and batches rows on the Tk thread. Changing modes, the queue, output directory or TruthVersion invalidates pending rows. Mixed or stale versions trigger a warning before confirmation. The worker checks the supplied raw path and field-2 content MD5 separately from the field-3 pool token. Conflicting destinations stop the batch before download. After cancellation, failure or exclusions, only satisfied, non-excluded seven-field identities leave the queue. Delta retains its three-field keys. Legacy summaries can resolve a partial queue by those keys only when unambiguous within the batch. The separate failure store retains stage-specific retries and valid raw bytes remain intact.
 - **Layout.** Advanced Filters starts collapsed. Invalid actions expand it. The badge summarizes sanitized filters, including saved recipes with exclusions. Queue mode hides the drawer and guards Save Preset. Multi-column rows reserve requested button widths inside the scrollable viewport or stack controls. The footer measures both its frame and button group. Hiding a focused ancestor moves focus to a visible control.
 
+## Bundle Renamer Dialog (PR B) & Metadata DB Browser (M-01 / M-02)
+
+- **Options menu `BundleRenamerDialog` (`src/ui/bundle_renamer_dialog.py`):** Added at Options index `5` (`Normalize Existing Bundle Names...`), shifting `Open Output Folder...` to `6`, separator to `7`, and `Exit Kyouka` to `8`. Uses frozen preview snapshots, pure-string edit invalidation, explicit confirmation before Apply/Revert, `<Escape>` close, pinned action buttons, and idempotent `dispose()`.
+- **Metadata `Section.TNotebook`:** Houses `Search` (index `0`, default) and `DB Browser` (`src/ui/db_browser_tab.py`, index `1`) with `Table`, `SQL Console`, `Character Map`, and `Ctrl+K` Quick Find popups.
+- **Metadata Export menu (7 entries, indices `0..6`):** Entries `0, 1, 2, 3, 5, 6` are DB-gated (disabled when Master DB is absent); index `4` (`Export Indexed Unity Text...`) remains enabled regardless of DB presence. Indices `5` and `6` expose M-02 Unit JSONL export and Mimi handoff.
+
 ## Compact GUI workflow and control-event delivery
 
 ### TruthVersion startup and discovery

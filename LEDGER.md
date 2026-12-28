@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.0.153
+**Ledger revision:** 1.0.154
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
 
@@ -24,6 +24,10 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.0.154 — Post-marathon polish (tests, Ruff hygiene, ledger docs).** Clears remaining Ruff findings in `src/db_browser.py` and `src/ui/db_browser_tab.py`, strengthens PR B/M-01/M-02 regression coverage (real dialog state/Escape/layout checks, read-only SQL authorizer/cancel/timeout tests, CLI usage/requests-fallback tests, and Metadata DB-gating indices), and records the M-01/M-02/PR B contracts in the subsystem ledger.
+
+**1.0.153 — Wishlist PR B, M-01 Master DB Browser, and M-02 Unit JSONL export.** Adds `BundleRenamerDialog` under Options (`src/ui/bundle_renamer_dialog.py`), read-only Master DB Browser and Character Map (`src/db_browser.py`, `src/ui/db_browser_tab.py`) inside Metadata `Section.TNotebook`, and streaming per-Unit JSONL export (`--export-unit-jsonl`) with optional Mimi handoff. See [Master DB](docs/ledger/MASTER_DB.md), [Delta and GUI](docs/ledger/DELTA_AND_GUI.md), and [Architecture](docs/ledger/ARCHITECTURE.md#high-level-architecture-and-source-map).
 
 **1.0.151 — Merged-PR Riri teardown dispatch.** The slices workflow dispatches Riri teardown against the default branch for same-repository merged PRs, targeting the PR-specific mirror.
 

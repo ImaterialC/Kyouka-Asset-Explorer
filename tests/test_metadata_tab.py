@@ -68,7 +68,7 @@ class MetadataTabAndDialogsTests(unittest.TestCase):
 
             # Missing DB disables DB controls and entries 0..3 while keeping Unity export (index 4) active.
             tab.set_db_available(False)
-            for idx in (0, 1, 2, 3):
+            for idx in (0, 1, 2, 3, 5, 6):
                 self.assertEqual(str(tab.export_menu.entrycget(idx, "state")), "disabled")
             self.assertEqual(str(tab.export_menu.entrycget(4, "state")), "normal")
             self.assertEqual(str(tab.btn_search.cget("state")), "disabled")
@@ -77,7 +77,7 @@ class MetadataTabAndDialogsTests(unittest.TestCase):
             self.assertIn("Master DB missing", tab.count_var.get())
 
             tab.set_db_available(True, unit_values=("Select a Unit...", "Kyouka [103601]"))
-            for idx in (0, 1, 2, 3, 4):
+            for idx in (0, 1, 2, 3, 4, 5, 6):
                 self.assertEqual(str(tab.export_menu.entrycget(idx, "state")), "normal")
             self.assertEqual(str(tab.btn_search.cget("state")), "normal")
             self.assertEqual(str(tab.unit_combo.cget("state")), "readonly")

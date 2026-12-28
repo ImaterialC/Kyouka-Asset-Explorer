@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import tkinter as tk
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -1719,10 +1720,8 @@ class DbBrowserTab:
         self.close_aux_windows()
 
         for tip in self._tooltips:
-            try:
+            with suppress(tk.TclError):
                 tip._hide()
-            except Exception:
-                pass
         self._tooltips.clear()
 
         self._tables = ()
@@ -1736,12 +1735,12 @@ class DbBrowserTab:
 
 __all__ = [
     "DEFAULT_PAGE_SIZE",
+    "MAX_SQL_HISTORY",
+    "PAGE_SIZE_CHOICES",
     "DbBrowserTab",
     "DbCharacterMapRequest",
     "DbSqlExportRequest",
     "DbSqlRequest",
     "DbTableExportRequest",
     "DbTableQueryRequest",
-    "MAX_SQL_HISTORY",
-    "PAGE_SIZE_CHOICES",
 ]

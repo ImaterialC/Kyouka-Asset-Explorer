@@ -113,6 +113,8 @@ Splash artwork convention: assets/Splash_1.jpg, Splash_2.jpg, and so on. assets/
 | Database update | src/db_updater.py | Return detailed Master DB update results; fetch, validate, adopt, and atomically activate databases under a bounded cross-process lock. |
 | SQLite access | src/mdb.py | Read-only SQLite wrapper, thread-safe query access, batched iteration. |
 | Metadata schema/search | src/metadata_catalog.py | Table groups, schema inspection, Japanese field discovery, audit, search, skill resolver, Unit browser. |
+| Read-only DB Browser (M-01) | src/db_browser.py, src/ui/db_browser_tab.py | Triple read-only SQLite isolation (`build_sqlite_file_uri`, `PRAGMA query_only=ON`, `set_authorizer` allowlist, progress-handler cancel/timeout), table browsing, SQL Console, Character Map, and formula-hardened CSV export. |
+| Bundle Renamer UI (PR B) | src/ui/bundle_renamer_dialog.py | Decoupled `G-09`-isolated Options dialog for Preview/Apply/Revert canonical bundle renaming backed by `src/bundle_renamer.py`. |
 | CDN metadata search | src/metadata_asset_links.py | Typed IDs, DB-derived search plans, manifest scoping, provenance-rich matches. |
 | DB/Unity correlation | src/metadata_unity_links.py | Source Japanese strings, exact text links, typed internal ID evidence, CDN cross-evidence, inspection target validation. |
 | Delta Update | src/delta_update.py | Compare CDN manifest snapshots and curated Master DB rows, persist pending delta state, and export changed DB translation entries. |

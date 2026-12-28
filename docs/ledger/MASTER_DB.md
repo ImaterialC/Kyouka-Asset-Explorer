@@ -237,3 +237,15 @@ The derived adapter maps additional skill actions, dependencies, action values a
 ### Baseline anchor resilience (1.0.136)
 
 The 10071910 seven_navi_comment character_id edit invalidated the original anchor rows. The adapter uses replacement rows shared by 10071800, 10071810 and 10071910. Eleven non-core baseline tables are optional and 16 remain mandatory. Eight story/navigation tables tolerate unavailable secondary value columns with warnings and provenance. Ambiguous mappings and divergent twins still fail closed.
+
+## M-01 Read-Only Master DB Browser (`src/db_browser.py`)
+
+- Every connection enforces triple read-only isolation: `build_sqlite_file_uri(..., mode="ro")`, `PRAGMA query_only = ON`, and `set_progress_handler` (cooperative `cancel_event` and `max_ticks` budget).
+- `execute_readonly_sql()` adds an explicit `set_authorizer` read-only allowlist and rejects multi-statement SQL, mutating statements (`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`DROP`/`ATTACH`/`VACUUM`), unsafe `PRAGMA` calls, and `load_extension`.
+- Supports `inspect_database_overview()`, `get_table_schema()`, paginated `query_table_page()` with `parse_column_filter_text()`, `find_value_references()`, `global_search_tables()`, `build_character_map()` (including `unit_skill_data_rf`, `unit_profile_display_override`, `room_unit_comment` fallback, and optional `AliasCatalog`), and atomic formula-hardened CSV exports (`export_table_query_to_csv()`, `export_rows_to_csv()`).
+
+## M-02 Streaming Per-Unit JSONL Export & Mimi Handoff
+
+- `src/translation_export.py` stays pure stdlib and provides `write_translation_entries_jsonl()` with traversal rejection (`..`), symlink/reparse and game-dir blocks, and no-clobber default (`overwrite=False`).
+- `src/master_db_translation.py` provides `iter_unit_translation_entries()` and `export_unit_translation_jsonl()` covering `unit_data`, `unit_comments`, `room_unit_comments` (and `room_unit_comment` fallback), `unit_skill_data` / `unit_skill_data_rf`, `skill_data`, and `skill_action` with `entry_id` deduplication. Missing `unit_id` raises `ValueError` without creating a file; valid ASCII-only `unit_data` writes an empty `.jsonl` with a warning.
+- Headless CLI entry `--export-unit-jsonl <unit_id> --db <path> --output <path> [--overwrite] [--json]` emits a single 13-key JSON payload on `stdout` without importing GUI, Pillow, UnityPy, or pystray. GUI exposes `_export_unit_jsonl`, `_export_unit_jsonl_for_id`, and `_copy_mimi_db_handoff`.
