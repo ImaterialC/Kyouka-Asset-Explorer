@@ -12,6 +12,8 @@ METADATA_EXPORT_LABELS: tuple[str, ...] = (
     "Export All Japanese Text",
     "Export Category Corpus",
     "Export Indexed Unity Text",
+    "Export Unit Corpus (JSONL)...",
+    "Copy Master DB Handoff for Mimi (JSON)",
 )
 
 METADATA_EXPORT_DESCRIPTIONS: dict[int, str] = {
@@ -32,9 +34,18 @@ METADATA_EXPORT_DESCRIPTIONS: dict[int, str] = {
         "Export Japanese strings extracted from indexed Unity TextAssets and available "
         "MonoBehaviour/ScriptableObject TypeTrees. Each entry keeps its exact bundle, Path ID, and field path."
     ),
+    5: (
+        "Stream every Japanese-bearing Master DB text cell linked to one exact Unit ID "
+        "(profile, comments, room comments, skills, actions, character stories, and unique equipment) "
+        "into newline-delimited UTF-8 JSONL with full provenance."
+    ),
+    6: (
+        "Copy a read-only JSON summary of the active Master DB path, version, SHA-256 digest, "
+        "provenance, and headless CLI commands to the clipboard for downstream tools such as Mimi."
+    ),
 }
 
-_DB_DEPENDENT_MENU_INDICES: tuple[int, ...] = (0, 1, 2, 3)
+_DB_DEPENDENT_MENU_INDICES: tuple[int, ...] = (0, 1, 2, 3, 5, 6)
 
 
 @dataclass
@@ -70,6 +81,8 @@ def build_metadata_footer(
     on_cross_reference_unity: Callable[[], None],
     on_menu_hint: Callable[[str], None],
     bind_tooltip: Callable[[tk.Widget, Callable[[Any], str]], None],
+    on_export_unit_jsonl: Callable[[], None] | None = None,
+    on_copy_mimi_handoff: Callable[[], None] | None = None,
 ) -> MetadataFooterWidgets:
     """Construct the weighted grid footer row for the Metadata results pane."""
     container = ttk.Frame(parent, style="Card.TFrame")
@@ -90,6 +103,8 @@ def build_metadata_footer(
         on_export_all_japanese,
         on_export_category_corpus,
         on_export_unity_text,
+        on_export_unit_jsonl or (lambda: None),
+        on_copy_mimi_handoff or (lambda: None),
     )
     for label, cmd in zip(METADATA_EXPORT_LABELS, commands):
         export_menu.add_command(label=label, command=cmd)
@@ -125,7 +140,7 @@ def build_metadata_footer(
         btn_export_menu,
         lambda _event: (
             "Export Metadata search results, translation entries, full DB text, category corpora, "
-            "or indexed Unity text."
+            "indexed Unity text, per-Unit JSONL corpora, or copy read-only Master DB handoff JSON for Mimi."
         ),
     )
     bind_tooltip(

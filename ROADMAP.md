@@ -46,8 +46,8 @@ Slice 0 adds 46 skill-column anchors to the derived Master DB adapter. Sparse fi
 
 **Status:** approved, separately scoped follow-on work.
 
-1. **M-01 — Muimi-DB-Explorer adaptation / Master DB Hierarchical Browser:** adapt the useful hierarchical browsing model to Kyouka's read-only Master DB and existing capability boundaries.
-2. **M-02 — Optional Kyouka to Leave-it-to-Mimi bridge:** provide an optional handoff path and streaming per-Unit ID JSONL corpus export. Keep the bridge optional and preserve Kyouka's raw-source/provenance role.
+1. **M-01 — Muimi-DB-Explorer adaptation / Master DB Hierarchical Browser (Completed in v1.0.153):** adapt the useful hierarchical browsing model to Kyouka's read-only Master DB and existing capability boundaries.
+2. **M-02 — Optional Kyouka to Leave-it-to-Mimi bridge (Completed in v1.0.153):** provide an optional handoff path and streaming per-Unit ID JSONL corpus export. Keep the bridge optional and preserve Kyouka's raw-source/provenance role.
 
 **Exit:** each feature has a bounded read-only contract, explicit user initiation, and tests for large or partially available local databases/corpora before being treated as complete.
 

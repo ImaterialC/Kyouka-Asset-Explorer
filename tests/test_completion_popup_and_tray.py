@@ -216,6 +216,8 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
             "assert 'PIL' not in sys.modules; "
             "import src.ui.tray_controller; "
             "import src.ui.completion_dialog; "
+            "import src.ui.bundle_renamer_dialog; "
+            "import src.ui.db_browser_tab; "
             "assert 'pystray' not in sys.modules; "
             "assert 'UnityPy' not in sys.modules; "
             "assert 'src.gui' not in sys.modules"
@@ -502,17 +504,18 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
             self.assertEqual(labels[0], (0, "Edit User Aliases (user_aliases.json)..."))
             self.assertEqual(labels[1], (1, "Open Alias Folder..."))
             self.assertEqual(labels[2], (3, "Reload Aliases"))
-            self.assertEqual(labels[3], (5, "Open Output Folder..."))
-            self.assertEqual(labels[4], (7, "Exit Kyouka"))
-            self.assertEqual(app.options_menu.type(6), "separator")
+            self.assertEqual(labels[3], (5, "Normalize Existing Bundle Names..."))
+            self.assertEqual(labels[4], (6, "Open Output Folder..."))
+            self.assertEqual(labels[5], (8, "Exit Kyouka"))
+            self.assertEqual(app.options_menu.type(7), "separator")
 
             # Tooltip lookup covers new Options menu entries
-            with patch.object(app.options_menu, "index", return_value=5):
+            with patch.object(app.options_menu, "index", return_value=6):
                 self.assertIn(
                     "output directory",
                     app._options_menu_tooltip_text(SimpleNamespace(x=5, y=5)).casefold(),
                 )
-            with patch.object(app.options_menu, "index", return_value=7):
+            with patch.object(app.options_menu, "index", return_value=8):
                 self.assertIn(
                     "exit",
                     app._options_menu_tooltip_text(SimpleNamespace(x=5, y=5)).casefold(),

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
+import os
 import re
+import stat
+import tempfile
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any, TextIO
 
 
@@ -289,6 +294,132 @@ def write_translation_entries_table(
     return count
 
 
+_GAME_DIRS = frozenset({"princessconnectredive_data", "priconner_data"})
+_GAME_MARKERS = (
+    "UnityPlayer.dll",
+    "GameAssembly.dll",
+    "PrincessConnectReDive_Data",
+    "priconner_data",
+)
+
+
+def _is_redirect(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _is_game_dir(path: Path) -> bool:
+    if path.name.casefold() in _GAME_DIRS:
+        return True
+    try:
+        if path.is_dir():
+            return any(os.path.lexists(path / marker) for marker in _GAME_MARKERS)
+    except OSError:
+        return False
+    return False
+
+
+def _validate_jsonl_destination(destination: Path | str, *, overwrite: bool) -> Path:
+    raw = os.fspath(destination) if isinstance(destination, Path) else str(destination or "")
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ValueError("JSONL output path is empty or contains a NUL byte.")
+    expanded = Path(raw).expanduser()
+    if ".." in expanded.parts:
+        raise ValueError(f"Parent traversal ('..') is not allowed in output path: {raw!r}")
+    dest = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    for ancestor in (*reversed(dest.parents), dest):
+        if _is_redirect(ancestor):
+            raise ValueError(f"Refusing symlink or reparse point destination: {ancestor}")
+        if _is_game_dir(ancestor):
+            raise ValueError(f"Refusing export inside a game directory: {ancestor}")
+    if os.path.lexists(dest):
+        if dest.is_dir():
+            raise IsADirectoryError(f"Output path is a directory: {dest}")
+        if not overwrite:
+            raise FileExistsError(f"Output file already exists: {dest}")
+    return dest
+
+
+def write_translation_entries_jsonl(
+    entries: Iterable[Mapping[str, Any]],
+    destination: Path | str,
+    *,
+    overwrite: bool = False,
+) -> int:
+    """Stream translation entries atomically as UTF-8 newline-delimited JSONL.
+
+    Pure-stdlib implementation: validates raw parent traversal, symlinks/reparse
+    points, and game directories before creating parent folders or staging, and
+    enforces atomic no-clobber promotion when ``overwrite=False``.
+    """
+    dest = _validate_jsonl_destination(destination, overwrite=overwrite)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _is_redirect(dest.parent) or _is_game_dir(dest.parent):
+        raise ValueError(f"Refusing linked or game parent directory: {dest.parent}")
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent
+    )
+    tmp_path = Path(tmp_name)
+    promoted = False
+    count = 0
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            for entry in entries:
+                line = json.dumps(
+                    dict(entry),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    default=str,
+                )
+                stream.write(line + "\n")
+                count += 1
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        if overwrite:
+            if _is_redirect(dest):
+                raise ValueError(f"Refusing symlink or reparse point destination: {dest}")
+            if os.path.lexists(dest) and dest.is_dir():
+                raise IsADirectoryError(f"Output path is a directory: {dest}")
+            os.replace(tmp_path, dest)
+            promoted = True
+        elif os.name == "nt":
+            os.rename(tmp_path, dest)
+            promoted = True
+        else:
+            try:
+                os.link(tmp_path, dest)
+                os.unlink(tmp_path)
+                promoted = True
+            except FileExistsError:
+                raise
+            except OSError as exc:
+                if exc.errno not in {
+                    errno.EPERM,
+                    errno.EXDEV,
+                    errno.EOPNOTSUPP,
+                    errno.ENOSYS,
+                }:
+                    raise
+                if os.path.lexists(dest):
+                    raise FileExistsError(f"Output file already exists: {dest}") from exc
+                os.replace(tmp_path, dest)
+                promoted = True
+        return count
+    finally:
+        if not promoted:
+            tmp_path.unlink(missing_ok=True)
+
+
 __all__ = [
     "JAPANESE_TEXT_GLOB",
     "build_translation_context",
@@ -297,5 +428,6 @@ __all__ = [
     "extract_translation_entries",
     "spreadsheet_safe_cell",
     "TRANSLATION_TABLE_FIELDS",
+    "write_translation_entries_jsonl",
     "write_translation_entries_table",
 ]

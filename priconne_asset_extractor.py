@@ -55,6 +55,12 @@ def _has_bundle_name_option(args: Sequence[str]) -> bool:
     ))
 
 
+def _has_unit_export_option(args: Sequence[str]) -> bool:
+    return any(_has_flag(args, flag) for flag in (
+        "--export-unit-jsonl", "--db", "--overwrite",
+    ))
+
+
 def _ensure_requests(args: Sequence[str] = ()) -> None:
     if importlib.util.find_spec("requests") is None:
         missing_msg = (
@@ -69,6 +75,7 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
         if has_json and (
             atlas_op is not None
             or _has_bundle_name_option(args)
+            or _has_unit_export_option(args)
             or "--update-master-db" in args
             or "--list-bundles" in args
             or _has_flag(args, "--manifest")
@@ -101,6 +108,26 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
                     "journal_path": None,
                     "counts": {},
                     "items": [],
+                    "warnings": [],
+                    "error": missing_msg,
+                }
+            elif _has_unit_export_option(args):
+                raw_uid = _flag_value(args, "--export-unit-jsonl").strip()
+                parsed_uid = (
+                    int(raw_uid) if raw_uid.isascii() and raw_uid.isdigit() else None
+                )
+                payload = {
+                    "schema_version": 1,
+                    "application_version": app_ver,
+                    "command": "export_unit_jsonl",
+                    "status": "error",
+                    "unit_id": parsed_uid,
+                    "unit_name": "",
+                    "db_path": _flag_value(args, "--db"),
+                    "truth_version": None,
+                    "output_path": _flag_value(args, "--output"),
+                    "entry_count": 0,
+                    "tables_matched": [],
                     "warnings": [],
                     "error": missing_msg,
                 }
@@ -194,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
     has_headless_op = (
         any(item.startswith(("--atlas-", "--restore-canvas")) for item in args)
         or _has_bundle_name_option(args)
+        or _has_unit_export_option(args)
         or "--update-master-db" in args
         or "--list-bundles" in args
         or ("--json" in args and _has_flag(args, "--manifest"))

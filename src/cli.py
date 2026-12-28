@@ -800,7 +800,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Number of parallel parsing/conversion worker processes (1-8)",
     )
     parser.add_argument("--version", type=int, help="Override TruthVersion manually")
-    parser.add_argument("--output", help="Download folder or new atlas output directory")
+    parser.add_argument("--output", help="Download folder, new atlas output directory, or JSONL destination")
+    unit_export = parser.add_argument_group("Per-Unit Master DB corpus export")
+    unit_export.add_argument(
+        "--export-unit-jsonl",
+        type=int,
+        default=None,
+        metavar="UNIT_ID",
+        help="Stream all Japanese Master DB entries linked to one Unit ID into --output JSONL",
+    )
+    unit_export.add_argument(
+        "--db",
+        default=None,
+        metavar="PATH",
+        help="Explicit read-only Master DB SQLite path for --export-unit-jsonl (defaults to active DB)",
+    )
+    unit_export.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow atomic overwrite of an existing --output file for --export-unit-jsonl",
+    )
     names = parser.add_argument_group("Canonical bundle name utility")
     operations = names.add_mutually_exclusive_group()
     operations.add_argument("--normalize-bundle-names", metavar="DIR",
@@ -980,7 +999,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit one UTF-8 JSON object for bundle naming, atlas, --update-master-db, --list-bundles, or --manifest",
+        help="Emit one UTF-8 JSON object for bundle naming, atlas, --export-unit-jsonl, --update-master-db, --list-bundles, or --manifest",
     )
     parser.add_argument(
         "--force",
@@ -2005,6 +2024,125 @@ def _run_atlas(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: 
 _BUNDLE_NAME_FLAGS = {
     "--normalize-bundle-names", "--revert-bundle-names", "--bundle-family", "--batch-id", "--apply",
 }
+_UNIT_EXPORT_TRIGGER_FLAGS = {"--export-unit-jsonl", "--db", "--overwrite"}
+_UNIT_EXPORT_ALLOWED_FLAGS = _UNIT_EXPORT_TRIGGER_FLAGS | {"--output", "--json"}
+
+
+def _run_export_unit_jsonl(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    import contextlib
+    import json
+    from pathlib import Path
+
+    if args.export_unit_jsonl is None or args.export_unit_jsonl <= 0:
+        parser.error("--export-unit-jsonl requires a positive integer UNIT_ID")
+    if args.output is None or not str(args.output).strip():
+        parser.error("--export-unit-jsonl requires a non-empty --output PATH")
+    if args.db is not None and not str(args.db).strip():
+        parser.error("--db cannot be empty")
+
+    emit_json = bool(getattr(args, "json", False))
+    unit_id = int(args.export_unit_jsonl)
+    output_path = Path(str(args.output)).expanduser()
+    overwrite = bool(getattr(args, "overwrite", False))
+
+    if emit_json and hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+    db_path_str = str(args.db) if args.db is not None else ""
+    truth_version = ""
+    db_source = ""
+    status = "ok"
+    unit_name = ""
+    entry_count = 0
+    tables_matched: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    error_text: str | None = None
+
+    redirect_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if emit_json
+        else contextlib.nullcontext()
+    )
+    with redirect_ctx:
+        from .master_db_translation import (
+            UnitExportCancelled,
+            export_unit_translation_jsonl,
+        )
+
+        try:
+            if args.db is not None:
+                resolved_db = Path(str(args.db)).expanduser()
+            else:
+                from .config import get_master_db_path
+                from .db_updater import DatabaseUpdater
+
+                settings = RuntimeSettings.load()
+                resolved_db = get_master_db_path(settings).expanduser()
+                db_source = str(getattr(settings, "master_db_source", "") or "")
+                try:
+                    snapshot = DatabaseUpdater.for_settings(
+                        settings, db_path=resolved_db
+                    )._snapshot_local_db_state()
+                    truth_version = str(snapshot.get("truth_version") or "")
+                except Exception:  # noqa: BLE001, S110
+                    truth_version = ""
+            db_path_str = str(resolved_db)
+
+            report = export_unit_translation_jsonl(
+                resolved_db,
+                unit_id,
+                output_path,
+                overwrite=overwrite,
+                db_truth_version=truth_version,
+                db_source=db_source,
+            )
+            unit_name = report.unit_name
+            db_path_str = str(report.db_path)
+            output_path = report.output_path
+            entry_count = report.entry_count
+            tables_matched = report.tables_matched
+            warnings = report.warnings
+            if report.db_truth_version:
+                truth_version = report.db_truth_version
+        except (UnitExportCancelled, KeyboardInterrupt) as exc:
+            status = "cancelled"
+            error_text = (str(exc) or "Cancelled")[:4096]
+        except Exception as exc:  # noqa: BLE001
+            status = "error"
+            error_text = (str(exc) or type(exc).__name__)[:4096]
+
+    payload = {
+        "schema_version": 1,
+        "application_version": __version__,
+        "command": "export_unit_jsonl",
+        "status": status,
+        "unit_id": unit_id,
+        "unit_name": unit_name,
+        "db_path": db_path_str,
+        "truth_version": truth_version or None,
+        "output_path": str(output_path),
+        "entry_count": entry_count,
+        "tables_matched": list(tables_matched),
+        "warnings": list(warnings),
+        "error": error_text,
+    }
+    if emit_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        if status == "ok":
+            label = f" ({unit_name})" if unit_name else ""
+            print(
+                f"Exported {entry_count:,} JSONL entries for Unit {unit_id}{label} "
+                f"from {len(tables_matched)} table(s) to {output_path}"
+            )
+            for warn_msg in warnings:
+                print(f"[WARN] {warn_msg}", file=sys.stderr)
+        else:
+            print(f"[ERROR] {error_text}", file=sys.stderr)
+    return {"ok": 0, "cancelled": 130}.get(status, 1)
 
 
 def _run_bundle_names(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -2084,6 +2222,14 @@ def main(argv: list[str] | None = None) -> None:
                 parser.error(f"Unexpected or repeated bundle naming option: {flag}")
             seen.add(flag)
         sys.exit(_run_bundle_names(parser, parser.parse_args(argv)))
+    if _UNIT_EXPORT_TRIGGER_FLAGS.intersection(flags):
+        parser.allow_abbrev = False
+        seen = set()
+        for flag in flags:
+            if flag in seen or flag not in _UNIT_EXPORT_ALLOWED_FLAGS:
+                parser.error(f"Unexpected or repeated unit corpus export option: {flag}")
+            seen.add(flag)
+        sys.exit(_run_export_unit_jsonl(parser, parser.parse_args(argv)))
     if any(item.startswith(("--atlas-", "--restore-canvas")) for item in argv):
         parser.allow_abbrev = False
         if "--app-version" in argv:
@@ -2092,6 +2238,8 @@ def main(argv: list[str] | None = None) -> None:
     if (args.normalize_bundle_names is not None or args.revert_bundle_names is not None
             or args.bundle_family is not None or args.batch_id is not None or args.apply):
         parser.error("Spell bundle naming options in full")
+    if args.export_unit_jsonl is not None or args.db is not None or args.overwrite:
+        parser.error("Spell unit corpus export options in full")
     if args.restore_canvas or any(k.startswith("atlas_") and v is not None for k, v in vars(args).items()):
         sys.exit(_run_atlas(parser, args, argv))
     has_sample_cmd = bool(args.validate_sample or args.inspect_cdb)
@@ -2128,7 +2276,7 @@ def main(argv: list[str] | None = None) -> None:
     ):
         parser.error(
             "--json requires --update-master-db, --list-bundles, --manifest, "
-            "--normalize-bundle-names, or --revert-bundle-names"
+            "--normalize-bundle-names, --revert-bundle-names, or --export-unit-jsonl"
         )
     if args.convert and args.no_convert:
         parser.error("--convert cannot be combined with --no-convert")

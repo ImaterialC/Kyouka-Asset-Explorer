@@ -373,14 +373,16 @@ class GuiSettingsAndPresetTests(unittest.TestCase):
 
         states = dict.fromkeys((
             "Edit User Aliases (user_aliases.json)...", "Reload Aliases",
-            "Open Alias Folder...", "Open Output Folder...", "Exit Kyouka",
+            "Open Alias Folder...", "Normalize Existing Bundle Names...",
+            "Open Output Folder...", "Exit Kyouka",
         ), "normal")
         app.options_menu = Mock()
         app.options_menu.entrycget.side_effect = lambda label, option: states[label]
         app.options_menu.entryconfigure.side_effect = lambda label, state: states.update({label: state})
         KyoukaAssetExplorerApp._set_busy(app, True)
         self.assertEqual([key for key, value in states.items() if value == "disabled"],
-                         ["Edit User Aliases (user_aliases.json)...", "Reload Aliases"])
+                         ["Edit User Aliases (user_aliases.json)...", "Reload Aliases",
+                          "Normalize Existing Bundle Names..."])
         with patch("src.gui.ensure_user_aliases_template") as edit, patch(
             "src.gui.MetadataCatalog.clear_japanese_text_cache"
         ) as reload_cache:

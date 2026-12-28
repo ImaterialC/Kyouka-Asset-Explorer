@@ -639,6 +639,8 @@ class PresetCapabilitiesAndUiTests(unittest.TestCase):
             "download_tab.py",
             "preview_tab.py",
             "delta_review_dialog.py",
+            "bundle_renamer_dialog.py",
+            "db_browser_tab.py",
         ):
             with self.subTest(module=name):
                 source = (ui_dir / name).read_text(encoding="utf-8")
@@ -653,6 +655,7 @@ class PresetCapabilitiesAndUiTests(unittest.TestCase):
                             "manifest_inspect_dialog.py",
                             "metadata_dialogs.py",
                             "delta_review_dialog.py",
+                            "bundle_renamer_dialog.py",
                         }
                     ) and isinstance(node, (ast.Import, ast.ImportFrom)):
                         modules = [alias.name for alias in node.names]
@@ -843,16 +846,16 @@ class PresetCapabilitiesAndUiTests(unittest.TestCase):
             btn_cross_reference_unity=Mock(),
             menu_item_labels=METADATA_EXPORT_LABELS,
         )
-        self.assertEqual(len(footer.menu_item_labels), 5)
+        self.assertEqual(len(footer.menu_item_labels), 7)
 
         footer.set_db_export_enabled(False)
-        self.assertEqual(menu.entryconfigure.call_count, 4)
-        for idx in (0, 1, 2, 3):
+        self.assertEqual(menu.entryconfigure.call_count, 6)
+        for idx in (0, 1, 2, 3, 5, 6):
             menu.entryconfigure.assert_any_call(idx, state="disabled")
 
         menu.entryconfigure.reset_mock()
         footer.set_db_export_enabled(True)
-        for idx in (0, 1, 2, 3):
+        for idx in (0, 1, 2, 3, 5, 6):
             menu.entryconfigure.assert_any_call(idx, state="normal")
 
         for method_name in (
@@ -1175,7 +1178,7 @@ class PresetCapabilitiesAndUiTests(unittest.TestCase):
             footer.set_db_export_enabled(False)
             footer.set_db_export_enabled(True)
             root.update_idletasks()
-            self.assertEqual(footer.export_menu.index("end"), 4)
+            self.assertEqual(footer.export_menu.index("end"), 6)
 
             # Also verify full menubar, Download tab, and Metadata tab construction in real Tk
             app = object.__new__(KyoukaAssetExplorerApp)

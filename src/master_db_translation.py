@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+import hashlib
+import itertools
+import json
+import os
 import re
-from collections.abc import Iterator
+import stat
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event
 from typing import Any
 
+from .mdb import MDB
 from .metadata_catalog import CATEGORY_TABLES, MetadataCatalog
+from .translation_export import (
+    build_translation_context,
+    build_translation_entry,
+    contains_japanese_text,
+    write_translation_entries_jsonl,
+)
 
 _SLOT = re.compile(
     r"(?:union_burst|sp_union_burst|main_skill_\d+|ex_skill_\d+|sp_skill_\d+|"
@@ -326,4 +341,642 @@ def iter_category_translation_entries(
         iterator.close()
 
 
-__all__ = ["iter_category_translation_entries"]
+__all__ = [
+    "UnitExportCancelled",
+    "UnitJsonlExportReport",
+    "export_unit_translation_jsonl",
+    "iter_category_translation_entries",
+    "iter_unit_translation_entries",
+]
+
+
+_UNIT_ACTION_COL_RE = re.compile(r"^action_(\d+)$")
+_UNIT_IN_CHUNK_SIZE = 400
+_UNIT_BATCH_SIZE = 500
+
+
+class UnitExportCancelled(RuntimeError):
+    """Raised when a streaming per-Unit JSONL corpus export is cancelled."""
+
+
+@dataclass(frozen=True)
+class UnitJsonlExportReport:
+    unit_id: int
+    unit_name: str
+    db_path: Path
+    output_path: Path
+    entry_count: int
+    tables_matched: tuple[str, ...]
+    db_truth_version: str = ""
+    db_source: str = ""
+    warnings: tuple[str, ...] = ()
+
+
+def _check_unit_cancel(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise UnitExportCancelled("Per-unit JSONL export cancelled.")
+
+
+def _validate_unit_id(unit_id: Any) -> int:
+    if isinstance(unit_id, bool) or not isinstance(unit_id, int) or unit_id <= 0:
+        raise ValueError(f"Unit ID must be a positive integer, got: {unit_id!r}")
+    return unit_id
+
+
+def _is_db_redirect(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _validate_readonly_db_path(db_path: Path | str) -> Path:
+    raw = os.fspath(db_path) if isinstance(db_path, Path) else str(db_path or "")
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ValueError("Master DB path is empty or contains a NUL byte.")
+    expanded = Path(raw).expanduser()
+    path = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    for ancestor in (*reversed(path.parents), path):
+        if _is_db_redirect(ancestor):
+            raise ValueError(f"Refusing symlink or reparse point database path: {ancestor}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Master DB file not found: {path}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Master DB path is not a regular file: {path}")
+    return path
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _is_blob_col(col_info: Mapping[str, Any]) -> bool:
+    return "BLOB" in str(col_info.get("type") or "").upper()
+
+
+def _is_text_like_col(col_info: Mapping[str, Any]) -> bool:
+    declared = str(col_info.get("type") or "").upper()
+    if "BLOB" in declared:
+        return False
+    if not declared:
+        return True
+    return any(tok in declared for tok in ("TEXT", "CHAR", "CLOB", "STR"))
+
+
+def _pk_columns(columns: Sequence[Mapping[str, Any]]) -> list[str]:
+    ordered = sorted(
+        (col for col in columns if int(col.get("primary_key_order", 0)) > 0),
+        key=lambda col: int(col.get("primary_key_order", 0)),
+    )
+    return [str(col["name"]) for col in ordered]
+
+
+def _order_by_clause(pk_cols: Sequence[str], col_names: Sequence[str]) -> str:
+    if pk_cols:
+        return " ORDER BY " + ", ".join(_quote_ident(name) for name in pk_cols)
+    if "id" in col_names:
+        return ' ORDER BY "id"'
+    if col_names:
+        return f" ORDER BY {_quote_ident(col_names[0])}"
+    return ""
+
+
+def _build_record_key(
+    pk_cols: Sequence[str],
+    row_dict: Mapping[str, Any],
+    *,
+    rowid: Any = None,
+) -> str:
+    if pk_cols:
+        return ",".join(f"{col}={row_dict.get(col)}" for col in pk_cols)
+    if "id" in row_dict and row_dict["id"] is not None:
+        return f"id={row_dict['id']}"
+    if rowid is not None:
+        return f"rowid={rowid}"
+    digest = hashlib.sha256(
+        json.dumps(
+            dict(row_dict), ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"row_sha256={digest}"
+
+
+def _build_row_title(
+    table_name: str,
+    row_dict: Mapping[str, Any],
+    unit_name: str,
+    record_key: str,
+) -> str:
+    for field in ("unit_name", "name", "title", "sub_title", "unlock_story_name"):
+        val = row_dict.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if unit_name:
+        return f"{unit_name} ({table_name})"
+    return f"{table_name}:{record_key}"
+
+
+def _emit_table_rows(
+    *,
+    catalog: MetadataCatalog,
+    available_tables: set[str],
+    table_name: str,
+    where_sql: str,
+    params: Sequence[Any],
+    unit_id: int,
+    unit_name: str,
+    db_truth_version: str,
+    db_source: str,
+    seen_entry_ids: set[str],
+    cancel_event: Event | None,
+    extra_context_fn: Any = None,
+) -> Iterator[dict[str, Any]]:
+    _check_unit_cancel(cancel_event)
+    if table_name not in available_tables:
+        return
+    col_infos = catalog._columns(table_name, available_tables)
+    non_blob_cols = [col for col in col_infos if not _is_blob_col(col)]
+    if not non_blob_cols:
+        return
+    col_names = [str(col["name"]) for col in non_blob_cols]
+    pk_cols = _pk_columns(col_infos)
+    select_sql = ", ".join(_quote_ident(name) for name in col_names)
+    order_sql = _order_by_clause(pk_cols, col_names)
+    query = (
+        f"SELECT {select_sql} FROM {_quote_ident(table_name)}"
+        f" WHERE {where_sql}{order_sql}"
+    )
+
+    batches = catalog.database.iter_batches(
+        query, tuple(params), batch_size=_UNIT_BATCH_SIZE
+    )
+    try:
+        for batch in batches:
+            _check_unit_cancel(cancel_event)
+            for row in batch:
+                row_dict = dict(zip(col_names, row))
+                record_key = _build_record_key(pk_cols, row_dict)
+                title = _build_row_title(table_name, row_dict, unit_name, record_key)
+                extra_ctx = (
+                    extra_context_fn(row_dict) if callable(extra_context_fn) else None
+                )
+                for col_name in col_names:
+                    value = row_dict.get(col_name)
+                    if not isinstance(value, str) or not contains_japanese_text(value):
+                        continue
+                    context = build_translation_context(
+                        row_dict, excluded_fields=(col_name,)
+                    )
+                    context["unit_id"] = unit_id
+                    if unit_name:
+                        context["unit_name"] = unit_name
+                    if db_truth_version:
+                        context["db_truth_version"] = db_truth_version
+                    if db_source:
+                        context["db_source"] = db_source
+                    if extra_ctx:
+                        context.update(extra_ctx)
+                    entry = build_translation_entry(
+                        source_table=table_name,
+                        record_key=record_key,
+                        field_path=col_name,
+                        source_text=value,
+                        title=title,
+                        context=context,
+                    )
+                    if entry["entry_id"] in seen_entry_ids:
+                        continue
+                    seen_entry_ids.add(entry["entry_id"])
+                    entry["schema_version"] = 1
+                    entry["unit_id"] = unit_id
+                    yield entry
+    finally:
+        batches.close()
+
+
+def _emit_chunked_id_rows(
+    *,
+    catalog: MetadataCatalog,
+    available_tables: set[str],
+    table_name: str,
+    id_column: str,
+    ids: Sequence[int],
+    unit_id: int,
+    unit_name: str,
+    db_truth_version: str,
+    db_source: str,
+    seen_entry_ids: set[str],
+    cancel_event: Event | None,
+    extra_context_fn: Any = None,
+) -> Iterator[dict[str, Any]]:
+    unique_ids = sorted(set(ids))
+    if not unique_ids or table_name not in available_tables:
+        return
+    quoted_id = _quote_ident(id_column)
+    for offset in range(0, len(unique_ids), _UNIT_IN_CHUNK_SIZE):
+        _check_unit_cancel(cancel_event)
+        chunk = unique_ids[offset : offset + _UNIT_IN_CHUNK_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        yield from _emit_table_rows(
+            catalog=catalog,
+            available_tables=available_tables,
+            table_name=table_name,
+            where_sql=f"{quoted_id} IN ({placeholders})",
+            params=chunk,
+            unit_id=unit_id,
+            unit_name=unit_name,
+            db_truth_version=db_truth_version,
+            db_source=db_source,
+            seen_entry_ids=seen_entry_ids,
+            cancel_event=cancel_event,
+            extra_context_fn=extra_context_fn,
+        )
+
+
+def _lookup_unit_name(
+    catalog: MetadataCatalog,
+    available_tables: set[str],
+    unit_id: int,
+) -> tuple[bool, str]:
+    """Return ``(exists_in_unit_data, unit_name)`` without modifying the DB."""
+    if "unit_data" not in available_tables:
+        return False, ""
+    col_names = [col["name"] for col in catalog._columns("unit_data", available_tables)]
+    if "unit_id" not in col_names:
+        return False, ""
+    name_cols = [col for col in ("unit_name", "unit_name_jp", "kana") if col in col_names]
+    select_cols = ["unit_id", *name_cols]
+    select_sql = ", ".join(_quote_ident(col) for col in select_cols)
+    rows = catalog.database.fetchall(
+        f'SELECT {select_sql} FROM "unit_data" WHERE "unit_id" = ? LIMIT 1',
+        (unit_id,),
+    )
+    if not rows:
+        return False, ""
+    record = dict(zip(select_cols, rows[0]))
+    for col in name_cols:
+        val = record.get(col)
+        if isinstance(val, str) and val.strip():
+            return True, val.strip()
+    return True, ""
+
+
+def iter_unit_translation_entries(
+    db_or_catalog: MDB | MetadataCatalog,
+    unit_id: int,
+    *,
+    db_truth_version: str = "",
+    db_source: str = "",
+    cancel_event: Event | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream every Japanese-bearing Master DB text cell linked to one exact ``unit_id``.
+
+    Operates strictly read-only, bypasses GUI search caps, deduplicates by
+    ``entry_id``, chunks ``IN (...)`` lookups at 400 IDs, and skips absent
+    optional tables cleanly.
+    """
+    uid = _validate_unit_id(unit_id)
+    _check_unit_cancel(cancel_event)
+    catalog = (
+        db_or_catalog
+        if isinstance(db_or_catalog, MetadataCatalog)
+        else MetadataCatalog(db_or_catalog)
+    )
+    available = catalog._table_names()
+    _exists, unit_name = _lookup_unit_name(catalog, available, uid)
+    seen_entry_ids: set[str] = set()
+
+    common_kwargs = {
+        "catalog": catalog,
+        "available_tables": available,
+        "unit_id": uid,
+        "unit_name": unit_name,
+        "db_truth_version": db_truth_version,
+        "db_source": db_source,
+        "seen_entry_ids": seen_entry_ids,
+        "cancel_event": cancel_event,
+    }
+
+    # 1. unit_data
+    if "unit_data" in available:
+        ud_cols = {col["name"] for col in catalog._columns("unit_data", available)}
+        if "unit_id" in ud_cols:
+            yield from _emit_table_rows(
+                table_name="unit_data",
+                where_sql='"unit_id" = ?',
+                params=(uid,),
+                **common_kwargs,
+            )
+
+    # 2. unit_profile & optional unit_profile_display_override
+    for profile_table in ("unit_profile", "unit_profile_display_override"):
+        if profile_table in available:
+            p_cols = {col["name"] for col in catalog._columns(profile_table, available)}
+            if "unit_id" in p_cols:
+                yield from _emit_table_rows(
+                    table_name=profile_table,
+                    where_sql='"unit_id" = ?',
+                    params=(uid,),
+                    **common_kwargs,
+                )
+
+    # 3. unit_comments
+    if "unit_comments" in available:
+        uc_cols = {col["name"] for col in catalog._columns("unit_comments", available)}
+        if "unit_id" in uc_cols:
+            yield from _emit_table_rows(
+                table_name="unit_comments",
+                where_sql='"unit_id" = ?',
+                params=(uid,),
+                **common_kwargs,
+            )
+
+    # 4. room_unit_comments (plural primary) or room_unit_comment (singular fallback)
+    room_table = (
+        "room_unit_comments"
+        if "room_unit_comments" in available
+        else ("room_unit_comment" if "room_unit_comment" in available else None)
+    )
+    if room_table is not None:
+        r_cols = {col["name"] for col in catalog._columns(room_table, available)}
+        if "unit_id" in r_cols:
+            yield from _emit_table_rows(
+                table_name=room_table,
+                where_sql='"unit_id" = ?',
+                params=(uid,),
+                **common_kwargs,
+            )
+
+    # 5. Skill chain: unit_skill_data (+ unit_skill_data_rf) -> skill_data -> skill_action
+    _check_unit_cancel(cancel_event)
+    if "unit_skill_data" in available and "skill_data" in available:
+        usd_cols = [col["name"] for col in catalog._columns("unit_skill_data", available)]
+        slot_cols = [col for col in usd_cols if _SLOT.fullmatch(col)]
+        if "unit_id" in usd_cols and slot_cols:
+            select_slots = ", ".join(_quote_ident(col) for col in slot_cols)
+            usd_rows = catalog.database.fetchall(
+                f'SELECT {select_slots} FROM "unit_skill_data" WHERE "unit_id" = ?',
+                (uid,),
+            )
+            base_skill_ids: list[int] = []
+            skill_slots_map: dict[int, list[str]] = {}
+            for row in usd_rows:
+                for slot_name, raw_val in zip(slot_cols, row):
+                    sid = _positive_id(raw_val)
+                    if sid is None:
+                        continue
+                    if sid not in base_skill_ids:
+                        base_skill_ids.append(sid)
+                    slots_list = skill_slots_map.setdefault(sid, [])
+                    if slot_name not in slots_list:
+                        slots_list.append(slot_name)
+
+            all_skill_ids = list(base_skill_ids)
+            if "unit_skill_data_rf" in available and base_skill_ids:
+                rf_cols = {
+                    col["name"] for col in catalog._columns("unit_skill_data_rf", available)
+                }
+                if {"skill_id", "rf_skill_id"}.issubset(rf_cols):
+                    for offset in range(0, len(base_skill_ids), _UNIT_IN_CHUNK_SIZE):
+                        _check_unit_cancel(cancel_event)
+                        chunk = base_skill_ids[offset : offset + _UNIT_IN_CHUNK_SIZE]
+                        placeholders = ", ".join("?" for _ in chunk)
+                        for base_raw, rf_raw in catalog.database.fetchall(
+                            'SELECT "skill_id", "rf_skill_id" FROM "unit_skill_data_rf" '
+                            f'WHERE "skill_id" IN ({placeholders})',
+                            tuple(chunk),
+                        ):
+                            base_sid = _positive_id(base_raw)
+                            rf_sid = _positive_id(rf_raw)
+                            if base_sid is None or rf_sid is None:
+                                continue
+                            if rf_sid not in all_skill_ids:
+                                all_skill_ids.append(rf_sid)
+                            for slot_name in skill_slots_map.get(base_sid, ()):
+                                rf_slot = f"{slot_name}_rf"
+                                rf_slots = skill_slots_map.setdefault(rf_sid, [])
+                                if rf_slot not in rf_slots:
+                                    rf_slots.append(rf_slot)
+
+            sd_cols = [col["name"] for col in catalog._columns("skill_data", available)]
+            if all_skill_ids and "skill_id" in sd_cols:
+                yield from _emit_chunked_id_rows(
+                    table_name="skill_data",
+                    id_column="skill_id",
+                    ids=all_skill_ids,
+                    extra_context_fn=lambda r: (
+                        {"skill_slots": skill_slots_map.get(_positive_id(r.get("skill_id")), [])}
+                        if _positive_id(r.get("skill_id")) in skill_slots_map
+                        else None
+                    ),
+                    **common_kwargs,
+                )
+
+                action_cols = sorted(
+                    (col for col in sd_cols if _UNIT_ACTION_COL_RE.fullmatch(col)),
+                    key=lambda col: int(col.split("_", 1)[1]),
+                )
+                if "skill_action" in available and action_cols:
+                    sa_cols = {
+                        col["name"] for col in catalog._columns("skill_action", available)
+                    }
+                    if "action_id" in sa_cols:
+                        action_ids: list[int] = []
+                        action_to_skills: dict[int, list[int]] = {}
+                        select_act = ", ".join(
+                            _quote_ident(col) for col in ("skill_id", *action_cols)
+                        )
+                        unique_sids = sorted(set(all_skill_ids))
+                        for offset in range(0, len(unique_sids), _UNIT_IN_CHUNK_SIZE):
+                            _check_unit_cancel(cancel_event)
+                            chunk = unique_sids[offset : offset + _UNIT_IN_CHUNK_SIZE]
+                            placeholders = ", ".join("?" for _ in chunk)
+                            for row in catalog.database.fetchall(
+                                f'SELECT {select_act} FROM "skill_data" '
+                                f'WHERE "skill_id" IN ({placeholders}) ORDER BY "skill_id"',
+                                tuple(chunk),
+                            ):
+                                sid = _positive_id(row[0])
+                                for raw_aid in row[1:]:
+                                    aid = _positive_id(raw_aid)
+                                    if aid is None:
+                                        continue
+                                    if aid not in action_ids:
+                                        action_ids.append(aid)
+                                    if sid is not None:
+                                        s_list = action_to_skills.setdefault(aid, [])
+                                        if sid not in s_list:
+                                            s_list.append(sid)
+
+                        if action_ids:
+                            yield from _emit_chunked_id_rows(
+                                table_name="skill_action",
+                                id_column="action_id",
+                                ids=action_ids,
+                                extra_context_fn=lambda r: (
+                                    {
+                                        "linked_skill_ids": action_to_skills.get(
+                                            _positive_id(r.get("action_id")), []
+                                        )
+                                    }
+                                    if _positive_id(r.get("action_id")) in action_to_skills
+                                    else None
+                                ),
+                                **common_kwargs,
+                            )
+
+    # 6. Character stories: story_detail (requirement_id) & chara_story_status (chara_id_1)
+    _check_unit_cancel(cancel_event)
+    if "story_detail" in available:
+        st_cols = {col["name"] for col in catalog._columns("story_detail", available)}
+        if "requirement_id" in st_cols:
+            yield from _emit_table_rows(
+                table_name="story_detail",
+                where_sql='"requirement_id" = ?',
+                params=(uid,),
+                **common_kwargs,
+            )
+
+    if "chara_story_status" in available:
+        css_col_infos = catalog._columns("chara_story_status", available)
+        css_names = {col["name"] for col in css_col_infos}
+        has_text = any(_is_text_like_col(col) for col in css_col_infos)
+        if "chara_id_1" in css_names and has_text and uid >= 100:
+            yield from _emit_table_rows(
+                table_name="chara_story_status",
+                where_sql='"chara_id_1" = ?',
+                params=(uid // 100,),
+                **common_kwargs,
+            )
+
+    # 7. Unique equipment: unit_unique_equip(ment) -> unique_equipment_data (+ enhance_rate)
+    _check_unit_cancel(cancel_event)
+    equip_link_table = (
+        "unit_unique_equip"
+        if "unit_unique_equip" in available
+        else ("unit_unique_equipment" if "unit_unique_equipment" in available else None)
+    )
+    if equip_link_table is not None:
+        el_cols = {col["name"] for col in catalog._columns(equip_link_table, available)}
+        link_equip_col = (
+            "equip_id"
+            if "equip_id" in el_cols
+            else ("equipment_id" if "equipment_id" in el_cols else None)
+        )
+        if "unit_id" in el_cols and link_equip_col is not None:
+            equip_rows = catalog.database.fetchall(
+                f"SELECT {_quote_ident(link_equip_col)} FROM {_quote_ident(equip_link_table)} "
+                'WHERE "unit_id" = ?',
+                (uid,),
+            )
+            equip_ids = list(
+                dict.fromkeys(
+                    eid for row in equip_rows if (eid := _positive_id(row[0])) is not None
+                )
+            )
+            if equip_ids:
+                for target_table in (
+                    "unique_equipment_data",
+                    "unique_equipment_enhance_rate",
+                ):
+                    if target_table not in available:
+                        continue
+                    t_cols = {col["name"] for col in catalog._columns(target_table, available)}
+                    t_id_col = (
+                        "equipment_id"
+                        if "equipment_id" in t_cols
+                        else ("equip_id" if "equip_id" in t_cols else None)
+                    )
+                    if t_id_col is not None:
+                        yield from _emit_chunked_id_rows(
+                            table_name=target_table,
+                            id_column=t_id_col,
+                            ids=equip_ids,
+                            **common_kwargs,
+                        )
+
+
+def export_unit_translation_jsonl(
+    db_path: Path | str,
+    unit_id: int,
+    destination: Path | str,
+    *,
+    overwrite: bool = False,
+    db_truth_version: str = "",
+    db_source: str = "",
+    cancel_event: Event | None = None,
+) -> UnitJsonlExportReport:
+    """Export all Japanese-bearing Master DB rows linked to ``unit_id`` as atomic JSONL."""
+    uid = _validate_unit_id(unit_id)
+    _check_unit_cancel(cancel_event)
+    validated_db = _validate_readonly_db_path(db_path)
+
+    db = MDB(validated_db)
+    try:
+        catalog = MetadataCatalog(db)
+        available = catalog._table_names()
+        exists_in_unit_data, unit_name = _lookup_unit_name(catalog, available, uid)
+
+        tables_matched: list[str] = []
+        seen_tables: set[str] = set()
+
+        def _tracked_stream() -> Iterator[dict[str, Any]]:
+            for entry in iter_unit_translation_entries(
+                catalog,
+                uid,
+                db_truth_version=db_truth_version,
+                db_source=db_source,
+                cancel_event=cancel_event,
+            ):
+                src_table = str(entry.get("source_table") or "")
+                if src_table and src_table not in seen_tables:
+                    seen_tables.add(src_table)
+                    tables_matched.append(src_table)
+                yield entry
+
+        warnings: list[str] = []
+        if exists_in_unit_data:
+            entry_count = write_translation_entries_jsonl(
+                _tracked_stream(),
+                destination,
+                overwrite=overwrite,
+            )
+            if entry_count == 0:
+                warnings.append(
+                    "Unit found in unit_data, but no Japanese text entries were present."
+                )
+        else:
+            stream = _tracked_stream()
+            first = next(stream, None)
+            if first is None:
+                raise ValueError(
+                    f"Unit ID {uid} was not found in {validated_db.name}."
+                )
+            entry_count = write_translation_entries_jsonl(
+                itertools.chain((first,), stream),
+                destination,
+                overwrite=overwrite,
+            )
+
+        out_path = Path(destination).expanduser()
+        return UnitJsonlExportReport(
+            unit_id=uid,
+            unit_name=unit_name,
+            db_path=validated_db,
+            output_path=out_path,
+            entry_count=entry_count,
+            tables_matched=tuple(tables_matched),
+            db_truth_version=db_truth_version,
+            db_source=db_source,
+            warnings=tuple(warnings),
+        )
+    finally:
+        db.close()

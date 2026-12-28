@@ -61,6 +61,7 @@ from .config import (
     DownloadMode,
     RuntimeSettings,
     available_cpu_count,
+    get_master_db_path,
     normalize_image_format,
     runtime_state_path,
     usmtoolkit_adx_test_exe_path,
@@ -182,6 +183,20 @@ from .ui import (
     resolve_completion_attention,
 )
 from .ui.atlas_tab import AtlasInspectRequest, AtlasOperationRequest, AtlasRow, AtlasTab
+from .ui.bundle_renamer_dialog import (
+    BundleRenameDialogRequest,
+    BundleRenameRow,
+    BundleRenamerDialog,
+    BundleRevertDialogRequest,
+)
+from .ui.db_browser_tab import (
+    DbBrowserTab,
+    DbCharacterMapRequest,
+    DbSqlExportRequest,
+    DbSqlRequest,
+    DbTableExportRequest,
+    DbTableQueryRequest,
+)
 from .ui.delta_review_dialog import DeltaReviewDialog
 from .ui.download_tab import DownloadTab, apply_preset_tree_rows
 from .ui.failed_tab import FailedTab
@@ -227,6 +242,7 @@ _CDB_0003_DOWNLOAD_ERROR_RE = re.compile(
     r"(?<![.\w])masterdata_master_0003\.cdb(?![.\w])"
 )
 EXPLORER_LARGE_BATCH_CONFIRM_THRESHOLD = 500
+OPTIONS_NORMALIZE_BUNDLES_LABEL = "Normalize Existing Bundle Names..."
 
 # Kyouka-inspired palette: lavender, ice blue, deep navy, and soft gold.
 CDN_PATH_CHOICES = (
@@ -574,9 +590,50 @@ def _bind_inventory_filter(
     return close
 
 
+class _BundleRenameOutcome(NamedTuple):
+    status: str
+    plan: Any
+    report: Any
+    inventory_root: Path | None = None
+
+
+def _resolve_bundle_inventory_root(target_dir: Path, configured_output_dir: Path) -> Path | None:
+    try:
+        if target_dir.resolve().is_relative_to(configured_output_dir.resolve()):
+            return configured_output_dir
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _format_bundle_rename_rows(report: Any) -> list[BundleRenameRow]:
+    undo = report.command == "revert_bundle_names"
+    rows = []
+    for item in report.items[:BundleRenamerDialog.display_limit]:
+        current, target = item.source_rel, item.destination_rel
+        if undo:
+            current, target = target, current
+        rows.append((current, target, item.family, item.status, item.reason))
+    return rows
+
+
 class _AtlasOutcome(NamedTuple):
     status: str
     value: Any
+
+
+class _DbBrowserOutcome(NamedTuple):
+    status: str
+    kind: str
+    value: Any
+    meta: Any = None
+
+
+class _UnitExportOutcome(NamedTuple):
+    status: str
+    kind: str
+    value: Any
+    meta: Any = None
 
 
 def _atlas_display_name(name: str, index: int) -> str:
@@ -653,13 +710,22 @@ class KyoukaAssetExplorerApp:
         self._glossary_tab_ui: GlossaryTab | None = None
         self._manifests_tab_ui: ManifestsTab | None = None
         self._settings_tab_ui: SettingsTab | None = None
+        self._metadata_notebook: ttk.Notebook | None = None
         self._metadata_tab_ui: MetadataTab | None = None
+        self._db_browser_tab_ui: DbBrowserTab | None = None
+        self._db_browser_loaded_path: tuple[str, int, int] | None = None
         self._download_tab_ui: DownloadTab | None = None
         self._preview_tab_ui: PreviewTab | None = None
         self._preview_render_generation_fallback = 0
         self._converter_notebook: ttk.Notebook | None = None
         self._local_converter_tab: LocalConverterTab | None = None
         self._atlas_tab: AtlasTab | None = None
+        self._bundle_renamer_dialog: BundleRenamerDialog | None = None
+        self._bundle_rename_plan: Any = None
+        self._bundle_rename_inventory_root: Path | None = None
+        self._bundle_rename_preview: BundleRenameDialogRequest | BundleRevertDialogRequest | None = None
+        self._bundle_rename_generation = 0
+        self._bundle_rename_active_job = False
         self._support_dialog: SupportAuthorDialog | None = None
         self._completion_dialog: DownloadCompleteDialog | None = None
         self._pending_completion_data: tuple[DatamineSummary, float | None] | None = None
@@ -699,6 +765,8 @@ class KyoukaAssetExplorerApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Map>", self._on_root_mapped, add="+")
         self.root.bind("<Unmap>", self._on_root_unmapped, add="+")
+        self.root.bind("<Control-k>", self._on_db_browser_quick_find_shortcut, add="+")
+        self.root.bind("<Control-K>", self._on_db_browser_quick_find_shortcut, add="+")
         self.root.after(60, self._drain_queue)
 
         self._initialize_version_header()
@@ -940,6 +1008,11 @@ class KyoukaAssetExplorerApp:
             "Spine": "Download the CYSP dependencies for a Unit and build its Spine .skel skeleton file.",
             "Settings": "Configure output folders, external conversion tools, network timeouts, download threads, CPU parsing/conversion processes, and conversion options.",
             "Metadata": "Search and browse the external local Master DB, inspect Unit/skill/Event records, find related CDN/Unity evidence, and export Japanese translation data. When the database is missing, DB-dependent controls stay disabled until you click the Master DB header indicator to install a validated source.",
+            "Search": "Search the validated local Master DB by category, Unit, or keyword, cross-check against Unity text, and export translation corpora.",
+            "DB Browser": "Browse all read-only Master DB tables with pagination, column filters, schema inspection, cross-table value references, safe read-only SQL Console, and Character Map.",
+            "Table": "Inspect paginated rows with search, column filters, sorting, empty-column hiding, schema inspection, value reference following, and full-query CSV export.",
+            "SQL Console": "Run strictly read-only SELECT or schema PRAGMA statements under SQLite authorizer and execution-budget protection.",
+            "Character Map": "Aggregate Basic Info, Profile, Skills, Stories, Comments, Room Comments, Unique Equipment, and cross-table references for one Unit.",
             "Log": "View the session activity history, including download, parsing, conversion, retry, warning, and error messages. Download and parsing workflows open this tab automatically; logs remain available until cleared.",
             "Preview": "Review the exact resolved manifest targets, counts, exclusions, and estimated byte size before starting a download. Preview is a main workspace tab beside Download.",
         }
@@ -1015,7 +1088,9 @@ class KyoukaAssetExplorerApp:
             except (tk.TclError, AttributeError):
                 continue
 
-    _busy_locked_options_entries = ("Edit User Aliases (user_aliases.json)...", "Reload Aliases")
+    _busy_locked_options_entries = (
+        "Edit User Aliases (user_aliases.json)...", "Reload Aliases", OPTIONS_NORMALIZE_BUNDLES_LABEL,
+    )
 
     def _build_menubar(self) -> None:
         menubar = tk.Menu(self.root)
@@ -1034,6 +1109,10 @@ class KyoukaAssetExplorerApp:
             command=self._reload_aliases,
         )
         options_menu.add_separator()
+        options_menu.add_command(
+            label=OPTIONS_NORMALIZE_BUNDLES_LABEL,
+            command=self._open_bundle_renamer_dialog,
+        )
         options_menu.add_command(
             label="Open Output Folder...",
             command=self._open_output_folder,
@@ -1082,6 +1161,10 @@ class KyoukaAssetExplorerApp:
             "Reload Aliases": (
                 "Clear cached alias indexes and reload user_aliases.json and packaged aliases "
                 "without restarting the application."
+            ),
+            OPTIONS_NORMALIZE_BUNDLES_LABEL: (
+                "Preview and normalize existing storydata and lipsync bundle filenames, "
+                "or preview and revert the latest rename batch."
             ),
             "Open Output Folder...": (
                 "Open the configured output directory containing downloaded raw assets, manifests, "
@@ -2657,8 +2740,14 @@ class KyoukaAssetExplorerApp:
         self._metadata_units_request_generation = 0
         self._metadata_results: list[MetadataSearchResult] = []
 
+        metadata_host = ttk.Frame(self.notebook, padding=(4, 4))
+        metadata_host.columnconfigure(0, weight=1)
+        metadata_host.rowconfigure(0, weight=1)
+        self._metadata_notebook = ttk.Notebook(metadata_host, style="Section.TNotebook")
+        self._metadata_notebook.grid(row=0, column=0, sticky="nsew")
+
         self._metadata_tab_ui = MetadataTab(
-            self.notebook,
+            self._metadata_notebook,
             categories=list(CATEGORY_TABLES),
             on_category_changed=self._on_metadata_category_changed,
             on_search=self._start_metadata_search,
@@ -2672,6 +2761,8 @@ class KyoukaAssetExplorerApp:
             on_export_all_japanese=self._export_all_japanese_text,
             on_export_category_corpus=self._export_metadata_category_corpus,
             on_export_unity_text=self._export_indexed_unity_text,
+            on_export_unit_jsonl=self._export_unit_jsonl,
+            on_copy_mimi_handoff=self._copy_mimi_db_handoff,
             on_find_related_cdn=self._start_metadata_asset_search,
             on_cross_reference_unity=self._start_metadata_unity_cross_reference,
             on_menu_hint=lambda hint: (
@@ -2680,9 +2771,34 @@ class KyoukaAssetExplorerApp:
             bind_tooltip=self._bind_tooltip_provider,
             colors=COLORS,
         )
+        self._fit_metadata_search_tab(self._metadata_tab_ui)
+        self._metadata_notebook.add(self._metadata_tab_ui.frame, text="Search")
+
+        self._db_browser_tab_ui = DbBrowserTab(
+            self._metadata_notebook,
+            on_refresh_overview=self._dispatch_db_browser_overview,
+            on_query_table=self._dispatch_db_browser_table_page,
+            on_load_schema=self._dispatch_db_browser_schema,
+            on_find_references=self._dispatch_db_browser_find_references,
+            on_global_search=self._dispatch_db_browser_global_search,
+            on_run_sql=self._dispatch_db_browser_sql,
+            on_load_character=self._dispatch_db_browser_character_map,
+            on_export_table_csv=self._dispatch_db_browser_export_table_csv,
+            on_export_sql_csv=self._dispatch_db_browser_export_sql_csv,
+            on_export_unit_jsonl=self._export_unit_jsonl_for_id,
+            colors=COLORS,
+        )
+        self._metadata_notebook.add(self._db_browser_tab_ui.frame, text="DB Browser")
+        self._metadata_notebook.bind(
+            "<<NotebookTabChanged>>", self._on_db_browser_tab_visibility_changed, add="+"
+        )
+        self.notebook.bind(
+            "<<NotebookTabChanged>>", self._on_db_browser_tab_visibility_changed, add="+"
+        )
+
         ui = self._metadata_tab_ui
-        self.metadata_tab = ui.frame
-        self.notebook.add(ui.frame, text="Metadata")
+        self.metadata_tab = metadata_host
+        self.notebook.add(metadata_host, text="Metadata")
 
         self.metadata_db_notice_var = ui.db_notice_var
         self.metadata_db_notice_label = ui.db_notice_label
@@ -2714,6 +2830,331 @@ class KyoukaAssetExplorerApp:
         self.metadata_detail_text = ui.detail_text
         self._metadata_db_controls = ui.db_controls
 
+    @staticmethod
+    def _fit_metadata_search_tab(tab: MetadataTab) -> None:
+        """Trim outer/inner padding inside Section.TNotebook so the footer stays unclipped at high DPI."""
+        tab.frame.configure(padding=(6, 4))
+        for child in tab.frame.winfo_children():
+            if isinstance(child, ttk.LabelFrame):
+                child.configure(padding=(6, 3))
+            elif isinstance(child, ttk.Frame):
+                try:
+                    child.grid_configure(pady=(4, 0))
+                except tk.TclError:
+                    pass
+                for inner in child.winfo_children():
+                    if isinstance(inner, ttk.LabelFrame):
+                        inner.configure(padding=(6, 3))
+        try:
+            tab.footer.container.grid_configure(pady=(4, 0))
+        except tk.TclError:
+            pass
+        try:
+            tab.tree.configure(height=4)
+            tab.detail_text.configure(height=4)
+        except tk.TclError:
+            pass
+
+    def _resolve_db_browser_path(self) -> Path:
+        if hasattr(self, "_active_master_db_path"):
+            return self._active_master_db_path()
+        return get_master_db_path(self.settings)
+
+    @staticmethod
+    def _db_browser_file_signature(db_path: Path) -> tuple[str, int, int] | None:
+        try:
+            info = db_path.stat()
+        except OSError:
+            return None
+        return (str(db_path), int(info.st_mtime_ns), int(info.st_size))
+
+    def _is_db_browser_active(self) -> bool:
+        metadata_nb = getattr(self, "_metadata_notebook", None)
+        browser_ui = getattr(self, "_db_browser_tab_ui", None)
+        if metadata_nb is None or browser_ui is None or browser_ui.is_disposed:
+            return False
+        try:
+            return (
+                str(self.notebook.select()) == str(self.metadata_tab)
+                and str(metadata_nb.select()) == str(browser_ui.frame)
+            )
+        except (tk.TclError, AttributeError):
+            return False
+
+    def _on_db_browser_quick_find_shortcut(self, _event: Any = None) -> str | None:
+        if (
+            getattr(self, "_closing", False)
+            or getattr(self, "_busy", False)
+            or not getattr(self, "_master_db_available", False)
+            or not self._is_db_browser_active()
+        ):
+            return None
+        browser_ui = getattr(self, "_db_browser_tab_ui", None)
+        if browser_ui is None or browser_ui.is_disposed:
+            return None
+        browser_ui.open_quick_find()
+        return "break"
+
+    def _on_db_browser_tab_visibility_changed(self, _event: Any = None) -> None:
+        self._maybe_lazy_load_db_browser()
+
+    def _maybe_lazy_load_db_browser(self) -> None:
+        if (
+            getattr(self, "_closing", False)
+            or getattr(self, "_busy", False)
+            or not getattr(self, "_master_db_available", False)
+            or not self._is_db_browser_active()
+        ):
+            return
+        sig = self._db_browser_file_signature(self._resolve_db_browser_path())
+        if sig is None or sig == getattr(self, "_db_browser_loaded_path", None):
+            return
+        self._dispatch_db_browser_overview()
+
+    def _run_db_browser_job(
+        self,
+        kind: str,
+        stage_label: str,
+        worker_fn: Callable[[Path, threading.Event], Any],
+        *,
+        meta: Any = None,
+    ) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if not self._require_master_db():
+            return
+        browser_ui = getattr(self, "_db_browser_tab_ui", None)
+        if browser_ui is not None and not browser_ui.is_disposed:
+            browser_ui.close_aux_windows()
+        db_path = self._resolve_db_browser_path()
+        sig = self._db_browser_file_signature(db_path)
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> _DbBrowserOutcome:
+            from . import db_browser
+
+            cb.on_stage(stage_label)
+            try:
+                value = worker_fn(db_path, cancel)
+            except db_browser.DbBrowserCancelled:
+                return _DbBrowserOutcome("cancelled", kind, None, meta)
+            except (
+                db_browser.DbBrowserQueryError,
+                TimeoutError,
+                FileNotFoundError,
+                IsADirectoryError,
+                FileExistsError,
+                ValueError,
+                OSError,
+            ) as exc:
+                return _DbBrowserOutcome("error", kind, str(exc), meta)
+            return _DbBrowserOutcome("ok", kind, value, (sig, meta))
+
+        self._run_in_background(
+            _task,
+            on_done=self._on_db_browser_job_done,
+            show_log=False,
+            pipeline_mode=False,
+        )
+
+    def _on_db_browser_job_done(self, outcome: _DbBrowserOutcome) -> None:
+        if getattr(self, "_closing", False):
+            return
+        browser_ui = getattr(self, "_db_browser_tab_ui", None)
+        if browser_ui is None or browser_ui.is_disposed:
+            return
+        if outcome.status == "cancelled":
+            self.stage_var.set("DB Browser query cancelled.")
+            self._append_log("info", f"DB Browser {outcome.kind} cancelled.")
+            return
+        if outcome.status == "error":
+            message = str(outcome.value or "Database query failed.")
+            self.stage_var.set(f"DB Browser error: {message[:72]}")
+            self._append_log("warn", f"DB Browser {outcome.kind} error: {message}")
+            if outcome.kind == "sql":
+                browser_ui.set_sql_error(message)
+            else:
+                browser_ui.set_status_error(message)
+                messagebox.showwarning("DB Browser", message, parent=self.root)
+            return
+
+        sig, meta = outcome.meta
+        value = outcome.value
+        if outcome.kind == "overview":
+            self._db_browser_loaded_path = sig
+            browser_ui.set_overview(value)
+            self.stage_var.set(
+                f"Master DB overview loaded ({value.table_count:,} tables, {value.total_rows:,} rows)."
+            )
+        elif outcome.kind == "table_page":
+            browser_ui.set_table_page(value)
+            self.stage_var.set(f"Loaded {value.table_name} ({value.total_rows:,} matching rows).")
+        elif outcome.kind == "schema":
+            browser_ui.show_schema_popup(value)
+            self.stage_var.set(f"Loaded schema for {value.table_name}.")
+        elif outcome.kind == "references":
+            col_name, ref_val = meta
+            browser_ui.show_value_references_popup(col_name, ref_val, value)
+            self.stage_var.set(f"Found {len(value)} table(s) referencing {col_name}={ref_val}.")
+        elif outcome.kind == "global_search":
+            browser_ui.show_global_search_popup(meta, value)
+            self.stage_var.set(f"Global search matched {len(value)} table(s).")
+        elif outcome.kind == "sql":
+            browser_ui.set_sql_result(value, executed_sql=str(meta or ""))
+            self.stage_var.set(
+                f"SQL query returned {value.row_count:,} row(s) in {value.elapsed_ms:.1f} ms."
+            )
+        elif outcome.kind == "character_map":
+            browser_ui.set_character_map(value)
+            self.stage_var.set(f"Loaded Character Map for Unit {value.unit_id} ({value.unit_name}).")
+        elif outcome.kind in ("export_table_csv", "export_sql_csv"):
+            dest = str(meta or "")
+            self.stage_var.set(f"Exported {int(value):,} row(s) to CSV.")
+            self._append_log("success", f"DB Browser exported {int(value):,} row(s) to {dest}")
+            messagebox.showinfo(
+                "CSV Export Complete",
+                f"Exported {int(value):,} row(s) to:\n{dest}",
+                parent=self.root,
+            )
+
+    def _dispatch_db_browser_overview(self) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.inspect_database_overview(db_path, cancel_event=cancel)
+
+        self._run_db_browser_job("overview", "Inspecting Master DB tables...", _work)
+
+    def _dispatch_db_browser_table_page(self, request: DbTableQueryRequest) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.query_table_page(
+                db_path,
+                request.table_name,
+                page=request.page,
+                page_size=request.page_size,
+                search=request.search,
+                column_filters=request.column_filter_text or None,
+                sort_column=request.sort_column,
+                sort_desc=request.sort_desc,
+                hide_empty_cols=request.hide_empty_cols,
+                cancel_event=cancel,
+            )
+
+        self._run_db_browser_job(
+            "table_page", f"Loading {request.table_name} (page {request.page + 1})...", _work
+        )
+
+    def _dispatch_db_browser_schema(self, table_name: str) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.get_table_schema(db_path, table_name, cancel_event=cancel)
+
+        self._run_db_browser_job("schema", f"Inspecting schema for {table_name}...", _work)
+
+    def _dispatch_db_browser_find_references(
+        self, column_name: str, value: str, exclude_table: str | None
+    ) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.find_value_references(
+                db_path,
+                column_name,
+                value,
+                exclude_table=exclude_table,
+                cancel_event=cancel,
+            )
+
+        self._run_db_browser_job(
+            "references",
+            f"Finding references to {column_name}={value}...",
+            _work,
+            meta=(column_name, value),
+        )
+
+    def _dispatch_db_browser_global_search(self, query: str) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.global_search_tables(db_path, query, cancel_event=cancel)
+
+        self._run_db_browser_job(
+            "global_search", f"Searching all tables for '{query[:32]}'...", _work, meta=query
+        )
+
+    def _dispatch_db_browser_sql(self, request: DbSqlRequest) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.execute_readonly_sql(db_path, request.sql, cancel_event=cancel)
+
+        self._run_db_browser_job(
+            "sql", "Running read-only SQL query...", _work, meta=request.sql
+        )
+
+    def _dispatch_db_browser_character_map(self, request: DbCharacterMapRequest) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            try:
+                catalog = AliasCatalog.from_sqlite(db_path)
+            except Exception:
+                catalog = AliasCatalog()
+            return db_browser.build_character_map(
+                db_path,
+                request.query,
+                alias_catalog=catalog,
+                cancel_event=cancel,
+            )
+
+        self._run_db_browser_job(
+            "character_map", f"Building Character Map for '{request.query[:32]}'...", _work
+        )
+
+    def _dispatch_db_browser_export_table_csv(self, request: DbTableExportRequest) -> None:
+        def _work(db_path: Path, cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.export_table_query_to_csv(
+                db_path,
+                request.table_name,
+                request.destination,
+                search=request.search,
+                column_filters=request.column_filter_text or None,
+                sort_column=request.sort_column,
+                sort_desc=request.sort_desc,
+                columns=request.visible_columns,
+                overwrite=request.overwrite,
+                cancel_event=cancel,
+            )
+
+        self._run_db_browser_job(
+            "export_table_csv",
+            f"Exporting {request.table_name} to CSV...",
+            _work,
+            meta=request.destination,
+        )
+
+    def _dispatch_db_browser_export_sql_csv(self, request: DbSqlExportRequest) -> None:
+        def _work(_db_path: Path, _cancel: threading.Event) -> Any:
+            from . import db_browser
+
+            return db_browser.export_rows_to_csv(
+                request.destination,
+                request.columns,
+                request.rows,
+                overwrite=request.overwrite,
+            )
+
+        self._run_db_browser_job(
+            "export_sql_csv",
+            "Exporting SQL results to CSV...",
+            _work,
+            meta=request.destination,
+        )
+
     def _set_master_db_status(self, short_status: str, details: str) -> None:
         """Display compact provider status in the header; full detail remains in its tooltip."""
         self.master_db_status_var.set(details)
@@ -2739,6 +3180,7 @@ class KyoukaAssetExplorerApp:
     def _set_metadata_availability(self, available: bool) -> None:
         """Disable DB-dependent Metadata controls when the external database is missing."""
         self._master_db_available = bool(available)
+        self._db_browser_loaded_path = None
         unit_values = tuple(getattr(self, "_metadata_units_by_label", {}).keys())
         apply_metadata_availability(
             available,
@@ -2756,6 +3198,14 @@ class KyoukaAssetExplorerApp:
             count_var=getattr(self, "metadata_count_var", None),
             detail_text=getattr(self, "metadata_detail_text", None),
         )
+        db_browser_tab = getattr(self, "_db_browser_tab_ui", None)
+        if db_browser_tab is not None and not db_browser_tab.is_disposed:
+            db_browser_tab.set_db_available(bool(available))
+            if available and self._is_db_browser_active():
+                try:
+                    self.root.after_idle(self._maybe_lazy_load_db_browser)
+                except (tk.TclError, AttributeError):
+                    pass
 
     def _active_master_db_path(self) -> Path:
         """Return the isolated Master DB path for the currently configured provider."""
@@ -3503,6 +3953,322 @@ class KyoukaAssetExplorerApp:
             messagebox.showerror("Category Translation Export Failed", str(exc))
 
         self._run_in_background(_task, on_done=_done, on_error=_error)
+
+    def _infer_selected_unit_id(self) -> int | None:
+        """Infer a candidate positive integer Unit ID from active Metadata or Character Map state."""
+        meta_ui = getattr(self, "_metadata_tab_ui", None)
+        results = getattr(self, "_metadata_results", ())
+        if meta_ui is not None:
+            try:
+                idx = meta_ui.get_selected_index()
+            except (tk.TclError, AttributeError):
+                idx = None
+            if idx is not None and 0 <= idx < len(results):
+                record = results[idx]
+                values = getattr(record, "values", None)
+                if isinstance(values, Mapping):
+                    raw_uid = values.get("unit_id")
+                    if raw_uid is not None and not isinstance(raw_uid, bool):
+                        try:
+                            parsed = int(raw_uid)
+                            if parsed > 0:
+                                return parsed
+                        except (TypeError, ValueError):
+                            pass
+                rec_key = str(getattr(record, "key", "") or "").strip()
+                match = re.search(r"(?:^|[;,\s])unit_id\s*=\s*(\d+)(?:$|[;,\s])", rec_key)
+                if match:
+                    parsed = int(match.group(1))
+                    if parsed > 0:
+                        return parsed
+                if (
+                    str(getattr(record, "table_name", "") or "") == "unit_data"
+                    and rec_key.isascii()
+                    and rec_key.isdigit()
+                ):
+                    parsed = int(rec_key)
+                    if parsed > 0:
+                        return parsed
+
+        unit_label = ""
+        unit_var = getattr(self, "metadata_unit_var", None)
+        if unit_var is not None:
+            try:
+                unit_label = str(unit_var.get() or "").strip()
+            except (tk.TclError, AttributeError):
+                unit_label = ""
+        if unit_label:
+            mapped = getattr(self, "_metadata_units_by_label", {}).get(unit_label)
+            if isinstance(mapped, int) and mapped > 0:
+                return mapped
+
+        browser_ui = getattr(self, "_db_browser_tab_ui", None)
+        if browser_ui is not None and not browser_ui.is_disposed:
+            active_uid = getattr(browser_ui, "active_unit_id", None)
+            if isinstance(active_uid, int) and active_uid > 0:
+                return active_uid
+        return None
+
+    def _export_unit_jsonl(self) -> None:
+        """Prompt for a Unit ID (with smart prefill) and stream its Master DB JSONL corpus."""
+        if getattr(self, "_closing", False) or not self._require_master_db():
+            return
+        inferred = self._infer_selected_unit_id()
+        raw = simpledialog.askstring(
+            "Export Unit Corpus (JSONL)",
+            "Enter the exact positive integer Unit ID to export:",
+            initialvalue=str(inferred) if inferred is not None else "",
+            parent=self.root,
+        )
+        if raw is None:
+            return
+        clean = str(raw).strip()
+        if not clean.isascii() or not clean.isdigit() or int(clean) <= 0:
+            messagebox.showerror(
+                "Invalid Unit ID",
+                f"Unit ID must be a positive integer, got: {clean!r}",
+                parent=self.root,
+            )
+            return
+        self._export_unit_jsonl_for_id(int(clean))
+
+    def _export_unit_jsonl_for_id(self, unit_id: int) -> None:
+        """Export every Japanese-bearing Master DB text cell linked to ``unit_id`` to JSONL."""
+        if getattr(self, "_closing", False) or not self._require_master_db():
+            return
+        if isinstance(unit_id, bool) or not isinstance(unit_id, int) or unit_id <= 0:
+            messagebox.showerror(
+                "Invalid Unit ID",
+                f"Unit ID must be a positive integer, got: {unit_id!r}",
+                parent=self.root,
+            )
+            return
+        dest = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=f"Export Unit {unit_id} Corpus (JSONL)",
+            defaultextension=".jsonl",
+            initialfile=f"unit_{unit_id}_corpus.jsonl",
+            filetypes=[("JSON Lines", "*.jsonl"), ("All Files", "*.*")],
+        )
+        if not dest:
+            return
+
+        active_db = self._resolve_db_browser_path()
+        run_settings = replace(self.settings)
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> _UnitExportOutcome:
+            from .master_db_translation import (
+                UnitExportCancelled,
+                export_unit_translation_jsonl,
+            )
+
+            cb.on_stage(f"Exporting Unit {unit_id} Master DB corpus to JSONL...")
+            truth_version = ""
+            db_source = str(
+                getattr(run_settings, "master_db_source", MASTER_DB_SOURCE_OFFICIAL_CDB)
+                or MASTER_DB_SOURCE_OFFICIAL_CDB
+            )
+            try:
+                snapshot = DatabaseUpdater.for_settings(
+                    run_settings, db_path=active_db
+                )._snapshot_local_db_state()
+                truth_version = str(snapshot.get("truth_version") or "")
+            except Exception:  # noqa: BLE001, S110
+                truth_version = ""
+
+            try:
+                report = export_unit_translation_jsonl(
+                    active_db,
+                    unit_id,
+                    dest,
+                    overwrite=True,
+                    db_truth_version=truth_version,
+                    db_source=db_source,
+                    cancel_event=cancel,
+                )
+            except UnitExportCancelled:
+                return _UnitExportOutcome("cancelled", "unit_jsonl", None, unit_id)
+            except (
+                FileNotFoundError,
+                FileExistsError,
+                IsADirectoryError,
+                ValueError,
+                OSError,
+            ) as exc:
+                return _UnitExportOutcome("error", "unit_jsonl", str(exc), unit_id)
+            return _UnitExportOutcome("ok", "unit_jsonl", report, str(dest))
+
+        self._run_in_background(
+            _task,
+            on_done=self._on_unit_export_done,
+            show_log=False,
+            pipeline_mode=False,
+        )
+
+    def _copy_mimi_db_handoff(self) -> None:
+        """Compute read-only Master DB handoff JSON and copy it to the clipboard for Mimi."""
+        if getattr(self, "_closing", False) or not self._require_master_db():
+            return
+        active_db = self._resolve_db_browser_path()
+        run_settings = replace(self.settings)
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> _UnitExportOutcome:
+            import hashlib
+
+            cb.on_stage("Collecting read-only Master DB handoff metadata for Mimi...")
+            if cancel.is_set():
+                return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+            try:
+                resolved_db = active_db.expanduser().resolve()
+                if not resolved_db.is_file():
+                    raise FileNotFoundError(f"Master DB file not found: {resolved_db}")
+                size_bytes = resolved_db.stat().st_size
+                provider = str(
+                    getattr(run_settings, "master_db_source", MASTER_DB_SOURCE_OFFICIAL_CDB)
+                    or MASTER_DB_SOURCE_OFFICIAL_CDB
+                )
+                try:
+                    snapshot = DatabaseUpdater.for_settings(
+                        run_settings, db_path=resolved_db
+                    )._snapshot_local_db_state()
+                except Exception:  # noqa: BLE001
+                    snapshot = {}
+                if cancel.is_set():
+                    return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+
+                sha256_hex = snapshot.get("sha256")
+                if not sha256_hex:
+                    digest = hashlib.sha256()
+                    with resolved_db.open("rb") as handle:
+                        while True:
+                            if cancel.is_set():
+                                return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+                            chunk = handle.read(65_536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                    sha256_hex = digest.hexdigest()
+
+                payload = {
+                    "schema_version": 1,
+                    "handoff_kind": "kyouka_master_db_handoff",
+                    "application_version": __version__,
+                    "provider": provider,
+                    "db_path": str(resolved_db),
+                    "size_bytes": size_bytes,
+                    "truth_version": snapshot.get("truth_version"),
+                    "sha256": sha256_hex,
+                    "adapter_schema_version": snapshot.get("adapter_schema_version"),
+                    "adapter_contract_sha256": snapshot.get("adapter_contract_sha256"),
+                    "table_count": snapshot.get("table_count"),
+                    "rsa_signature_status": snapshot.get("rsa_signature_status"),
+                    "aes_gcm_status": snapshot.get("aes_gcm_status"),
+                    "cli_update_command": [
+                        "python",
+                        "priconne_asset_extractor.py",
+                        "--update-master-db",
+                        "--json",
+                    ],
+                    "cli_unit_export_command_template": [
+                        "python",
+                        "priconne_asset_extractor.py",
+                        "--export-unit-jsonl",
+                        "<UNIT_ID>",
+                        "--output",
+                        "<OUTPUT_JSONL>",
+                        "--json",
+                    ],
+                }
+                encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+                return _UnitExportOutcome("ok", "mimi_handoff", encoded, str(resolved_db))
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                return _UnitExportOutcome("error", "mimi_handoff", str(exc))
+
+        self._run_in_background(
+            _task,
+            on_done=self._on_unit_export_done,
+            show_log=False,
+            pipeline_mode=False,
+        )
+
+    def _on_unit_export_done(self, outcome: _UnitExportOutcome) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if outcome.status == "cancelled":
+            label = (
+                "Unit JSONL export cancelled."
+                if outcome.kind == "unit_jsonl"
+                else "Master DB handoff copy cancelled."
+            )
+            self.stage_var.set(label)
+            self._append_log("info", label)
+            return
+        if outcome.status == "error":
+            message = str(outcome.value or "Operation failed.")
+            self.stage_var.set(f"Export error: {message[:72]}")
+            self._append_log("warn", f"M-02 {outcome.kind} error: {message}")
+            title = (
+                "Unit Corpus Export Failed"
+                if outcome.kind == "unit_jsonl"
+                else "Master DB Handoff Failed"
+            )
+            messagebox.showwarning(title, message, parent=self.root)
+            return
+
+        if outcome.kind == "unit_jsonl":
+            report = outcome.value
+            tables_note = (
+                f" across {len(report.tables_matched)} table(s)"
+                if report.tables_matched
+                else ""
+            )
+            self.stage_var.set(
+                f"Exported {report.entry_count:,} JSONL entries for Unit {report.unit_id}."
+            )
+            self._append_log(
+                "success",
+                f"Exported {report.entry_count:,} JSONL entries for Unit {report.unit_id}"
+                f"{tables_note} to {report.output_path}",
+            )
+            detail_lines = [
+                f"Unit ID: {report.unit_id}"
+                + (f" ({report.unit_name})" if report.unit_name else ""),
+                f"Entries written: {report.entry_count:,}",
+                f"Output: {report.output_path}",
+            ]
+            if report.warnings:
+                detail_lines.append("")
+                detail_lines.extend(report.warnings)
+            messagebox.showinfo(
+                "Unit Corpus Export Complete",
+                "\n".join(detail_lines),
+                parent=self.root,
+            )
+        elif outcome.kind == "mimi_handoff":
+            payload_json = str(outcome.value or "")
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(payload_json)
+                self.root.update_idletasks()
+            except tk.TclError as exc:
+                self._append_log("warn", f"Failed to copy Mimi handoff JSON to clipboard: {exc}")
+                messagebox.showwarning(
+                    "Clipboard Unavailable",
+                    f"Unable to access the system clipboard: {exc}",
+                    parent=self.root,
+                )
+                return
+            self.stage_var.set("Copied Master DB handoff JSON for Mimi to clipboard.")
+            self._append_log(
+                "info",
+                f"[INFO] Copied read-only Master DB handoff JSON for {outcome.meta} to clipboard.",
+            )
+            messagebox.showinfo(
+                "Master DB Handoff Copied",
+                "Read-only Master DB handoff JSON (path, version, SHA-256, provenance, and CLI commands) "
+                "has been copied to the clipboard.",
+                parent=self.root,
+            )
 
     def _export_indexed_unity_text(self) -> None:
         """Export Japanese strings extracted from locally indexed Unity objects."""
@@ -6441,6 +7207,9 @@ class KyoukaAssetExplorerApp:
                 except (tk.TclError, AttributeError):
                     continue
         self._saved_options_menu_states = saved if busy else {}
+        renamer = getattr(self, "_bundle_renamer_dialog", None)
+        if renamer is not None:
+            renamer.set_app_busy(busy)
         protected = {
             id(getattr(self, "btn_cancel", None)),
             id(getattr(self, "btn_minimize_tray", None)),
@@ -6453,10 +7222,16 @@ class KyoukaAssetExplorerApp:
         }
 
         if busy:
+            db_browser_tab = getattr(self, "_db_browser_tab_ui", None)
+            if db_browser_tab is not None and not db_browser_tab.is_disposed:
+                db_browser_tab.close_aux_windows()
             saved_states: list[tuple[Any, str, Any]] = []
             stack = list(self.root.winfo_children())
             while stack:
                 widget = stack.pop()
+                # The renamer owns its Cancel, Close and preview-dependent button states.
+                if renamer is not None and widget is renamer.win:
+                    continue
                 try:
                     stack.extend(widget.winfo_children())
                 except (tk.TclError, AttributeError):
@@ -6831,8 +7606,11 @@ class KyoukaAssetExplorerApp:
             was_cancelled = bool(getattr(res, "cancelled", False)) or bool(
                 cancel_ev is not None and cancel_ev.is_set()
             )
-            if isinstance(res, _AtlasOutcome):
-                # A Cancel click after the worker finished cannot undo published pages.
+            if isinstance(
+                res,
+                (_AtlasOutcome, _BundleRenameOutcome, _DbBrowserOutcome, _UnitExportOutcome),
+            ):
+                # A late Cancel click cannot change an already completed operation.
                 was_cancelled = res.status == "cancelled"
             tel_state = getattr(self, "_pipeline_telemetry", None)
             footer = getattr(self, "_telemetry_footer", None)
@@ -8366,6 +9144,177 @@ class KyoukaAssetExplorerApp:
         self._run_in_background(_task, on_done=self._on_pipeline_finished, show_log=True, pipeline_mode=True)
 
     # ------------------------------------------------------------------
+    # Actions: Existing bundle names
+    # ------------------------------------------------------------------
+    def _invalidate_bundle_rename_preview(self) -> None:
+        self._bundle_rename_plan = None
+        self._bundle_rename_inventory_root = None
+        self._bundle_rename_preview = None
+
+    def _open_bundle_renamer_dialog(self) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "_busy", False):
+            return
+        dialog = self._bundle_renamer_dialog
+        if dialog is not None and not dialog.is_disposed:
+            dialog.win.deiconify()
+            dialog.win.lift()
+            dialog.win.focus_set()
+            return
+
+        def closed() -> None:
+            self._bundle_renamer_dialog = None
+            self._bundle_rename_generation += 1
+            self._invalidate_bundle_rename_preview()
+            if self._bundle_rename_active_job and not getattr(self, "_closing", False):
+                notice = "Bundle rename dialog closed; background task continues — click Cancel to stop."
+                self._append_log("info", f"[INFO] {notice}")
+                self.stage_var.set(notice)
+
+        # Keep linked path components visible to the backend's checked_root.
+        try:
+            output = Path(self.settings.output_dir.strip() or ".").expanduser()
+            root_dir = str(output if output.is_absolute() else APP_ROOT / output)
+        except (OSError, RuntimeError, ValueError):
+            root_dir = ""
+        self._bundle_renamer_dialog = BundleRenamerDialog(
+            self.root, root_dir=root_dir,
+            on_rename=self._run_bundle_rename_job, on_revert=self._run_bundle_rename_job,
+            on_cancel=self._request_cancel, on_invalidate=self._invalidate_bundle_rename_preview,
+            on_closed=closed,
+        )
+
+    def _run_bundle_rename_job(
+        self, request: BundleRenameDialogRequest | BundleRevertDialogRequest
+    ) -> None:
+        dlg = self._bundle_renamer_dialog
+        if (getattr(self, "_closing", False) or getattr(self, "_busy", False)
+                or dlg is None or dlg.is_disposed or self._bundle_rename_active_job):
+            return
+        undo = isinstance(request, BundleRevertDialogRequest)
+        action = "revert" if undo else "rename"
+        mode = dlg.current_mode() if undo else request.mode
+        label = f"Bundle {action}" if request.apply else f"Bundle {action} preview"
+        cached_plan = self._bundle_rename_plan if request.apply else None
+        inventory_root = self._bundle_rename_inventory_root
+        if request.apply and (
+            cached_plan is None or self._bundle_rename_preview != replace(request, apply=False)
+        ):
+            self._invalidate_bundle_rename_preview()
+            dlg.set_error("Preview this operation again before applying.")
+            return
+        self._invalidate_bundle_rename_preview()
+        self._bundle_rename_generation += 1
+        generation = self._bundle_rename_generation
+        settings = self.settings
+
+        def active() -> bool:
+            return (
+                not getattr(self, "_closing", False) and self._bundle_renamer_dialog is dlg
+                and not dlg.is_disposed and generation == self._bundle_rename_generation
+            )
+
+        def worker(_cb: DatamineCallbacks, cancel: threading.Event) -> _BundleRenameOutcome:
+            from .bundle_renamer import (
+                BundleRenameCancelled,
+                apply_bundle_renames,
+                plan_bundle_renames,
+                plan_bundle_revert,
+                preview_report,
+                revert_bundle_renames,
+            )
+
+            root = request.root_dir
+            try:
+                if not request.apply:
+                    plan = (
+                        plan_bundle_revert(root, cancel_event=cancel) if undo
+                        else plan_bundle_renames(root, mode=mode, cancel_event=cancel)
+                    )
+                    try:
+                        output = settings.resolve_output_dir()
+                    except (OSError, RuntimeError, ValueError):
+                        inventory = None
+                    else:
+                        inventory = _resolve_bundle_inventory_root(plan.root, output)
+                    return _BundleRenameOutcome("ok", plan, preview_report(plan), inventory)
+                if undo:
+                    # Unlike normalize, the revert API accepts only a batch ID. Recheck
+                    # that a previously skipped file hasn't become a new move.
+                    batch_id = cached_plan.batch_id
+                    if plan_bundle_revert(root, batch_id=batch_id, cancel_event=cancel) != cached_plan:
+                        raise ValueError("Revert preview changed. Preview the batch again.")
+                    report = revert_bundle_renames(
+                        cached_plan.root, batch_id=batch_id, inventory_root=inventory_root, cancel_event=cancel
+                    )
+                else:
+                    report = apply_bundle_renames(
+                        root, mode=mode, plan=cached_plan, inventory_root=inventory_root, cancel_event=cancel
+                    )
+                return _BundleRenameOutcome(report.outcome, None, report)
+            except BundleRenameCancelled:
+                return _BundleRenameOutcome("cancelled", None, None)
+
+        def done(outcome: _BundleRenameOutcome) -> None:
+            self._bundle_rename_active_job = False
+            report = outcome.report
+            counts = report.counts if report else {}
+            summary = f"{label} — {outcome.status}"
+            if counts:
+                summary += " · " + ", ".join(f"{count:,} {key}" for key, count in counts.items())
+            elif report:
+                summary += " · 0 files"
+            if report and report.batch_id:
+                summary += f" · Batch {report.batch_id}"
+            level = "info" if outcome.status == "ok" else "warn"
+            self.stage_var.set(summary)
+            self._append_log(level, f"[{level.upper()}] {summary}")
+            diagnostics = []
+            if report:
+                if report.error:
+                    diagnostics.append(report.error)
+                    self._append_log("error", f"[ERROR] {report.error}")
+                for warning in report.warnings:
+                    diagnostics.append(warning)
+                    self._append_log("warn", f"[WARN] {warning}")
+            if not active():
+                return
+            rows = _format_bundle_rename_rows(report) if report else []
+            total = len(report.items) if report else 0
+            if outcome.status == "cancelled":
+                dlg.set_cancelled(summary=summary, rows=rows, diagnostics=diagnostics, total_count=total)
+            elif request.apply:
+                dlg.set_execution_result(
+                    summary=summary, rows=rows, diagnostics=diagnostics, total_count=total,
+                    status="Partial. See Log." if outcome.status == "partial" else "Finished",
+                )
+            else:
+                actionable = counts.get(action, 0)
+                skipped = sum(counts.values()) - actionable - counts.get("already_canonical", 0)
+                if actionable:
+                    self._bundle_rename_plan = outcome.plan
+                    self._bundle_rename_inventory_root = outcome.inventory_root
+                    self._bundle_rename_preview = request
+                dlg.set_preview_result(
+                    action=action, root_dir=request.root_dir, mode=mode, actionable_count=actionable,
+                    skipped_count=skipped, summary=summary, rows=rows, batch_id=report.batch_id,
+                    diagnostics=diagnostics, total_count=total,
+                )
+
+        def error(exc: Exception) -> None:
+            self._bundle_rename_active_job = False
+            # The shared dispatcher already logged the exception, even for a closed dialog.
+            self.stage_var.set(f"{label} failed.")
+            if active():
+                self._invalidate_bundle_rename_preview()
+                dlg.set_error(str(exc))
+                messagebox.showerror("Error", str(exc), parent=dlg.win or self.root)
+
+        self._bundle_rename_active_job = True
+        dlg.set_running(f"{label} in progress...")
+        self.stage_var.set(f"{label} in progress...")
+        self._run_in_background(worker, on_done=done, on_error=error, show_log=False, pipeline_mode=False)
+
+    # ------------------------------------------------------------------
     # Actions: Atlas
     # ------------------------------------------------------------------
     def _dispatch_atlas_inspect(self, request: AtlasInspectRequest) -> None:
@@ -8781,6 +9730,12 @@ class KyoukaAssetExplorerApp:
         atlas_tab = getattr(self, "_atlas_tab", None)
         if atlas_tab is not None:
             atlas_tab.dispose()
+        db_browser_tab = getattr(self, "_db_browser_tab_ui", None)
+        if db_browser_tab is not None:
+            db_browser_tab.dispose()
+        renamer = getattr(self, "_bundle_renamer_dialog", None)
+        if renamer is not None:
+            renamer.close()
         self._supersede_probe()
         tray = getattr(self, "_tray_controller", None)
         if tray is not None:

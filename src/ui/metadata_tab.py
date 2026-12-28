@@ -185,6 +185,8 @@ class MetadataTab:
         bind_tooltip: Callable[[tk.Widget, Callable[[Any], str]], Any] | None = None,
         colors: Mapping[str, str] = COLORS,
         default_category: str = "All metadata categories",
+        on_export_unit_jsonl: Callable[[], None] | None = None,
+        on_copy_mimi_handoff: Callable[[], None] | None = None,
     ) -> None:
         def _attach_tooltip(widget: tk.Widget, provider: Callable[[Any], str]) -> Any:
             if bind_tooltip is not None:
@@ -436,6 +438,8 @@ class MetadataTab:
             on_cross_reference_unity=on_cross_reference_unity,
             on_menu_hint=on_menu_hint,
             bind_tooltip=_attach_tooltip,
+            on_export_unit_jsonl=on_export_unit_jsonl,
+            on_copy_mimi_handoff=on_copy_mimi_handoff,
         )
         self.footer.container.grid(
             row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0)
