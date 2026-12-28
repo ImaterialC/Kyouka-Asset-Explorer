@@ -36,6 +36,10 @@ The application helps users discover/download selected resources, inspect local 
 - **pae_gui.py** and **example.py** preserve older compatibility entry points/APIs.
 - **run_gui.bat**, **run_cli.bat**, and **run_gui.sh** provide convenience launchers.
 
+### Offline bundle naming
+
+The CLI dispatches `--normalize-bundle-names DIR` and `--revert-bundle-names DIR` before loading runtime settings. Both preview by default and accept `--apply` and `--json`. Normalization scans `a/storydata` and `a/lipsyncothers` in auto mode or a selected family with `--bundle-family`. It guards game directories and linked paths, detects collisions, and records successful no-clobber moves with SHA-256 in a multi-batch journal. Revert verifies bytes before restoring names and defaults to the latest batch. Use `--batch-id` to select an earlier batch.
+
 ### Dependencies
 
 requirements.txt currently lists requests, UnityPy, and Pillow.

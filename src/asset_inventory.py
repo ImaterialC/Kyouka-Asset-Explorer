@@ -3,14 +3,14 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping
 
+from .path_safety import build_sqlite_file_uri
 from .translation_export import build_translation_entry, contains_japanese_text
-
 
 INVENTORY_FILENAME = ".kyouka_asset_inventory.sqlite3"
 INVENTORY_SCHEMA_VERSION = 8
@@ -1395,12 +1395,32 @@ class AssetInventory:
         return AssetInventoryStats(bundle_count, object_count, japanese_text_count)
 
 
+def update_bundle_local_paths(
+    db_path: Path, moves: Sequence[tuple[Path, Path, int, str]]
+) -> int:
+    """Refresh verified locations without initializing or migrating an inventory."""
+    if not moves or not db_path.exists():
+        return 0
+    if any(p.is_symlink() or (hasattr(p, "is_junction") and p.is_junction())
+           for p in (*db_path.parents, db_path)):
+        raise ValueError("Refusing a linked inventory path")
+    uri = build_sqlite_file_uri(db_path, mode="rw")
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as db, db:
+        cursor = db.executemany(
+            "UPDATE bundles SET local_path = ? "
+            "WHERE local_path = ? AND actual_size = ? AND local_sha256 = ?",
+            ((str(new), str(old), size, digest) for old, new, size, digest in moves),
+        )
+        return cursor.rowcount
+
+
 __all__ = [
-    "AssetInventory",
-    "AssetInventoryStats",
     "INVENTORY_FILENAME",
     "INVENTORY_SCHEMA_VERSION",
     "UNITY_TEXT_SCAN_VERSION",
+    "AssetInventory",
+    "AssetInventoryStats",
     "UnityObjectRecord",
     "UnityTextField",
+    "update_bundle_local_paths",
 ]

@@ -9,13 +9,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.asset_inventory import (
+    INVENTORY_FILENAME,
     LEGACY_MIGRATION_BATCH_SIZE,
     UNITY_TEXT_SCAN_VERSION,
     AssetInventory,
     UnityObjectRecord,
     UnityTextField,
     _iter_cursor_batches,
+    update_bundle_local_paths,
 )
+from src.bundle_renamer import apply_bundle_renames, revert_bundle_renames
 
 
 @contextmanager
@@ -1388,6 +1391,72 @@ class AssetInventoryTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "newer application version"):
                 AssetInventory(path)
+
+
+class BundleLocalPathUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.database = self.root / INVENTORY_FILENAME
+        self.original = self.root / "a" / "storydata" / "raw.unity3d"
+        self.target = self.original.with_name("storydata_raw.unity3d")
+        self.copy = self.root / "copy" / "raw.unity3d"
+        self.digest = hashlib.sha256(b"bundle").hexdigest()
+
+    def seed(self):
+        self.copy.parent.mkdir()
+        self.original.parent.mkdir(parents=True)
+        inventory = AssetInventory(self.database)
+        for path in (self.original, self.copy):
+            path.write_bytes(b"bundle")
+            inventory.index_bundle(
+                truth_version=1, manifest_name="storydata", raw_path=path.relative_to(self.root).as_posix(),
+                original_name=path.name, expected_size=6, local_path=path,
+                objects=[UnityObjectRecord(1, "TextAsset", "sample", japanese_texts=(
+                    UnityTextField("text", "\u3042"),
+                ))],
+            )
+
+    def snapshot(self):
+        with _sqlite_connection(self.database) as connection:
+            return {
+                table: [dict(row) for row in connection.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                for table in ("bundles", "unity_objects", "unity_object_texts")
+            }
+
+    def test_missing_inventory_is_not_created(self):
+        self.assertEqual(update_bundle_local_paths(self.database, [(self.original, self.target, 6, self.digest)]), 0)
+        self.assertFalse(self.database.exists())
+
+    def test_exact_binding_and_apply_revert_preserve_metadata(self):
+        self.seed()
+        before = self.snapshot()
+        self.assertTrue(before["unity_object_texts"])
+        self.assertEqual(update_bundle_local_paths(self.database, [
+            (self.original, self.target, 5, self.digest),
+            (self.original, self.target, 6, "0" * 64),
+        ]), 0)
+        self.assertEqual(self.snapshot(), before)
+        applied = apply_bundle_renames(self.root, mode="auto")
+        self.assertEqual(applied.counts, {"renamed": 1})
+        actual = self.snapshot()
+        self.assertEqual(actual["bundles"][0]["local_path"], str(self.target))
+        actual["bundles"][0]["local_path"] = str(self.original)
+        self.assertEqual(actual, before)
+        self.assertEqual(self.copy.read_bytes(), b"bundle")
+        self.assertEqual(revert_bundle_renames(self.root).counts, {"reverted": 1})
+        self.assertEqual(self.snapshot(), before)
+
+    def test_locked_db_warns_without_rolling_back_completed_rename(self):
+        self.seed()
+        with _sqlite_connection(self.database) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            report = apply_bundle_renames(self.root, mode="storydata")
+        self.assertEqual(report.outcome, "ok")
+        self.assertTrue(any("Inventory path update failed" in warning and "locked" in warning
+                            for warning in report.warnings))
+        self.assertEqual(self.target.read_bytes(), b"bundle")
+        self.assertFalse(self.original.exists())
+        self.assertEqual(revert_bundle_renames(self.root).counts, {"reverted": 2})
 
 
 if __name__ == "__main__":

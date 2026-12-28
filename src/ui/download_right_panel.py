@@ -1491,7 +1491,7 @@ def build_download_right_panel(
     )
     quick_prefix_filenames_check = ttk.Checkbutton(
         run_box,
-        text="Prefix extracted filenames with bundle/folder name",
+        text="Prefix extracted files with source name",
         variable=quick_prefix_filenames_var,
         command=on_push_quick_settings,
     )
@@ -1524,9 +1524,8 @@ def build_download_right_panel(
     bind_tooltip(
         quick_prefix_filenames_check,
         lambda _event: (
-            "Prepend <bundle_stem>__ to extracted derivative filenames to avoid collisions when "
-            "flattening or organizing outputs. Uncheck if you prefer bare filenames with hash "
-            "disambiguation only on collision."
+            "Adds <source>__ to extracted files such as PNG, WAV, and MP4 to help avoid "
+            "name collisions. Raw .unity3d, .awb, and .usm filenames stay unchanged."
         ),
     )
 

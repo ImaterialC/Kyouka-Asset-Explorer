@@ -17,13 +17,14 @@ import sys
 
 from . import __version__
 from .bundle_content_index import BundleContentProfile
+from .bundle_renamer import VALID_RENAME_MODES
 from .config import (
-    Config,
+    LEGACY_SETTINGS_PATH,
     MAX_DOWNLOAD_WORKERS,
+    SETTINGS_PATH,
+    Config,
     DownloadMode,
     RuntimeSettings,
-    SETTINGS_PATH,
-    LEGACY_SETTINGS_PATH,
     normalize_image_format,
 )
 from .dataminer import DataminePreview, Dataminer, DatamineSummary
@@ -800,6 +801,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", type=int, help="Override TruthVersion manually")
     parser.add_argument("--output", help="Download folder or new atlas output directory")
+    names = parser.add_argument_group("Canonical bundle name utility")
+    operations = names.add_mutually_exclusive_group()
+    operations.add_argument("--normalize-bundle-names", metavar="DIR",
+                            help="Preview adding canonical prefixes to local .unity3d files")
+    operations.add_argument("--revert-bundle-names", metavar="DIR",
+                            help="Preview undoing the latest rename batch")
+    names.add_argument("--bundle-family", choices=VALID_RENAME_MODES,
+                       help="Normalize a family recursively or detect both under DIR/a (default auto)")
+    names.add_argument("--batch-id", metavar="ID", help="Choose a rename batch to revert")
+    names.add_argument("--apply", action="store_true", help="Apply the rename or revert to disk")
     atlas = parser.add_argument_group("Offline PNG atlas utility")
     actions = atlas.add_mutually_exclusive_group()
     actions.add_argument("--atlas-slice", metavar="META", help="Slice upright PNGs into --output")
@@ -969,7 +980,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit one UTF-8 JSON object for an atlas, --update-master-db, --list-bundles, or --manifest operation",
+        help="Emit one UTF-8 JSON object for bundle naming, atlas, --update-master-db, --list-bundles, or --manifest",
     )
     parser.add_argument(
         "--force",
@@ -1711,6 +1722,7 @@ def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> 
     resolve_alias_query = getattr(args, "resolve_alias", None)
     if resolve_alias_query is not None:
         import json
+
         from .alias_catalog import AliasCatalog
         from .config import APP_ROOT, get_master_db_path
 
@@ -1990,14 +2002,96 @@ def _run_atlas(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: 
     return 0 if payload["outcome"] == "ok" else 1
 
 
+_BUNDLE_NAME_FLAGS = {
+    "--normalize-bundle-names", "--revert-bundle-names", "--bundle-family", "--batch-id", "--apply",
+}
+
+
+def _run_bundle_names(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    from .bundle_renamer import (
+        BundleRenameCancelled,
+        RenameReport,
+        apply_bundle_renames,
+        plan_bundle_renames,
+        plan_bundle_revert,
+        preview_report,
+        revert_bundle_renames,
+    )
+
+    undo = args.revert_bundle_names is not None
+    directory = args.revert_bundle_names if undo else args.normalize_bundle_names
+    if directory is None or not directory.strip():
+        parser.error("Provide --normalize-bundle-names DIR or --revert-bundle-names DIR")
+    if undo and args.bundle_family is not None:
+        parser.error("--bundle-family requires --normalize-bundle-names")
+    if args.batch_id is not None and (not undo or not args.batch_id.strip()):
+        parser.error("--batch-id requires a nonempty ID and --revert-bundle-names")
+    mode = "revert" if undo else (args.bundle_family or "auto")
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+    try:
+        if undo:
+            if args.apply:
+                report = revert_bundle_renames(directory, batch_id=args.batch_id)
+            else:
+                report = preview_report(plan_bundle_revert(directory, batch_id=args.batch_id))
+        elif args.apply:
+            report = apply_bundle_renames(directory, mode=mode)
+        else:
+            report = preview_report(plan_bundle_renames(directory, mode=mode))
+    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+        cancelled = isinstance(exc, (BundleRenameCancelled, KeyboardInterrupt))
+        report = RenameReport(
+            "revert_bundle_names" if undo else "normalize_bundle_names", not args.apply,
+            "cancelled" if cancelled else "error", Path(directory), mode, args.batch_id,
+            None, {}, (), (), (str(exc) or type(exc).__name__)[:4096],
+        )
+    if args.json:
+        print(json.dumps(report.to_json_dict(__version__)))
+    else:
+        print("Preview" if report.dry_run else "Apply", report.command, report.outcome,
+              *(f"{k}={v}" for k, v in report.counts.items()))
+        if report.batch_id:
+            print(f"Batch {report.batch_id}")
+        for item in report.items:
+            src, dst = item.source_rel, item.destination_rel
+            if undo:
+                src, dst = dst, src
+            print(f"[{item.status}] {src} -> {dst}", item.reason)
+        for message in report.warnings:
+            print(message, file=sys.stderr)
+        if report.error:
+            print(report.error, file=sys.stderr)
+    return {"ok": 0, "cancelled": 130}.get(report.outcome, 1)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = _build_arg_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
+    flags = [token.partition("=")[0] for token in argv if token.startswith("-")]
+    if _BUNDLE_NAME_FLAGS.intersection(flags):
+        # Reject even early-exit argparse actions and options equal to their defaults.
+        parser.allow_abbrev = False
+        seen = set()
+        for flag in flags:
+            if flag in seen or (flag not in _BUNDLE_NAME_FLAGS and flag != "--json"):
+                parser.error(f"Unexpected or repeated bundle naming option: {flag}")
+            seen.add(flag)
+        sys.exit(_run_bundle_names(parser, parser.parse_args(argv)))
     if any(item.startswith(("--atlas-", "--restore-canvas")) for item in argv):
         parser.allow_abbrev = False
         if "--app-version" in argv:
             parser.error("Atlas operations cannot be combined with --app-version")
     args = parser.parse_args(argv)
+    if (args.normalize_bundle_names is not None or args.revert_bundle_names is not None
+            or args.bundle_family is not None or args.batch_id is not None or args.apply):
+        parser.error("Spell bundle naming options in full")
     if args.restore_canvas or any(k.startswith("atlas_") and v is not None for k, v in vars(args).items()):
         sys.exit(_run_atlas(parser, args, argv))
     has_sample_cmd = bool(args.validate_sample or args.inspect_cdb)
@@ -2033,7 +2127,8 @@ def main(argv: list[str] | None = None) -> None:
         has_update_master_db or has_list_bundles or args.manifest is not None
     ):
         parser.error(
-            "--json requires --update-master-db, --list-bundles, or --manifest"
+            "--json requires --update-master-db, --list-bundles, --manifest, "
+            "--normalize-bundle-names, or --revert-bundle-names"
         )
     if args.convert and args.no_convert:
         parser.error("--convert cannot be combined with --no-convert")
