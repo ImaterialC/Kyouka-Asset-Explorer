@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import errno
+import math
 import os
 import re
 import sqlite3
@@ -357,7 +358,7 @@ def _parse_number(text: str) -> int | float | None:
         value = float(stripped)
     except ValueError:
         return None
-    if value != value or value in (float("inf"), float("-inf")):
+    if not math.isfinite(value):
         return None
     return value
 
@@ -1372,7 +1373,7 @@ def _build_skills_sections(
                 cancel_event=cancel_event,
             )
             slot_by_base: dict[int, list[str]] = {}
-            for slot_name, sid, _ in list(skill_entries):
+            for slot_name, sid, _ in skill_entries:
                 slot_by_base.setdefault(sid, []).append(slot_name)
             for row in rf_rows:
                 item = dict(zip(rf_select, row))
@@ -1828,19 +1829,19 @@ def build_character_map(
 
 
 __all__ = [
-    "CharacterMapResult",
-    "CharacterMapSection",
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_PROGRESS_TICK_LIMIT",
-    "DbBrowserCancelled",
-    "DbBrowserQueryError",
-    "DbOverview",
-    "GlobalSearchHit",
     "MAX_CELL_PREVIEW_CHARS",
     "MAX_CSV_EXPORT_ROWS",
     "MAX_SQL_CONSOLE_ROWS",
     "MAX_SQL_HISTORY",
     "PAGE_SIZE_CHOICES",
+    "CharacterMapResult",
+    "CharacterMapSection",
+    "DbBrowserCancelled",
+    "DbBrowserQueryError",
+    "DbOverview",
+    "GlobalSearchHit",
     "SqlQueryResult",
     "TableColumnSchema",
     "TablePageResult",
