@@ -36,13 +36,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .config import APP_ROOT, runtime_state_path
+from .config import RESOURCE_ROOT, runtime_state_path
 from .glossary import ASSET_GLOSSARY, MANIFEST_HINTS
 from .mdb import MDB
 from .path_safety import build_sqlite_file_uri
 
 SCHEMA_VERSION = 1
-DEFAULT_ALIASES_PATH = APP_ROOT / "config" / "aliases.json"
+DEFAULT_ALIASES_PATH = RESOURCE_ROOT / "config" / "aliases.json"
 
 MAX_ALIAS_EXPANSIONS = 4
 MAX_RESOLVED_UNIT_IDS = 12

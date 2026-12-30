@@ -49,7 +49,7 @@ from .alias_catalog import (
     _validate_events_mapping,
     normalize_romaji,
 )
-from .config import APP_ROOT
+from .config import RESOURCE_ROOT
 from .mdb import MDB
 
 FacetKey = Literal[
@@ -65,7 +65,7 @@ FacetKey = Literal[
 
 CollisionKind = Literal["none", "char_vs_event"]
 
-DEFAULT_EVENT_ALIASES_PATH = APP_ROOT / "config" / "event_aliases.json"
+DEFAULT_EVENT_ALIASES_PATH = RESOURCE_ROOT / "config" / "event_aliases.json"
 
 MAX_INTENT_VARIANTS = 24
 MAX_DB_STORY_IDS = 500

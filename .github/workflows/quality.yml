@@ -12,6 +12,18 @@ on:
       - main
       - "fix/**"
   workflow_dispatch:
+    inputs:
+      recover_tag:
+        description: "Resume Discord only for an existing release (e.g. v1.1.0)"
+        required: false
+        type: string
+      resolution:
+        description: "After an uncertain send, enter the existing Discord ID or confirmed-absent"
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   validate:
@@ -37,4 +49,86 @@ jobs:
       - name: Import GUI and visual assets
         run: python -c "import src.gui; from assets import KyoukaSplashScreen, SupportAuthorDialog, apply_window_icon"
       - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -X faulthandler -m unittest discover -s tests -v
+
+  windows-exe:
+    needs: validate
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main') ||
+      (github.ref == 'refs/heads/main' && !inputs.recover_tag)
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.preview.outputs.tag }}
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Package the Windows application
+        run: |
+          python -m pip install -r requirements.txt pyinstaller==6.16.0
+          python -m pip freeze > build-versions.txt
+          python .github/release/build.py
+      - name: Prepare a preview without contacting Discord
+        id: preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/release/release.py preview
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kyouka-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            dist/Kyouka.exe
+            dist/preview.txt
+            dist/release.json
+            build-versions.txt
+
+  publish:
+    needs: [validate, windows-exe]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.validate.result == 'success' &&
+      (needs.windows-exe.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.recover_tag != '' &&
+        needs.windows-exe.result == 'skipped'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: kyouka-release-${{ inputs.recover_tag || needs.windows-exe.outputs.tag }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        if: ${{ !inputs.recover_tag }}
+        with:
+          name: kyouka-${{ github.sha }}-${{ github.run_id }}
+      - name: Publish and verify the Windows release
+        if: ${{ !inputs.recover_tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/release/release.py publish
+      - name: Deliver the verified announcement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KYOUKA_DISCORD_WEBHOOK: ${{ secrets.KYOUKA_DISCORD_WEBHOOK }}
+          RECOVER_TAG: ${{ inputs.recover_tag }}
+          RESOLUTION: ${{ inputs.resolution }}
+        run: python .github/release/release.py announce

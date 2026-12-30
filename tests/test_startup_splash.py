@@ -140,7 +140,7 @@ class StartupSplashTests(unittest.TestCase):
         tk.return_value.destroy.assert_called_once()
 
     def test_pinned_application_version_is_displayed_by_splash_caller(self) -> None:
-        self.assertRegex(__version__, r"^1\.0\.\d+$")
+        self.assertRegex(__version__, r"^1\.1\.\d+$")
         self.assertEqual(splash_mod._load_app_version(), __version__)
 
     def test_splash_layout_matches_misora_compact_branding_and_creator_credit(self) -> None:

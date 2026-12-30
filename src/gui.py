@@ -49,6 +49,7 @@ from .cdn_explorer_tree import (
 from .cli import PRESETS, _format_bytes
 from .coneshell_v3 import CdbError, inspect_cdb_v3
 from .config import (
+    legacy_master_candidates,
     APP_ROOT,
     HAS_UNITYPY,
     MASTER_DB_SOURCE_CUSTOM,
@@ -3413,7 +3414,7 @@ class KyoukaAssetExplorerApp:
             if active_source != MASTER_DB_SOURCE_OFFICIAL_CDB:
                 legacy_candidates = (
                     self.settings.resolve_output_dir() / "master.db",
-                    Path.cwd() / "master.db",
+                    *legacy_master_candidates(),
                     *bundled_database_candidates(),
                 )
             if hasattr(updater, "set_telemetry"):
@@ -6422,7 +6423,7 @@ class KyoukaAssetExplorerApp:
                 if active_source != MASTER_DB_SOURCE_OFFICIAL_CDB:
                     legacy_candidates = (
                         output_dir / "master.db",
-                        Path.cwd() / "master.db",
+                        *legacy_master_candidates(),
                         *bundled_database_candidates(),
                     )
                 updater = DatabaseUpdater.for_settings(
