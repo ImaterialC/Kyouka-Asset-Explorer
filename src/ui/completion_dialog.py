@@ -1,4 +1,4 @@
-"""Download completion summary dialog with bounded animated GIF playback."""
+"""Download completion summary dialog with bounded animated WebP and GIF playback."""
 from __future__ import annotations
 
 import random
@@ -7,10 +7,14 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any, Callable, Mapping
 
-DEFAULT_DONE_GIF_PATH = Path(__file__).resolve().parents[2] / "assets" / "Done1.gif"
-DONE_GIF_PATHS = (DEFAULT_DONE_GIF_PATH, DEFAULT_DONE_GIF_PATH.with_name("Done2.gif"))
-MAX_GIF_FRAMES = 40
-MAX_GIF_SIZE = (420, 200)
+# Keep the existing GIF API for callers providing custom animations.
+DONE_GIF_PATHS = tuple(
+    Path(__file__).resolve().parents[2] / "assets" / f"Done_{unit_id}.webp"
+    for unit_id in (103601, 111101, 122701, 130701, 139001)
+)
+DEFAULT_DONE_GIF_PATH = DONE_GIF_PATHS[0]
+MAX_GIF_FRAMES = 70
+MAX_GIF_SIZE = (420, 240)
 
 
 def compute_gif_budget(
@@ -30,8 +34,8 @@ def compute_gif_budget(
     except (TypeError, ValueError):
         scale = 1.0
     effective_h = max(360, int(sh / scale))
-    cap_h = min(base_max_h, max(120, int(effective_h * 0.25) - (40 if has_cdb else 0)))
-    return (max_w, cap_h)
+    cap_h = min(base_max_h, max(120, effective_h - (500 if has_cdb else 400)))
+    return (max_w * cap_h // base_max_h, cap_h)
 
 
 def format_total_download_size(size_bytes: int | None) -> str:
@@ -216,7 +220,7 @@ class DownloadCompleteDialog:
         )
         self.btn_explore_again.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-        # Animated GIF banner area
+        # Fit the frame to the image without a padded surround.
         self.banner_frame = tk.Frame(
             body,
             bg=self.SURFACE,
@@ -234,7 +238,7 @@ class DownloadCompleteDialog:
             padx=12,
             pady=12,
         )
-        self.image_label.grid(row=0, column=0, padx=5, pady=5)
+        self.image_label.grid(row=0, column=0)
 
         header_text, tone = build_completion_header(self.summary)
         header_fg = {
@@ -405,7 +409,7 @@ class DownloadCompleteDialog:
                     bg=self.SURFACE_ALT,
                     justify="left",
                     anchor="w",
-                    wraplength=460,
+                    wraplength=390,
                 )
                 self.cdb_detail_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
@@ -513,7 +517,11 @@ class DownloadCompleteDialog:
             fixed_height = self.window.winfo_reqheight() - self.banner_frame.winfo_reqheight()
             available = screen_h - max(80, int(72 * self._dpi_scale())) - fixed_height - 16
             minimum = 80 if self.cdb_detail_text is not None else 32
-            gif_budget = (gif_budget[0], min(gif_budget[1], max(minimum, available)))
+            max_width = max(1, self.window.winfo_screenwidth() - 84)
+            gif_budget = (
+                min(max_width, gif_budget[0]),
+                min(gif_budget[1], max(minimum, available)),
+            )
             self._gif_budget = gif_budget
 
             decoded_frames: list[Any] = []
@@ -526,17 +534,20 @@ class DownloadCompleteDialog:
                         continue
                     if len(decoded_frames) >= MAX_GIF_FRAMES:
                         break
-                    rgba = raw_frame.convert("RGBA")
-                    bg = Image.new("RGBA", rgba.size, self.SURFACE)
-                    bg.alpha_composite(rgba)
-                    rgb = bg.convert("RGB")
+                    if raw_frame.mode == "RGB" and "transparency" not in raw_frame.info:
+                        rgb = raw_frame.copy()
+                    else:
+                        rgba = raw_frame.convert("RGBA")
+                        bg = Image.new("RGBA", rgba.size, self.SURFACE)
+                        bg.alpha_composite(rgba)
+                        rgb = bg.convert("RGB")
                     rgb.thumbnail(gif_budget, Image.Resampling.LANCZOS)
                     photo = ImageTk.PhotoImage(rgb, master=self.window)
                     decoded_frames.append(photo)
                     raw_dur = int(
                         raw_frame.info.get("duration", img.info.get("duration", 120)) or 120
                     )
-                    durations.append(max(40, min(3000, raw_dur * step)))
+                    durations.append(max(33, min(3000, raw_dur * step)))
 
             if not decoded_frames:
                 return False
@@ -548,8 +559,9 @@ class DownloadCompleteDialog:
                 image=self._frames[0],
                 text="",
                 bg=self.SURFACE,
-                padx=6,
-                pady=6,
+                padx=0,
+                pady=0,
+                borderwidth=0,
             )
             if len(self._frames) > 1:
                 self._schedule_next_frame()
