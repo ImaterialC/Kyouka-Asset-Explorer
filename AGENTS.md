@@ -24,7 +24,7 @@ These rules apply to every AI assistant, coding agent, and automated contributor
 ## Engineering rules
 
 - Preserve existing behavior unless the requested change requires otherwise.
-- Add regression tests for bug fixes and behavior changes, including failure and cancellation paths.
+- Do not add tests for assets, animations, layout/cosmetic GUI tweaks, or docs. Add lean, high-signal unit tests only for core safety, binary parsers, or downstream CLI contracts when explicitly requested or fixing a real core bug. Avoid source-text/AST policing and Tkinter widget mock suites.
 - Keep raw download success separate from conversion success. A failed conversion must not destroy a valid raw asset.
 - Failed download/conversion tasks must remain visible and retryable; unrelated success must not erase unresolved failures.
 - Intentional skips caused by disabled user settings are not failures.
@@ -41,7 +41,10 @@ These rules apply to every AI assistant, coding agent, and automated contributor
 
 ## Validation and pull-request discipline
 
-- Run focused tests for the changed subsystem, then the full suite and compile/import checks when practical.
+Use risk-tiered validation via `python -m tests.run_tier`:
+- **Tier 0 (smoke-only):** `assets/**`, `src/ui/**`, `docs/**`, `*.md`, and `src/__init__.py` version bumps — run compile/import checks only; **skip unit tests**.
+- **Tier 1 (core safety):** non-UI core logic, manifest/version discovery, downloader, release scripts — run `python -m tests.run_tier --tier 1`.
+- **Tier 2 (parsers & CLI contracts):** CLI, binary parsers (Coneshell/CDB, Story, Spine), bundle renamer, DB/converters — run `python -m tests.run_tier --tier 2`.
 - Never claim tests passed unless the exact revision was tested.
 - Open a focused PR with a precise scope and validation report.
 - Verify CI on the exact PR head before merge; do not merge while required CI is failing or running.

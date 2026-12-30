@@ -13,6 +13,17 @@ on:
       - "fix/**"
   workflow_dispatch:
     inputs:
+      test_tier:
+        description: "Test tier to run (auto, 0, 1, 2, all)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - "0"
+          - "1"
+          - "2"
+          - all
       recover_tag:
         description: "Resume Discord only for an existing release (e.g. v1.1.0)"
         required: false
@@ -36,6 +47,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -48,12 +61,11 @@ jobs:
         run: python -m compileall -q src assets pae_gui.py priconne_asset_extractor.py kyouka_asset_explorer.py
       - name: Import GUI and visual assets
         run: python -c "import src.gui; from assets import KyoukaSplashScreen, SupportAuthorDialog, apply_window_icon"
-      - name: Run unit tests
-        if: runner.os != 'Windows'
-        run: python -X faulthandler -m unittest discover -s tests -v
-      - name: Run unit tests with Tcl cleanup
-        if: runner.os == 'Windows'
-        run: python -X faulthandler -m tests.run_windows_suite
+      - name: Run tiered unit tests
+        env:
+          TEST_TIER: ${{ github.event_name == 'workflow_dispatch' && inputs.test_tier || 'auto' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before || '') }}
+        run: python -X faulthandler -m tests.run_tier -v
 
   windows-exe:
     needs: validate
