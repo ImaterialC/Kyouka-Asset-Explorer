@@ -39,6 +39,7 @@ from .cli_json_reports import (
     safe_relative_posix,
 )
 from .config import (
+    legacy_master_candidates,
     APP_ROOT,
     HAS_UNITYPY,
     MASTER_DB_SOURCE_OFFICIAL_CDB,
@@ -568,7 +569,7 @@ class Dataminer:
         installed = updater.ensure_latest(
             on_log=on_log,
             legacy_candidates=(
-                Path.cwd() / "master.db",
+                *legacy_master_candidates(),
                 *bundled_database_candidates(),
             ),
             force=force,
@@ -606,7 +607,7 @@ class Dataminer:
                 output_legacy_db = self._settings.resolve_output_dir() / "master.db"
                 legacy_candidates = (
                     output_legacy_db,
-                    Path.cwd() / "master.db",
+                    *legacy_master_candidates(),
                     *bundled_database_candidates(),
                 )
             db_path = DatabaseUpdater.for_settings(

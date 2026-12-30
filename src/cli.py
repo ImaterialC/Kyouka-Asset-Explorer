@@ -19,6 +19,7 @@ from . import __version__
 from .bundle_content_index import BundleContentProfile
 from .bundle_renamer import VALID_RENAME_MODES
 from .config import (
+    legacy_master_candidates,
     LEGACY_SETTINGS_PATH,
     MAX_DOWNLOAD_WORKERS,
     SETTINGS_PATH,
@@ -1069,7 +1070,7 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
     if not check_only and active_source != MASTER_DB_SOURCE_OFFICIAL_CDB:
         legacy_candidates = (
             settings.resolve_output_dir() / "master.db",
-            Path.cwd() / "master.db",
+            *legacy_master_candidates(),
             *bundled_database_candidates(),
         )
 

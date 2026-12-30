@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -93,7 +94,30 @@ def configure_unitypy() -> bool:
         return HAS_UNITYPY
 
 
-APP_ROOT = Path(__file__).resolve().parents[1]
+FROZEN = bool(getattr(sys, "frozen", False))
+RESOURCE_ROOT = Path(__file__).resolve().parents[1]
+APP_ROOT = Path(sys.executable).resolve().parent / "KyoukaData" if FROZEN else RESOURCE_ROOT
+_PATH_FIELDS = ("output_dir", "vgmstream_path", "usmtoolkit_path", "typetree_path")
+
+
+def legacy_master_candidates() -> tuple[Path, ...]:
+    return () if FROZEN else (Path.cwd() / "master.db",)
+
+
+def _portable_paths(values: dict[str, Any], *, loading: bool) -> dict[str, Any]:
+    if FROZEN:
+        for key in _PATH_FIELDS:
+            value = values.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            path = Path(value).expanduser()
+            if loading and not path.is_absolute():
+                values[key] = str(APP_ROOT / path)
+            elif not loading and path.is_absolute() and path.is_relative_to(APP_ROOT):
+                values[key] = str(path.relative_to(APP_ROOT))
+    return values
+
+
 SETTINGS_PATH = APP_ROOT / "kyouka_config.json"
 LEGACY_SETTINGS_PATH = APP_ROOT / "pae_config.json"
 
@@ -233,6 +257,8 @@ def runtime_state_path(filename: str, *, migrate: bool = True) -> Path:
         raise ValueError("Runtime state filenames must be simple file names.")
 
     canonical = APP_ROOT / requested.name
+    if FROZEN:
+        return canonical
     legacy = Path.cwd() / requested.name
     if canonical.exists() or legacy.resolve() == canonical.resolve():
         return canonical
@@ -451,7 +477,7 @@ class RuntimeSettings:
         lock = target.with_name(f".{target.name}.lock")
         with _SETTINGS_LOCK, process_file_lock(lock), staged_path(target) as temporary:
             temporary.write_text(
-                json.dumps(asdict(self), indent=2, ensure_ascii=False),
+                json.dumps(_portable_paths(asdict(self), loading=False), indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
             os.replace(temporary, target)
@@ -463,7 +489,7 @@ class RuntimeSettings:
         candidates = [target]
         if target == SETTINGS_PATH:
             candidates.append(LEGACY_SETTINGS_PATH)
-        if path is None:
+        if path is None and not FROZEN:
             # Older direct launches may have written the config in the launcher's CWD.
             cwd = Path.cwd()
             if cwd != APP_ROOT:
@@ -498,6 +524,7 @@ class RuntimeSettings:
                 if not isinstance(filtered.get(name, getattr(defaults, name)), str):
                     filtered[name] = getattr(defaults, name)
 
+            _portable_paths(filtered, loading=True)
             boolean_fields = (
                 "enable_convert",
                 "convert_images",

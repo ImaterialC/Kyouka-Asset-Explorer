@@ -50,7 +50,7 @@ These rules apply to every AI assistant, coding agent, and automated contributor
 
 ## Versioning rule
 
-Every merged PR, including documentation-only PRs, increments the `1.0.x` patch number by exactly one. Before promotion, recalculate from live `main`; update `src/__init__.py`, the README version header, and the `LEDGER.md` revision preamble in the same PR. A closed or unmerged PR consumes no version. Never allocate the same patch version to parallel PRs.
+Every merged PR, including documentation-only PRs, increments the `1.1.x` patch number by exactly one. Before promotion, recalculate from live `main`; update `src/__init__.py`, the README version header, and the `LEDGER.md` revision preamble in the same PR. A closed or unmerged PR consumes no version. Never allocate the same patch version to parallel PRs.
 
 ## Documentation ownership contract
 

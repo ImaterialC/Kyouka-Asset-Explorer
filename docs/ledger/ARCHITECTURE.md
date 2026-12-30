@@ -78,7 +78,7 @@ Settings persist in kyouka_config.json. Legacy config names and older working-di
 
 Do not confuse these version values:
 
-- **Application version:** this release line uses 1.0.x. Every accepted merge increments the patch number by exactly one. The live version is authoritative in `src/__init__.py` and synchronized with `README.md` and the `LEDGER.md` revision preamble; TruthVersion is a separate game-content integer.
+- **Application version:** this release line uses 1.1.x. Every accepted merge increments the patch number by exactly one. The live version is authoritative in `src/__init__.py` and synchronized with `README.md` and the `LEDGER.md` revision preamble; TruthVersion is a separate game-content integer.
 - **TruthVersion:** the game's CDN content version, a separate integer used to select the correct manifest set and bundle identity. It may be auto-detected or pinned in settings.
 
 The TruthVersion cache is stored per host in versions.json. The JP finder (`src/version_finder.py`) probes the CDN with one `requests.Session` per worker thread (closing every created session after the pool exits) and has a fallback JSON endpoint. The GUI uses the latest result when no explicit version is pinned. Cache reads accept only a JSON object of positive integer versions; malformed roots/entries are ignored, and updates are lock-protected and atomically replaced.
