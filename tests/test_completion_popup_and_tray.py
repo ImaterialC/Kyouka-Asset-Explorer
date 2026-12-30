@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import hashlib
 import subprocess
 import sys
@@ -159,6 +160,11 @@ class _FakeWidget:
 
 
 class CompletionPopupAndTrayTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        # Destroyed Tk widgets can remain in cycles with Tk variables or images.
+        # Collect them here before a later test's worker thread triggers GC.
+        gc.collect()
+
     def test_bundled_webps_preserve_loop_and_fit_frame_and_byte_budget(self):
         self.assertEqual(MAX_GIF_SIZE, (420, 240))
         self.assertEqual(MAX_GIF_FRAMES, 70)
