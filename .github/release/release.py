@@ -24,10 +24,10 @@ def run(*args):
     return subprocess.check_output(args, encoding="utf-8").strip()
 
 
-def api(path, **data):
+def api(path, *, method='PATCH', **data):
     cmd = ["gh", "api", f"repos/{REPO}/{path}"]
     if data:
-        cmd += ["--method", "PATCH", "--input", "-"]
+        cmd += ["--method", method, "--input", "-"]
     return json.loads(subprocess.check_output(cmd, input=json.dumps(data).encode() if data else None))
 
 
@@ -126,7 +126,9 @@ def verify_asset(release, state):
     with destination.open("wb") as stream:
         subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{assets[0]['id']}",
                         "-H", "Accept: application/octet-stream"], stdout=stream, check=True)
-    if assets[0]["browser_download_url"] != f"{WEB}/releases/download/{state['tag']}/{EXE.name}":
+    # Draft URLs use a temporary untagged slug. The API asset ID is stable.
+    expected_url = f"{WEB}/releases/download/{state['tag']}/{EXE.name}"
+    if not release["draft"] and assets[0]["browser_download_url"] != expected_url:
         raise ValueError("Unexpected public download URL")
     if digest(destination) != state["digest"]:
         raise ValueError("Downloaded EXE checksum mismatch")
@@ -141,11 +143,11 @@ def publish(current, state, newer):
     if not current:
         notes = state["text"].split("\n\n", 1)[1].split("\n\n### ")[0]
         notes += f"\n\n[Changes]({state['source']})\n\nSHA-256: `{state['digest']}`\n\n{pack(state)}"
-        note_file = Path("dist/notes.md")
-        note_file.write_text(notes, encoding="utf8")
-        run("gh", "release", "create", tag, "--target", sha, "--draft",
-            "--title", f"Kyouka: Asset Explorer — {tag}", "--notes-file", str(note_file))
-        current = history(tag)[0]
+        # Use the creation response directly. The release list can lag behind.
+        current = api("releases", method="POST", tag_name=tag, target_commitish=sha,
+                      draft=True, name=f"Kyouka: Asset Explorer — {tag}", body=notes)
+        if not current["draft"] or current["tag_name"] != tag:
+            raise ValueError("Unexpected draft creation response")
     endpoint = f"releases/{current['id']}"
     if current["draft"]:
         if current["target_commitish"] != sha:
@@ -153,7 +155,19 @@ def publish(current, state, newer):
         if not current["assets"]:
             if digest(EXE) != state["digest"]:
                 raise ValueError("Restore the original build artifact for the empty draft")
-            run("gh", "release", "upload", tag, str(EXE))
+            upload = f"/repos/{REPO}/{endpoint}/assets?name={EXE.name}"
+            headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                       "User-Agent": "Kyouka-Release/1.1", "Content-Length": str(state["size"]),
+                       "Content-Type": "application/octet-stream"}
+            conn = http.client.HTTPSConnection("uploads.github.com", timeout=120)
+            try:
+                with EXE.open("rb") as stream:
+                    conn.request("POST", upload, stream, headers)
+                response = conn.getresponse()
+                if response.status != 201:
+                    raise RuntimeError(f"EXE upload failed (HTTP {response.status})")
+            finally:
+                conn.close()
             current = api(endpoint)
         verify_asset(current, state)
         current = api(endpoint, draft=False, make_latest="false" if newer else "legacy")
