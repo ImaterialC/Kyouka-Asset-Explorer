@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,6 +19,7 @@ from ..derivative_layout import (
 from ..protocols import Extractable
 from ..path_safety import resolve_output_path
 from ..process_control import ExternalProcessCancelledError, run_external_process
+from .usm_audio import mix_usm_audio
 
 
 def _subprocess_creationflags() -> int:
@@ -151,6 +153,7 @@ class MovieFile(AbstractManifestFile, Extractable):
             dir=extract_dir,
         ) as staging_name:
             staging_dir = Path(staging_name)
+            deadline = time.monotonic() + timeout
             cmd = [
                 str(usmtoolkit),
                 "convert",
@@ -219,6 +222,10 @@ class MovieFile(AbstractManifestFile, Extractable):
                 raise RuntimeError(
                     f"UsmToolkit returned success but did not produce a non-empty MP4 for {self.name}."
                 )
+            staged_output = mix_usm_audio(
+                self.path, staged_output, usmtoolkit, deadline=deadline,
+                cancel_event=cancel_event, creationflags=_subprocess_creationflags(),
+            )
             output_stat = staged_output.stat()
             current_output_signature = (
                 output_stat.st_size,
