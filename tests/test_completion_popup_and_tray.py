@@ -159,21 +159,30 @@ class _FakeWidget:
 
 
 class CompletionPopupAndTrayTests(unittest.TestCase):
-    def test_bundled_gifs_preserve_loop_and_each_fit_the_frame_and_byte_budget(self):
-        self.assertEqual(MAX_GIF_SIZE, (420, 200))
-        self.assertEqual(len(DONE_GIF_PATHS), 2)
-        first, second = DONE_GIF_PATHS
-        self.assertNotEqual(first.read_bytes(), second.read_bytes())
-        self.assertEqual(hashlib.sha256(second.read_bytes()).hexdigest(),
-                         "d17eeb77d2d5fe771ed0f0b844228052955cc8b578a1827d75186f0e9d5dbf16")
+    def test_bundled_webps_preserve_loop_and_fit_frame_and_byte_budget(self):
+        self.assertEqual(MAX_GIF_SIZE, (420, 240))
+        self.assertEqual(MAX_GIF_FRAMES, 70)
+        expected = {
+            "Done_103601.webp": "407289c953546ffaa54ba432fa1419d9e2300e6209beae5fb59ee5534f4b402f",
+            "Done_111101.webp": "05b2c63417a751fa71324c4c71801020ce98d34ee47e640add1178ede670fc84",
+            "Done_122701.webp": "3a47b5068e8509b9dbbdf856ddac07e347c81fffb42710d3ad83b300f892de11",
+            "Done_130701.webp": "5f7167f7b74dbb34420977c78fbafe91f37da00dde963f62333956b524891ef0",
+            "Done_139001.webp": "1eb379479939d6920a097c583afd45141270bf58ed9301ac7978f3079676fe08",
+        }
+        self.assertEqual([path.name for path in DONE_GIF_PATHS], list(expected))
         for path in DONE_GIF_PATHS:
             with self.subTest(path=path), Image.open(path) as img:
-                self.assertLessEqual(path.stat().st_size, 512_000)
-                self.assertGreater(img.n_frames, 1)
-                self.assertLessEqual(img.n_frames, MAX_GIF_FRAMES)
-                self.assertEqual(img.size, (240, 130))
+                self.assertLessEqual(path.stat().st_size, 1_572_864)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), expected[path.name])
+                self.assertEqual(img.n_frames, MAX_GIF_FRAMES)
+                self.assertEqual(img.size, (420, 240))
                 self.assertEqual(img.info["loop"], 0)
-                self.assertEqual(sum(f.info["duration"] for f in ImageSequence.Iterator(img)), 6240)
+                delays = []
+                for frame in ImageSequence.Iterator(img):
+                    frame.load()
+                    delays.append(frame.info["duration"])
+                self.assertEqual(set(delays), {33, 34})
+                self.assertEqual(sum(delays), 2333)
 
     def test_size_threshold_and_summary_merge(self):
         mb = 1024**2
@@ -361,10 +370,10 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
             )
 
             win = created_windows[0]
-            # Native 240x130 Done1.gif must not be upscaled
+            self.assertEqual(sum(dlg._frame_durations), 2333)
             gif_sizes = captured_image_sizes[-len(dlg._frames):]
             self.assertEqual(len(gif_sizes), len(dlg._frames))
-            self.assertTrue(all(size == (240, 130) for size in gif_sizes), msg=f"Unexpected sizes: {gif_sizes}")
+            self.assertTrue(all(size == (420, 240) for size in gif_sizes), msg=f"Unexpected sizes: {gif_sizes}")
             # Single active after() callback handle at any moment
             self.assertEqual(len(win.active_afters), 1)
             self.assertIsNotNone(dlg._anim_after_id)
@@ -986,8 +995,8 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
                         dlg.window.attributes("-alpha", 0.0)
                         dlg.window.update()
                         self.assertTrue(dlg._frames)
-                        self.assertLessEqual(dlg.banner_frame.winfo_width(), dlg._frames[0].width() + 18)
-                        self.assertGreaterEqual(dlg.banner_frame.winfo_height(), dlg._frames[0].height())
+                        self.assertEqual(dlg.banner_frame.winfo_width(), dlg._frames[0].width() + 2)
+                        self.assertEqual(dlg.banner_frame.winfo_height(), dlg._frames[0].height() + 2)
                         self.assertLessEqual(dlg.window.winfo_width(), 940)
                         for widget in (*dlg.stat_labels.values(), dlg.btn_open_output, dlg.btn_explore_again):
                             self.assertTrue(widget.winfo_ismapped())
@@ -1001,12 +1010,12 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
 
     def test_completion_dialog_high_dpi_gif_cap_scrollable_cdb_and_bottom_first_actions(self) -> None:
         # 1. Dynamic DPI / screen-height GIF budget matrix (100%, 125%, 150%)
-        self.assertEqual(compute_gif_budget(1080, has_cdb=False), (420, 200))
-        self.assertEqual(compute_gif_budget(1080, has_cdb=True), (420, 200))
-        self.assertEqual(compute_gif_budget(864, has_cdb=False), (420, 200))
-        self.assertEqual(compute_gif_budget(864, has_cdb=True), (420, 176))
-        self.assertEqual(compute_gif_budget(720, has_cdb=False), (420, 180))
-        self.assertEqual(compute_gif_budget(720, has_cdb=True), (420, 140))
+        self.assertEqual(compute_gif_budget(1080, has_cdb=False), (420, 240))
+        self.assertEqual(compute_gif_budget(1080, has_cdb=True), (420, 240))
+        self.assertEqual(compute_gif_budget(864, has_cdb=False), (420, 240))
+        self.assertEqual(compute_gif_budget(864, has_cdb=True), (420, 240))
+        self.assertEqual(compute_gif_budget(720, has_cdb=False), (420, 240))
+        self.assertEqual(compute_gif_budget(720, has_cdb=True), (385, 220))
 
         # 2. Synthetic 600x320 GIF + 10-category CDB summary under simulated 150% DPI (720px height)
         with tempfile.TemporaryDirectory() as td:
@@ -1090,13 +1099,13 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
                     gif_path=synth_gif,
                 )
 
-                # Dynamic height cap (140px at 720px screen + CDB) applied preserving aspect ratio
+                # Dynamic height cap (220px at 720px screen + CDB) applied preserving aspect ratio
                 gif_sizes = captured_sizes[-len(dlg._frames):]
-                self.assertEqual(dlg._gif_budget, (420, 140))
+                self.assertEqual(dlg._gif_budget, (385, 220))
                 self.assertEqual(len(gif_sizes), 2)
                 for w_px, h_px in gif_sizes:
-                    self.assertLessEqual(w_px, 420)
-                    self.assertLessEqual(h_px, 140)
+                    self.assertLessEqual(w_px, 385)
+                    self.assertLessEqual(h_px, 220)
                     self.assertGreater(w_px, h_px)
 
                 # Actions have a dedicated bottom row outside the scrollable details.
@@ -1115,8 +1124,8 @@ class CompletionPopupAndTrayTests(unittest.TestCase):
                 self.assertIsNone(dlg._anim_after_id)
 
             # DPI-aware GIF budget: 150% DPI reduces height budget vs 100% DPI
-            self.assertEqual(compute_gif_budget(1080, has_cdb=True, dpi_scale=1.0), (420, 200))
-            self.assertEqual(compute_gif_budget(1080, has_cdb=True, dpi_scale=1.5), (420, 140))
+            self.assertEqual(compute_gif_budget(1080, has_cdb=True, dpi_scale=1.0), (420, 240))
+            self.assertEqual(compute_gif_budget(1080, has_cdb=True, dpi_scale=1.5), (385, 220))
 
             # Embedded newlines inside cdb_info["message"] trigger bounded height=6 tk.Text
             multiline_summary = DatamineSummary(
