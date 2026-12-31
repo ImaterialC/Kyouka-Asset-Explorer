@@ -2633,8 +2633,8 @@ class KyoukaAssetExplorerApp:
         if version is None:
             # A cold preview may resolve a version without confirming it for the header.
             preview = getattr(self, "_last_preview", None)
-            if preview is not None and preview.request_key:
-                version = preview.request_key[-1]
+            if preview is not None:
+                version = preview.resolved_version
         return (
             manifest_filter,
             bundle_filter,
@@ -8047,7 +8047,9 @@ class KyoukaAssetExplorerApp:
         def _done(preview: DataminePreview) -> None:
             self._last_preview = preview
             # Cold discovery can resolve after the UI key was captured.
-            resolved = preview.request_key[-1] if preview.request_key else preview_ui_key[-1]
+            resolved = preview.resolved_version
+            if resolved is None:
+                resolved = preview_ui_key[-1]
             self._last_preview_key = (*preview_ui_key[:-1], resolved)
             self.progress_bar.configure(maximum=100, value=100)
             self.progress_pct_var.set("Complete")

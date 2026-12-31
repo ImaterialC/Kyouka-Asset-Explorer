@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.1.5
+**Ledger revision:** 1.1.6
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer`
 
@@ -24,6 +24,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.1.6 — Resolved TruthVersion preview identity.** Captures the discovered TruthVersion in each datamine preview and reuses it when checking the completed preview key, preserving cold-discovery previews through download handoff.
 
 **1.0.154 — Post-marathon polish (tests, Ruff hygiene, ledger docs).** Clears remaining Ruff findings in `src/db_browser.py` and `src/ui/db_browser_tab.py`, strengthens PR B/M-01/M-02 regression coverage (real dialog state/Escape/layout checks, read-only SQL authorizer/cancel/timeout tests, CLI usage/requests-fallback tests, and Metadata DB-gating indices), and records the M-01/M-02/PR B contracts in the subsystem ledger.
 
