@@ -194,6 +194,7 @@ class DataminePreview:
     manifest_errors: list[tuple[str, str, BaseException | None]] = field(default_factory=list)
     cancelled: bool = False
     policy_skipped_bundles: list[AssetBundle] = field(default_factory=list)
+    resolved_version: int | None = None
 
     @property
     def total_files(self) -> int:
@@ -1734,6 +1735,7 @@ class Dataminer:
         content_profile = active.asset_content_profile
         if content_profile not in BundleContentProfile.choices():
             raise ValueError(f"Unknown AssetBundle content profile: {content_profile}")
+        resolved_version = self.version
         request_key = _preview_request_key(
             manifest_filter,
             assetbundle_filter,
@@ -1741,7 +1743,7 @@ class Dataminer:
             except_terms,
             literal,
             active,
-            self.version,
+            resolved_version,
             cdn_path_filter,
             bundle_names,
         )
@@ -1785,6 +1787,7 @@ class Dataminer:
             except_terms=except_terms,
             content_profile=content_profile,
             request_key=request_key,
+            resolved_version=resolved_version,
         )
         try:
             _emit_stage(callbacks, "Checking manifest list...")
