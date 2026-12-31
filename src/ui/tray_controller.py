@@ -130,12 +130,12 @@ class TrayController:
         *,
         on_enqueue_action: Callable[[str], None],
         icon_path: Path | None = None,
-        app_title: str = "Kyouka Asset Explorer Beta",
+        app_title: str = "Kyouka Asset Explorer",
         pystray_loader: Callable[[], Any] | None = None,
     ) -> None:
         self._on_enqueue_action = on_enqueue_action
         self._icon_path = Path(icon_path) if icon_path is not None else DEFAULT_TRAY_ICON_PATH
-        self._app_title = str(app_title or "Kyouka Asset Explorer Beta")
+        self._app_title = str(app_title or "Kyouka Asset Explorer")
         self._pystray_loader = pystray_loader
         self._lock = threading.Lock()
         self._icon: Any = None

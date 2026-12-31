@@ -3,7 +3,7 @@
 """
 pae_gui.py
 ==========
-Dedicated desktop GUI launcher for Kyouka Asset Explorer Beta.
+Dedicated desktop GUI launcher for Kyouka Asset Explorer.
 Double-click `run_gui.bat` (Windows) or run `python pae_gui.py`.
 
 Note: Only `requests` is strictly required to open the GUI. If `UnityPy` is

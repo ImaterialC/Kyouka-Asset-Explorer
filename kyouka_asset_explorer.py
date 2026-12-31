@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Primary command-line entry point for Kyouka Asset Explorer Beta.
+"""Primary command-line entry point for Kyouka Asset Explorer.
 
 The previous PAE launcher filenames remain available for backward compatibility.
 """

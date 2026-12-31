@@ -8,7 +8,7 @@
 
 - **Implemented:** present in current source and covered by relevant tests.
 - **Partial:** useful behavior exists, but the tested scope or known limitation is stated.
-- **Not implemented:** no such capability is integrated in Kyouka Beta.
+- **Not implemented:** no such capability is integrated in Kyouka Asset Explorer.
 - **Outside scope:** owned by a downstream project; do not treat it as a Kyouka backlog item.
 
 ## Capability index
@@ -20,7 +20,7 @@
 | Stage 4 progress, warnings and completion | **Implemented** | Aligned batch, per-file and conversion bars, red risk tooltips and six counters including committed download bytes. Completion selects one of two encodings of the supplied animation with static fallback. | `src/progress_telemetry.py`, `src/gui.py`, `src/ui/`, `test_progress_telemetry.py`, `test_completion_popup_and_tray.py` |
 | Optional raw cleanup | **Implemented** | One standard Filter download at a time. Keeps sources on missing evidence, errors and cancellation. Queue, Delta, CDB, retries, CLI and offline conversion never opt in. | `src/raw_cleanup.py`, `src/dataminer.py`, `test_pipelined_dataminer.py`, `test_download_handoff.py` |
 | Explorer and Metadata Download Queue | **Implemented** | Exact selections accumulate with source and TruthVersion information. Preview lists output paths. Partial runs retain unresolved targets. Standard preset highlights preserve applied filters, and Advanced Filters exposes their scope. | `src/download_handoff.py`, `src/gui.py`, `src/ui/download_right_panel.py`, `src/dataminer.py`, tests in `test_download_handoff`, `test_explorer_tab`, `test_gui_settings_and_presets` and `test_preset_capabilities_and_ui` |
-| Manifest filters and target presets | **Implemented** | Explorer UX Stage 2 (`1.0.114`) pruned 14-entry non-leaky anchored `PRESETS` catalog (pinned `Master Data (CDB)` at `PRESETS[0]` and `All CDN Targets` at `PRESETS[-1]`; anchored non-leaky `storydata`, `storydata_still_`, `bg_bg_`, `se_`, `consttext`, `atlasngui`, `storydata_movie_`, `spine`, `vo_`, `bgm_`, plus split `cutin_`/`story_` movie presets; broken `hatsune`/`shiori`/`mypage` and Explorer-superseded `icon`/`unit` removed) and path filters resolve a bounded preview set; no implicit full-CDN download. | `src/cli.py`, `src/preset_resolver.py`, `src/dataminer.py`; `tests/test_preset_resolver.py`, `tests/test_gui_settings_and_presets.py`, `tests/test_preset_capabilities_and_ui.py` |
+| Manifest filters and target presets | **Implemented** | The built-in presets include Unit CG from `bg2_assetmanifest` (`bg_still_unit_<ID>.unity3d`) and Visual Novel Backgrounds (`bg_bg_*`). Presets and path filters resolve a bounded preview set. | `src/cli.py`, `src/preset_resolver.py`, `src/dataminer.py` |
 | Raw CDN downloads and integrity | **Implemented** | Uses bounded retries, cancellation, isolated staging, exact size/content-MD5 checks when available, and atomic promotion. Keep field-2 content MD5 separate from field-3 pool token and local SHA-256. | `src/downloader.py`, `src/abc/abstract_manifest_file.py`; `tests/test_downloader.py`, `tests/test_manifest_integrity.py` |
 | Unknown-size sound/movie transfer limits | **Implemented** | Configurable defaults: 512 MiB sound, 2 GiB movie; streamed bytes are capped. Unknown-size/no-digest cache entries are not trusted in normal Skip mode. | `src/config.py`, `src/downloader.py`; `tests/test_media_download_limits.py` |
 | Download/conversion failure recovery | **Implemented** | 3-stage streaming producer–consumer pipeline (`src/dataminer.py`: Stage 1 download -> Stage 2 bounded inspection with parent-only digest/DB commits & profile retention gate -> Stage 3 bounded conversion under backpressure and `BrokenProcessPool` resilience); persistent stage-aware failure queue (`failed_tasks.json`) flushed incrementally and in `finally`; retry preserves relevant filter/profile/source identity. | `src/dataminer.py`, `src/gui.py`; `tests/test_download_reliability.py`, `tests/test_pipelined_dataminer.py` |
@@ -61,7 +61,7 @@ M4A live acquisition is **VERIFIED for Windows JP TruthVersion 10071800 at raw-a
 
 This verifies acquisition and byte identity only, not CDB decoding, RSA/GCM acceptance, SQLite validity, `0004` semantics, or game/runtime acceptance.
 
-External Story fixtures resolve through `KYOUKA_STORY_SAMPLE_DIR` or the sibling `Kyouka-Reference/sample/` directory. Beta does not commit raw game `.unity3d` fixture binaries. Antigravity dual-mode results: Mode A **498 OK, 8 skipped**; Mode B **4 OK, 0 skipped**; raw SHA-256 preserved through read-only inspection.
+External Story fixtures resolve through `KYOUKA_STORY_SAMPLE_DIR` or the sibling `Kyouka-Reference/sample/` directory. Kyouka does not commit raw game `.unity3d` fixture binaries. Antigravity dual-mode results: Mode A **498 OK, 8 skipped**; Mode B **4 OK, 0 skipped**; raw SHA-256 preserved through read-only inspection.
 
 Expanded local ParserLab evidence (UnityPy 1.25.0, 2026-12-05): 12 Story samples/cases across prefixes `0, 1, 2, 3, 4, 5, 6, 7, 9` parsed. `UNKNOWN_112` appears 3 times in `9100312`; `UNKNOWN_122` appears 23 times in `9100312` and 11 times in `9500017`; both remain semantically unresolved. `movie_210800901.unity3d` is a direct CDN subtitle MonoBehaviour (`Elements.SubtitleData`, `recordList`, 28 Japanese lines), with no `TextAsset`; it is not a video asset.
 

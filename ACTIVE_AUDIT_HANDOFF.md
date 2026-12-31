@@ -1,11 +1,11 @@
 > **Historical archive notice:** This handoff is a pre-v1.0.121 snapshot; its historical body is retained unchanged.
-> For live v1.0.121+ status, consult [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [ROADMAP.md](ROADMAP.md), and [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/170).
+> For live v1.0.121+ status, consult [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [ROADMAP.md](ROADMAP.md), and [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/170).
 
 # Active Maintainer Handoff
 
 **Verified main:** application 1.0.88 · 70246bb459f02ee12bf248c0463bf4958c2fec0c · 7bc0df1beb77dd37e8123a9bf2f475de1eefcd8e  
 **Last completed integration:** PR #135 — external Story fixtures and post-purge hygiene  
-**Current issues:** [#96 source-aware DB→CDN map](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/96) · [#100 CDB Phase B gate](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/100)
+**Current issues:** [#96 source-aware DB→CDN map](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/96) · [#100 CDB Phase B gate](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/100)
 
 ## Current state
 
