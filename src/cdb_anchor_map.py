@@ -937,6 +937,7 @@ def resolve_cdb_anchor_map(
     required_tables: Sequence[str] | None = None,
     anchor_specs: Sequence[TableAnchorSpec] | None = None,
     limits: ReadLimits = ReadLimits(),
+    single_copy_inventory_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Resolve obfuscated ``v1_<hash>`` tables and columns via structural + SHA-256 anchors.
 
@@ -983,6 +984,13 @@ def resolve_cdb_anchor_map(
         unresolved_tables: dict[str, dict[str, Any]] = {}
         table_statuses: dict[str, str] = {}
         warnings: list[str] = []
+
+        single_copy_layout = False
+        if single_copy_inventory_sha256 is not None:
+            inventory = "\n".join(sorted(index.by_name)).encode("utf-8")
+            single_copy_layout = hashlib.sha256(inventory).hexdigest() == single_copy_inventory_sha256
+            if single_copy_layout:
+                warnings.append("Recognized single-copy layout. No twin comparison available.")
 
         for missing_name in missing_required_specs:
             unresolved_tables[missing_name] = {
@@ -1094,7 +1102,14 @@ def resolve_cdb_anchor_map(
             pk_cols_by_table = {item[0]: list(item[3]) for item in matched_entries}
             row_counts_consistent = len(set(row_counts_by_table.values())) == 1
 
-            if len(matched_entries) != 2:
+            if single_copy_layout and len(matched_entries) != 1:
+                unresolved_tables[spec.logical_name] = {
+                    "reason": "unexpected_copy_count",
+                    "message": f"Expected one physical table, matched {len(matched_entries)}.",
+                }
+                table_statuses[spec.logical_name] = "failed"
+                continue
+            if not single_copy_layout and len(matched_entries) != 2:
                 message = (
                     f"{spec.logical_name}: expected 2 twin copies, matched {len(matched_entries)} "
                     f"({', '.join(twin_tables)})."
