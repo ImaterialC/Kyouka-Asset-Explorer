@@ -3,7 +3,7 @@
 **Reviewed baseline** · application 1.0.138 · proposed release 1.0.139
 **Checkpoint** · 25 December 2026.
 
-This file records the approved order of unfinished work and a compact closeout of completed milestones. It is not a wishlist, audit archive, or feature catalogue. Current capabilities belong in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md); technical contracts belong in the relevant specification indexed by [LEDGER.md](LEDGER.md). The post-M-04 priorities and scope amendments are ratified in [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/170#issuecomment-7790941014).
+This file records the approved order of unfinished work and a compact closeout of completed milestones. It is not a wishlist, audit archive, or feature catalogue. Current capabilities belong in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md); technical contracts belong in the relevant specification indexed by [LEDGER.md](LEDGER.md). The post-M-04 priorities and scope amendments are ratified in [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/170#issuecomment-7790941014).
 
 ## Product objective
 
@@ -74,42 +74,42 @@ These items are not in the active execution order unless the owner explicitly re
 
 The following milestones are complete through v1.0.138.
 
-- **v1.0.99 — Inventory byte-identity binding ([PR #144](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/144)):** bind metadata-only inventory results to the exact inspected bundle bytes using pre/post size, MD5, and SHA-256 checks, plus an expected-local-SHA-256 check at the inventory commit boundary. Reject results when the file changes during inspection.
-- **v1.0.100 — Alias Catalog Stage 1 ([PR #147](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/147)):** add synonym, variant, and Romaji resolution with strict numeric-ID/token boundaries, active-database authority, normalization, and hardened user-alias validation.
-- **v1.0.101 — Context-aware GUI Stage 2 ([PR #148](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/148)):** add capability-specific Download panels, the read-only CDB workflow panel, compact Metadata exports, alias feedback, and Options actions for editing, opening, and reloading aliases.
+- **v1.0.99 — Inventory byte-identity binding ([PR #144](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/144)):** bind metadata-only inventory results to the exact inspected bundle bytes using pre/post size, MD5, and SHA-256 checks, plus an expected-local-SHA-256 check at the inventory commit boundary. Reject results when the file changes during inspection.
+- **v1.0.100 — Alias Catalog Stage 1 ([PR #147](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/147)):** add synonym, variant, and Romaji resolution with strict numeric-ID/token boundaries, active-database authority, normalization, and hardened user-alias validation.
+- **v1.0.101 — Context-aware GUI Stage 2 ([PR #148](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/148)):** add capability-specific Download panels, the read-only CDB workflow panel, compact Metadata exports, alias feedback, and Options actions for editing, opening, and reloading aliases.
 
 ### Waves 1–5C (v1.0.102–v1.0.112)
 
-- **Wave 1 — v1.0.102 ([PR #153](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/153)):** improve truthful CDB completion reporting and safe reruns, deterministic composite-key exports, Spine .cysp/.skel classification, and opt-in derivative-only output layout.
-- **Wave 2A — v1.0.103 ([PR #154](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/154)):** add bounded read-only NGUI UIAtlas and SubtitleData JSON derivatives and batch-safe derivative layout claims.
-- **Wave 2B — v1.0.104 ([PR #155](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/155)):** introduce the bounded three-stage download, inspection, and conversion pipeline with backpressure, cancellation, and crash resilience.
-- **Wave 3A — v1.0.105 ([PR #156](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/156)):** align Delta controls and pending-queue behavior, add codec Auto-Detect and explicit tooltips, improve the Quick Guide, and add verified presets.
-- **Wave 3B — v1.0.106 ([PR #157](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/157)):** add the completion dialog, optimized animation, header cleanup, and safe minimize-to-tray behavior.
-- **Wave 4A — v1.0.107 ([PR #158](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/158)):** expand read-only Phase C3 CDB anchors across 14 additional verified text tables and broaden the category/export UI.
-- **Wave 4B — v1.0.108 ([PR #159](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/159)):** add the derived read-only 0003.cdb SQLite adapter with real tables and declared keys, and promote official_cdb as the default Master DB provider for new installs.
-- **Wave 4C — v1.0.109 ([PR #160](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/160)):** add the virtual CDN folder-tree Explorer tab across AssetBundles, Sound, and Movie manifests.
-- **Wave 5A — v1.0.110 ([PR #162](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/162)):** complete widget-specific tooltip coverage, simplify CDB controls and hints, add reusable subtree mousewheel scrolling, and improve high-DPI Explorer/dialog layout.
-- **Wave 5B — v1.0.111 ([PR #163](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/163)):** add thread-safe three-bar Total/DL/Conv telemetry, target-scoped transfer snapshots, retry/cancellation parity, and the animated connection signal footer.
-- **Wave 5C — v1.0.112 ([PR #164](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/164)):** deliver the two-pane Windows-Explorer-style CDN browser with a headless tree model, bounded paging, selection aggregation, breadcrumbs, and responsive navigation.
+- **Wave 1 — v1.0.102 ([PR #153](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/153)):** improve truthful CDB completion reporting and safe reruns, deterministic composite-key exports, Spine .cysp/.skel classification, and opt-in derivative-only output layout.
+- **Wave 2A — v1.0.103 ([PR #154](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/154)):** add bounded read-only NGUI UIAtlas and SubtitleData JSON derivatives and batch-safe derivative layout claims.
+- **Wave 2B — v1.0.104 ([PR #155](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/155)):** introduce the bounded three-stage download, inspection, and conversion pipeline with backpressure, cancellation, and crash resilience.
+- **Wave 3A — v1.0.105 ([PR #156](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/156)):** align Delta controls and pending-queue behavior, add codec Auto-Detect and explicit tooltips, improve the Quick Guide, and add verified presets.
+- **Wave 3B — v1.0.106 ([PR #157](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/157)):** add the completion dialog, optimized animation, header cleanup, and safe minimize-to-tray behavior.
+- **Wave 4A — v1.0.107 ([PR #158](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/158)):** expand read-only Phase C3 CDB anchors across 14 additional verified text tables and broaden the category/export UI.
+- **Wave 4B — v1.0.108 ([PR #159](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/159)):** add the derived read-only 0003.cdb SQLite adapter with real tables and declared keys, and promote official_cdb as the default Master DB provider for new installs.
+- **Wave 4C — v1.0.109 ([PR #160](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/160)):** add the virtual CDN folder-tree Explorer tab across AssetBundles, Sound, and Movie manifests.
+- **Wave 5A — v1.0.110 ([PR #162](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/162)):** complete widget-specific tooltip coverage, simplify CDB controls and hints, add reusable subtree mousewheel scrolling, and improve high-DPI Explorer/dialog layout.
+- **Wave 5B — v1.0.111 ([PR #163](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/163)):** add thread-safe three-bar Total/DL/Conv telemetry, target-scoped transfer snapshots, retry/cancellation parity, and the animated connection signal footer.
+- **Wave 5C — v1.0.112 ([PR #164](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/164)):** deliver the two-pane Windows-Explorer-style CDN browser with a headless tree model, bounded paging, selection aggregation, breadcrumbs, and responsive navigation.
 
 ### Explorer UX Overhaul — Stages 1–4 (v1.0.113–v1.0.116)
 
-- **Stage 1 — v1.0.113 ([PR #165](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/165)):** add census-verified Explorer groups, the headless IntentResolver, Who × What and variant chips, event/character disambiguation, Candidate DB links, and the Glossary Search Aliases view.
-- **Stage 2 — v1.0.114 ([PR #166](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/166)):** reduce built-in presets to 14 anchored non-leaky entries, harden CLI preset filter composition, and rewrite the F1 Quick Guide as a task-first guide.
-- **Stage 3 — v1.0.115 ([PR #168](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/168)):** unify Explorer and Metadata handoff into an exact Download Queue, separate highlighted from applied presets, add safe queue previews and Advanced Filters, and enforce G-07 CDB isolation.
-- **Stage 4 — v1.0.116 ([PR #169](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/169)):** finish aligned Total/DL/Conv and per-file download telemetry, add one-run opt-in raw cleanup for standard Filter downloads only, standardize red danger tooltips, and compact the completion dialog with two animation variants.
+- **Stage 1 — v1.0.113 ([PR #165](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/165)):** add census-verified Explorer groups, the headless IntentResolver, Who × What and variant chips, event/character disambiguation, Candidate DB links, and the Glossary Search Aliases view.
+- **Stage 2 — v1.0.114 ([PR #166](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/166)):** reduce built-in presets to 14 anchored non-leaky entries, harden CLI preset filter composition, and rewrite the F1 Quick Guide as a task-first guide.
+- **Stage 3 — v1.0.115 ([PR #168](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/168)):** unify Explorer and Metadata handoff into an exact Download Queue, separate highlighted from applied presets, add safe queue previews and Advanced Filters, and enforce G-07 CDB isolation.
+- **Stage 4 — v1.0.116 ([PR #169](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/169)):** finish aligned Total/DL/Conv and per-file download telemetry, add one-run opt-in raw cleanup for standard Filter downloads only, standardize red danger tooltips, and compact the completion dialog with two animation variants.
 
 ### UX-01..UX-03 and M-04 series (v1.0.117–v1.0.121)
 
-- **UX-01..UX-03 — v1.0.117 ([PR #171](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/171)):** verify the UsmToolkit ADX dependency without mutating external tool folders and provide actionable remediation; clean up External Media Tools Settings and show Third-Party Mirror instead of legacy provider branding; remove the unused C2 Core control from the CDB panel.
-- **M-04A — v1.0.118 ([PR #172](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/172)):** harden semantic CDB anchors, separate the 34-table derived Master DB adapter contract from the 38 anchored text tables across 12 categories, and make cache invalidation and composite-key ordering deterministic.
-- **M-04B — v1.0.119 ([PR #173](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/173)):** add the read-only Tier 2 schema-agnostic full-CDB JP text harvester, with tier1, tier1_plus_residual, and full_jp scopes, twin-table deduplication, and a structural coverage report.
-- **M-04C.1 — v1.0.120 ([PR #174](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/174)):** add lossless streaming Story command extraction, explicit preview/corpus bounds and truncation reporting, structured ConstText and Subtitle derivatives, and the streaming --export-unity-text CSV/TSV/JSON exporter with a sanitized coverage report.
-- **M-04C.2 — v1.0.121 ([PR #175](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/pull/175)):** add opt-in read-only TypeTree JSON/DummyDll providers, provider-fingerprint-scoped inventory/content caches, UI prefab .uitext.json extraction, and --typetree-path support in the CLI and Settings. An unset provider preserves v1.0.120 behavior.
+- **UX-01..UX-03 — v1.0.117 ([PR #171](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/171)):** verify the UsmToolkit ADX dependency without mutating external tool folders and provide actionable remediation; clean up External Media Tools Settings and show Third-Party Mirror instead of legacy provider branding; remove the unused C2 Core control from the CDB panel.
+- **M-04A — v1.0.118 ([PR #172](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/172)):** harden semantic CDB anchors, separate the 34-table derived Master DB adapter contract from the 38 anchored text tables across 12 categories, and make cache invalidation and composite-key ordering deterministic.
+- **M-04B — v1.0.119 ([PR #173](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/173)):** add the read-only Tier 2 schema-agnostic full-CDB JP text harvester, with tier1, tier1_plus_residual, and full_jp scopes, twin-table deduplication, and a structural coverage report.
+- **M-04C.1 — v1.0.120 ([PR #174](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/174)):** add lossless streaming Story command extraction, explicit preview/corpus bounds and truncation reporting, structured ConstText and Subtitle derivatives, and the streaming --export-unity-text CSV/TSV/JSON exporter with a sanitized coverage report.
+- **M-04C.2 — v1.0.121 ([PR #175](https://github.com/ImaterialC/Kyouka-Asset-Explorer/pull/175)):** add opt-in read-only TypeTree JSON/DummyDll providers, provider-fingerprint-scoped inventory/content caches, UI prefab .uitext.json extraction, and --typetree-path support in the CLI and Settings. An unset provider preserves v1.0.120 behavior.
 
 ### UX-04 — Fast Non-Blocking Startup (v1.0.122)
 
-The main window opens after widget construction while the header tracks automatic TruthVersion discovery. See [Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/170#issuecomment-7791555693).
+The main window opens after widget construction while the header tracks automatic TruthVersion discovery. See [Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/170#issuecomment-7791555693).
 
 ### M-09 closeout and follow-on releases (v1.0.123–v1.0.138)
 

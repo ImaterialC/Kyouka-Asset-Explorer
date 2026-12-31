@@ -36,16 +36,15 @@ QUICK_GUIDE_SECTIONS: tuple[tuple[str, str], ...] = (
         ("Double-click any ordinary built-in preset to verify matches against the active TruthVersion and populate filters (never auto-downloads), then click Preview Targets and Start Download:\n"
         "• Story dialogue scripts: `Story Dialogue Scripts (storydata -> .json)` (~76.9 MiB scripts only; enable Storydata (.json)).\n"
         "• Anime & cutscene subtitles: `Movie Subtitles (storydata_movie_)` (~1.17 MiB; enable Storydata (.json) or TextAssets (.txt) to export .subtitle.json).\n"
-        "• UI & system constant text: `UI & System Text (consttext)` (~0.19 MiB; pair with Text only content profile and TextAssets (.txt)).\n"
         "• Bond & gacha dialogue: `Bond Dialogue (lipsync_love_)` (~1.5 MiB; swap love for gacha in AssetBundle Filter for gacha lines; enable TextAssets (.txt) to export .lipsync.json).\n"
         "• NGUI UI texture atlases: `NGUI UI Texture Atlases (atlasngui)` (~138.4 MiB; enable Images to export sprites + .atlas.json)."),
     ),
     (
         "Bulk CG Illustrations, Backgrounds & Spine Rigs",
-        ("• Static story & bond CGs: `Story & Bond CG Illustrations (storydata_still_*)` (~714.7 MiB static CGs only, excluding Spine stills; enable Images (.png/.webp) or use Explorer for one character).\n"
+        ("• Unit illustrations: choose `Unit CG` and enable Images (.png/.webp). For one unit, search Explorer for a bundle such as bg_still_unit_180931.unity3d.\n"
         "• Visual novel & menu backgrounds: `Visual Novel Backgrounds (bg_bg_*)` (~1,372.2 MiB backgrounds only; enable Images (.png/.webp)).\n"
         "• 2D chibi skeletal rigs: `Spine2D Chibi Rigs (spine)` (~856.4 MiB; assemble .skel rigs in the Spine tab, or pick one character in Explorer).\n"
-        "• Other art & Guildhouse families: browse Explorer's CG / Still or Story Scripts folders for storydata_spine_* (or AssetBundle Filter ^storydata_spine_ on ^storydata2_assetmanifest$), Backgrounds (bg) or character search for bg_still_unit_* (or ^bg_still_unit_ on ^bg2_assetmanifest$), and Guildhouse / Room (room) for room assets (or Manifest Filter ^room2_assetmanifest$)."),
+        "• Other art & Guildhouse families: browse Explorer's CG / Still or Story Scripts folders for storydata_spine_* (or AssetBundle Filter ^storydata_spine_ on ^storydata2_assetmanifest$), and Guildhouse / Room (room) for room assets (or Manifest Filter ^room2_assetmanifest$)."),
     ),
     (
         "Bulk Audio & Video Cutscenes (v/ b/ s/ m/)",
@@ -84,7 +83,7 @@ def show_quick_guide(
     """Open a scrollable guide and install the app's tooltips once the widgets exist."""
     win = tk.Toplevel(parent)
     win.after_idle(install_tooltips, win)
-    win.title("Kyouka Asset Explorer Beta — Quick Guide")
+    win.title("Kyouka Asset Explorer — Quick Guide")
     win.geometry("740x620")
     win.minsize(560, 440)
     win.configure(bg=COLORS["bg"])

@@ -3,7 +3,7 @@
 """
 priconne_asset_extractor.py
 ===========================
-Main entry point for Kyouka Asset Explorer Beta.
+Main entry point for Kyouka Asset Explorer.
 
 - Default (no flags): launches the Desktop GUI (falls back to interactive CLI
   automatically if a display / Tkinter is unavailable).

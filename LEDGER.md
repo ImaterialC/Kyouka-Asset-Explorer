@@ -1,8 +1,8 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.1.4
+**Ledger revision:** 1.1.5
 **Application version:** `src/__init__.py` is authoritative.  
-**Repository:** `ImaterialC/Kyouka-Asset-Explorer-Beta`
+**Repository:** `ImaterialC/Kyouka-Asset-Explorer`
 
 ## Purpose
 

@@ -1,6 +1,6 @@
 # Kyouka Asset Explorer
 
-**Version 1.1.4** · A desktop and command-line toolkit for discovering, downloading, inspecting, and extracting Princess Connect! Re:Dive assets.
+**Version 1.1.5** · A desktop and command-line toolkit for discovering, downloading, inspecting, and extracting Princess Connect! Re:Dive assets.
 
 Windows users can download [Kyouka.exe](https://github.com/ImaterialC/Kyouka-Asset-Explorer/releases/latest). Double-click for the GUI or run it with `--cli` for the terminal menu. Keep `KyoukaData` beside the EXE when moving it. To upgrade, replace the EXE and keep the data folder.
 

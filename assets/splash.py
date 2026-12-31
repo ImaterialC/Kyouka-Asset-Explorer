@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Lightweight Kyouka: Asset Explorer splash screen.
+"""Lightweight Kyouka Asset Explorer splash screen.
 
 Uses a compact Misora-style 96px frosted dark footer bar with PriconneRe:TL
 project branding, creator credit, live version introspection, and zero-resize
@@ -35,9 +35,9 @@ WIDTH, HEIGHT = 600, 400
 BAR_HEIGHT = 96
 
 PROJECT_BRAND = "PriconneRe:TL"
-APP_TITLE = "Kyouka: Asset Explorer"
+APP_TITLE = "Kyouka Asset Explorer"
 CREATOR_NAME = "Cornelia"
-TOOL_DESCRIPTOR = "Priconne Unity3D Asset Tool · Beta"
+TOOL_DESCRIPTOR = "Priconne Unity3D Asset Tool"
 
 
 def _load_app_version() -> str:

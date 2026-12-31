@@ -1,10 +1,10 @@
 > **Historical archive notice:** This CDB gate snapshot is retained for its 5 December 2026 research record, not as a live status tracker.
-> For live v1.0.121+ status, consult [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [ROADMAP.md](ROADMAP.md), and [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/170).
+> For live v1.0.121+ status, consult [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md), [ROADMAP.md](ROADMAP.md), and [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/170).
 
 # CDB / Coneshell Phase B — Current Status
 
 **Reviewed:** 5 December 2026  
-**Issue:** [#100 — Coneshell V3 Phase B gate](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/100)  
+**Issue:** [#100 — Coneshell V3 Phase B gate](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/100)
 **Detailed research entry:** [CDB 10071800 research gate brief](docs/research/CDB_10071800_RESEARCH_SYNTHESIS.md)
 
 > Read this file only for CDB/Coneshell work. Do not load the historical source reports or legacy synthesis unless a specific evidence question requires them.
@@ -78,7 +78,7 @@ Keep original CDB/SQLite bytes, proprietary DLLs, and game-derived tally/certifi
 ## Required read order
 
 1. This file.
-2. [Issue #100](https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues/100) for current acceptance wording.
+2. [Issue #100](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/100) for current acceptance wording.
 3. [Current CDB research gate brief](docs/research/CDB_10071800_RESEARCH_SYNTHESIS.md).
 4. [Legacy detailed source synthesis](docs/research/archive/2026-12-04/CDB_10071800_RESEARCH_SYNTHESIS_LEGACY_2026-12-03.md) only for source-level historical evidence.
 5. [Original Task C–E reports](docs/research/archive/2026-12-04/) only when resolving a specific report-level claim.

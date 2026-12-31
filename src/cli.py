@@ -3,7 +3,7 @@
 """
 src/cli.py
 ==========
-Interactive CLI for PriconneRe:TL — Kyouka: Asset Explorer (Beta).
+Interactive CLI for PriconneRe:TL — Kyouka Asset Explorer.
 Eliminates manual script editing, integrates the Cygames asset glossary,
 provides upfront download/converter configuration, dry-run previews,
 and failed-download retries.
@@ -76,17 +76,6 @@ PRESETS: list[dict[str, str]] = [
         ),
     },
     {
-        "label": "UI & System Text (consttext)",
-        "manifest_filter": r"^consttext2_assetmanifest$",
-        "assetbundle_filter": r"^consttext_consttext\.unity3d$",
-        "file_filter": "",
-        "cdn": "a/",
-        "desc": (
-            "UI and system constant text bundle from consttext2_assetmanifest (~1 target / ~0.19 MiB). "
-            "Enable TextAssets (.txt) conversion to export structured .consttext.json files alongside TextAssets."
-        ),
-    },
-    {
         "label": "Bond Dialogue (lipsync_love_)",
         "manifest_filter": r"^lipsyncothers2_assetmanifest$",
         "assetbundle_filter": r"^lipsyncothers_lipsync_love_\d+\.unity3d$",
@@ -110,14 +99,14 @@ PRESETS: list[dict[str, str]] = [
         ),
     },
     {
-        "label": "Story & Bond CG Illustrations (storydata_still_*)",
-        "manifest_filter": r"^storydata2_assetmanifest$",
-        "assetbundle_filter": r"^storydata_still_",
+        "label": "Unit CG",
+        "manifest_filter": r"^bg2_assetmanifest$",
+        "assetbundle_filter": r"^bg_still_unit_[0-9]+\.unity3d$",
         "file_filter": "",
         "cdn": "a/",
         "desc": (
-            "Static story and character bond CG illustrations only (~3,232 targets / ~714.7 MiB; "
-            "excludes Spine animated stills). Enable Images (.png/.webp); use Explorer for one character."
+            "Unit illustrations such as bg_still_unit_180931.unity3d. "
+            "Enable Images (.png/.webp) to extract the artwork."
         ),
     },
     {
@@ -728,12 +717,12 @@ def _skel_builder_menu(dm: Dataminer, settings: RuntimeSettings) -> None:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=f"PriconneRe:TL — Kyouka: Asset Explorer v{__version__} (Beta) - GUI & CLI"
+        description=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__} - GUI & CLI"
     )
     parser.add_argument(
         "--app-version",
         action="version",
-        version=f"PriconneRe:TL — Kyouka: Asset Explorer v{__version__} (Beta)",
+        version=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__}",
         help="Show the application version and exit",
     )
     parser.add_argument("--gui", action="store_true", help="Launch the desktop GUI (default)")
@@ -1837,7 +1826,7 @@ def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> 
 
 def _print_cli_help() -> None:
     print("\n================ KYOUKA ASSET EXPLORER HELP ================")
-    print(f"PriconneRe:TL — Kyouka: Asset Explorer v{__version__} (Beta)")
+    print(f"PriconneRe:TL — Kyouka Asset Explorer v{__version__}")
     print("Created by Cornelia · Princess Connect! Re:Dive")
     print("Browse, download, and convert Princess Connect! Re:Dive assets")
     print("using CDN manifests and local files.")
@@ -1873,7 +1862,7 @@ def _print_cli_help() -> None:
 
 def run_interactive() -> None:
     print("============================================================")
-    print(f"   PriconneRe:TL — Kyouka: Asset Explorer v{__version__} (Beta)")
+    print(f"   PriconneRe:TL — Kyouka Asset Explorer v{__version__}")
     print("   Created by Cornelia · Princess Connect! Re:Dive")
     print("   Tips: Run 'python kyouka_asset_explorer.py' to open the desktop GUI.")
     print("============================================================")

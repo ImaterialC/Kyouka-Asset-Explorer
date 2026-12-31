@@ -251,7 +251,7 @@ def master_db_source_details(settings: object | None = None) -> tuple[str, str]:
 
 MASTER_DB_PATH = APP_ROOT / MASTER_DB_FILENAME
 MASTER_CDB_DERIVED_PATH = APP_ROOT / MASTER_CDB_DERIVED_FILENAME
-USER_AGENT = "KyoukaAssetExplorer/1.1 (+https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta)"
+USER_AGENT = "KyoukaAssetExplorer/1.1 (+https://github.com/ImaterialC/Kyouka-Asset-Explorer)"
 MIN_EXPECTED_TABLES = 50
 MIN_DERIVED_TABLES = 15
 _BUNDLED_DATABASE_PATTERN = re.compile(

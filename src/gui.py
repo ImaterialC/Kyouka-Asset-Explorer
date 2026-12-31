@@ -3,7 +3,7 @@
 """
 src/gui.py
 ==========
-Kyouka Asset Explorer Beta desktop GUI for Princess Connect! Re:Dive assets.
+Kyouka Asset Explorer desktop GUI for Princess Connect! Re:Dive assets.
 Built on Python's built-in Tkinter/ttk so it works out-of-the-box without heavy
 extra GUI dependencies, while remaining non-blocking via background worker threads.
 """
@@ -666,11 +666,11 @@ def _format_atlas_result_rows(operation: str, details: Sequence[Mapping[str, Any
 
 
 class KyoukaAssetExplorerApp:
-    """Main Tkinter desktop application for Kyouka Asset Explorer Beta."""
+    """Main Tkinter desktop application for Kyouka Asset Explorer."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title(f"Kyouka Asset Explorer Beta · v{__version__}")
+        self.root.title(f"Kyouka Asset Explorer · v{__version__}")
         apply_window_icon(self.root)
         width, height, min_w, min_h = _compute_clamped_window_geometry(
             root.winfo_screenwidth(), root.winfo_screenheight()
@@ -1282,10 +1282,10 @@ class KyoukaAssetExplorerApp:
             pass
 
     def _open_project_repository(self) -> None:
-        self._open_external_url("https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta")
+        self._open_external_url("https://github.com/ImaterialC/Kyouka-Asset-Explorer")
 
     def _open_issue_tracker(self) -> None:
-        self._open_external_url("https://github.com/ImaterialC/Kyouka-Asset-Explorer-Beta/issues")
+        self._open_external_url("https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues")
 
     def _show_support(self, parent: tk.Misc | None = None) -> None:
         """Open one support dialog and keep it above the window that requested it."""
@@ -1319,7 +1319,7 @@ class KyoukaAssetExplorerApp:
 
         ttk.Label(
             body,
-            text="Kyouka Asset Explorer Beta",
+            text="Kyouka Asset Explorer",
             style="Title.TLabel",
         ).pack(anchor="center", pady=(6, 4))
         ttk.Label(
@@ -1581,7 +1581,7 @@ class KyoukaAssetExplorerApp:
         header.columnconfigure(0, weight=1)
         title_box = ttk.Frame(header, style="Card.TFrame")
         title_box.grid(row=0, column=0, sticky="ew")
-        ttk.Label(title_box, text="Kyouka Asset Explorer Beta", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(title_box, text="Kyouka Asset Explorer", style="Title.TLabel").pack(anchor="w")
         subtitle = ttk.Label(
             title_box,
             text="Explore, download, extract, and convert Princess Connect! Re:Dive assets",

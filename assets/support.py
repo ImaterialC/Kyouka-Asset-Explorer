@@ -18,7 +18,7 @@ SUPPORT_LINKS: tuple[tuple[str, str], ...] = (
 )
 
 SUPPORT_CAPTION_EN = (
-    "Thank you for using Kyouka Asset Explorer Beta by ImaterialC. "
+    "Thank you for using Kyouka Asset Explorer by ImaterialC. "
     "Even the smallest support helps keep this open-source project maintained "
     "and makes future improvements possible."
 )
@@ -41,7 +41,7 @@ class SupportAuthorDialog:
 
     def __init__(self, parent: tk.Misc, gif_path: Path | None = None) -> None:
         self.window = tk.Toplevel(parent)
-        self.window.title("Support the Creator — Kyouka Asset Explorer Beta")
+        self.window.title("Support the Creator — Kyouka Asset Explorer")
         self.window.configure(bg=self.BG)
         self.window.resizable(False, False)
         self.window.transient(parent)
