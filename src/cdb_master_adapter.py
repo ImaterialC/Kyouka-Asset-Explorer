@@ -57,6 +57,10 @@ from .path_safety import build_sqlite_file_uri
 
 MASTER_CDB_PROVENANCE_FILENAME = "cdb_master_provenance.json"
 ADAPTER_SCHEMA_VERSION = 3
+
+# Exactly one member of each of the 380 previous pairs survives in 10072000.
+# Pin the entire v1 table inventory while allowing row updates.
+_SINGLE_COPY_INVENTORY_SHA256 = "f6a3e7f13fb13608c4df17964c5443f96c450d9495e47b96b7b40f262d9e57e2"
 _BATCH_SIZE = 2000
 _CANONICAL_SQLITE_AFFINITIES = frozenset({"INTEGER", "TEXT", "BLOB", "REAL", "NUMERIC"})
 _DDL_CONSTRAINT_KEYWORDS = frozenset({
@@ -836,6 +840,9 @@ def build_derived_master_db(
             anchor_report = resolve_cdb_anchor_map(
                 active_sqlite_path,
                 anchor_specs=validated_specs,
+                single_copy_inventory_sha256=(
+                    _SINGLE_COPY_INVENTORY_SHA256 if anchor_specs is None else None
+                ),
                 limits=limits,
             )
         except CdbError as exc:
