@@ -85,8 +85,17 @@ class PresetResolution:
         return sum(self.target_counts)
 
 
+def _effective_preset_cdn_filter(preset: Mapping[str, Any]) -> str:
+    """Resolve CDN root filter preferring cdn_path_filter and ignoring legacy 'custom'."""
+    for key in ("cdn_path_filter", "cdn"):
+        raw = str(preset.get(key, "") or "").strip()
+        if raw and raw.casefold() != "custom":
+            return raw
+    return "*"
+
+
 def resolve_preset_targets(
-    preset: Mapping[str, str],
+    preset: Mapping[str, Any],
     manifests: Iterable[Any],
 ) -> PresetResolution:
     """Resolve a preset against actual manifest entries, never just its labels.
@@ -96,13 +105,15 @@ def resolve_preset_targets(
     with file_filter because their file targets are audio/video files.
     A manifest is included in the result only when at least one target matches.
     """
-    manifest_pattern = str(preset.get("manifest_filter", "")).strip()
+    manifest_pattern = str(preset.get("manifest_filter", "") or "").strip()
     if manifest_pattern == "__CUSTOM__":
         raise ValueError("Custom filters must be entered manually.")
 
-    manifest_regex = compile_filter(manifest_pattern)
-    assetbundle_filter = str(preset.get("assetbundle_filter", "")).strip()
-    file_filter = str(preset.get("file_filter", "")).strip()
+    literal = bool(preset.get("literal", False))
+    manifest_regex = compile_filter(manifest_pattern, literal=literal)
+    assetbundle_filter = str(preset.get("assetbundle_filter", "") or "").strip()
+    file_filter = str(preset.get("file_filter", "") or "").strip()
+    cdn_filter = _effective_preset_cdn_filter(preset)
 
     preset_label = str(preset.get("label", "Quick Target Preset"))
     matched_names: list[str] = []
@@ -126,9 +137,12 @@ def resolve_preset_targets(
         else:
             continue
 
-        targets = filter_files_by_cdn_path(
-            manifest.get_files(target_pattern), str(preset.get("cdn", "*") or "*")
+        raw_targets = (
+            manifest.get_files(target_pattern, literal=True)
+            if literal
+            else manifest.get_files(target_pattern)
         )
+        targets = filter_files_by_cdn_path(raw_targets, cdn_filter)
         if target_family == "cdb":
             targets = [item for item in targets if isinstance(item, CdbFile)]
         target_count = len(targets)

@@ -16,6 +16,7 @@ Invariants:
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from collections import Counter, OrderedDict
@@ -36,6 +37,7 @@ from .intent_resolver import (
 from .metadata_asset_links import MetadataAssetMatch
 from .path_safety import _normalize_resolved_path
 
+_LOGGER = logging.getLogger(__name__)
 RootKey = Literal["asset_bundles", "sound", "movie"]
 TargetKind = Literal["asset_bundle", "sound", "movie", "cdb"]
 NodeKind = Literal["virtual_root", "root", "group", "subgroup", "file"]
@@ -286,6 +288,7 @@ _STEM_VO_EXACT_RE = re.compile(r"^v/vo_(?:[a-z0-9_]*_)?(\d{6})(?!\d)")
 _STEM_VO_ADV_7D_RE = re.compile(r"^v/(?:t/)?vo_adv_(\d{7})(?!\d)")
 _STEM_CUTIN_6D_RE = re.compile(r"^m/cutin_(\d{6})(?!\d)")
 _STEM_CHAR_MOVIE_6D_RE = re.compile(r"^m/character_(\d{6})(?!\d)")
+_STEM_NEW_CHAR_MOVIE_6D_RE = re.compile(r"^m/new_character_(\d{6})(?!\d)")
 _STEM_EVENT_MOVIE_RE = re.compile(r"^m/event_(\d+)(?!\d)")
 _STEM_STORYDATA_7D_RE = re.compile(r"^a/storydata_(?:storydata_)?(\d{7})(?!\d)")
 _STEM_STORYDATA_1_7D_RE = re.compile(r"^a/storydata_(?:storydata_)?(1\d{6})(?!\d)")
@@ -851,6 +854,7 @@ class ExplorerFilterResult:
     intent_resolution: IntentResolution | None = None
     active_facet: FacetKey = "all"
     selected_variant_ids: frozenset[int] | None = None
+    resolver_warning: str = ""
 
     @property
     def is_filtered(self) -> bool:
@@ -979,9 +983,12 @@ def _build_intent_banner(
     *,
     matched_glossary_codes: Sequence[str],
     matched_leaf_count: int,
+    resolver_warning: str = "",
 ) -> str:
     """Compose a concise English-only banner rendered outside both Treeviews (G-06)."""
     parts: list[str] = []
+    if resolver_warning:
+        parts.append(resolver_warning)
     if intent is not None:
         if intent.blocked_reason:
             parts.append(f"Alias notice: {intent.blocked_reason}")
@@ -1167,6 +1174,16 @@ def _leaf_matches_who_patterns(
         if group_key == "character" and patterns.art_variant_ids:
             m_ch = _STEM_CHAR_MOVIE_6D_RE.match(raw_lower)
             return m_ch is not None and m_ch.group(1) in patterns.art_variant_ids
+        if group_key == "new_character":
+            m_nc = _STEM_NEW_CHAR_MOVIE_6D_RE.match(raw_lower)
+            if m_nc is None:
+                return False
+            uid = m_nc.group(1)
+            if uid in patterns.art_variant_ids:
+                return True
+            if patterns.rarity_hint != 6 and uid in patterns.active_unit_id_strs:
+                return True
+            return False
         return False
 
     return False
@@ -2515,10 +2532,15 @@ class CdnExplorerTree:
 
         intent: IntentResolution | None = None
         resolution: AliasResolution | None = None
+        resolver_warning = ""
         if duck_catalog is not None:
             try:
                 resolution = duck_catalog.resolve(cleaned)
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("Explorer alias lookup failed for query %r: %s", cleaned, exc)
+                resolver_warning = (
+                    f"Alias lookup failed ({type(exc).__name__}); using literal filter."
+                )
                 resolution = None
         if resolver is not None:
             try:
@@ -2530,7 +2552,11 @@ class CdnExplorerTree:
                 )
                 if resolution is None:
                     resolution = intent.alias_resolution
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning("Explorer IntentResolver failed for query %r: %s", cleaned, exc)
+                resolver_warning = (
+                    f"Intent resolver failed ({type(exc).__name__}); using literal filter."
+                )
                 intent = None
                 if duck_catalog is None:
                     resolution = None
@@ -2797,6 +2823,7 @@ class CdnExplorerTree:
             resolution,
             matched_glossary_codes=glossary_codes,
             matched_leaf_count=len(matched_leaves),
+            resolver_warning=resolver_warning,
         )
         return ExplorerFilterResult(
             query=cleaned,
@@ -2811,6 +2838,7 @@ class CdnExplorerTree:
             intent_resolution=intent,
             active_facet=active_facet,
             selected_variant_ids=selected_variant_ids,
+            resolver_warning=resolver_warning,
         )
 
 

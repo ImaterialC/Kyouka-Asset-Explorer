@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from .files.cdb_file import CdbFile
+
 
 @dataclass(frozen=True)
 class MetadataAssetQuery:
@@ -755,6 +757,45 @@ def build_metadata_search_plan(result: Any) -> MetadataAssetSearchPlan:
         ),
     )
 
+def _is_cdb_or_sig_item(
+    item: Any,
+    asset_name: str = "",
+    item_cdn_path: str = "",
+    item_path: str = "",
+) -> bool:
+    """Return True for raw Master Data CDB/.sig entries excluded under G-07."""
+    if isinstance(item, CdbFile) or type(item).__name__ == "CdbFile":
+        return True
+    raw_item_path = getattr(item, "path", "")
+    candidates = (
+        asset_name,
+        item_cdn_path,
+        item_path,
+        str(raw_item_path or ""),
+    )
+    for candidate in candidates:
+        lowered = str(candidate or "").strip().casefold()
+        if lowered.endswith((".cdb", ".sig")):
+            return True
+    return False
+
+
+def _format_manifest_item_path(manifest: Any, item: Any) -> str:
+    raw_item_path = getattr(item, "path", "")
+    if not raw_item_path:
+        return ""
+    item_path_obj = Path(raw_item_path)
+    base_dir = getattr(manifest, "_base_dir", None)
+    try:
+        return (
+            item_path_obj.relative_to(Path(base_dir)).as_posix()
+            if base_dir is not None
+            else item_path_obj.as_posix()
+        )
+    except ValueError:
+        return item_path_obj.as_posix()
+
+
 def iter_manifest_asset_matches(
     manifests: Iterable[Any],
     query: str,
@@ -787,21 +828,11 @@ def iter_manifest_asset_matches(
             continue
         for item in manifest.get_files(needle, literal=True):
             asset_name = str(getattr(item, 'name', ''))
-            raw_item_path = getattr(item, 'path', '')
-            item_path = ""
-            if raw_item_path:
-                item_path_obj = Path(raw_item_path)
-                base_dir = getattr(manifest, "_base_dir", None)
-                try:
-                    item_path = (
-                        item_path_obj.relative_to(Path(base_dir)).as_posix()
-                        if base_dir is not None
-                        else item_path_obj.as_posix()
-                    )
-                except ValueError:
-                    item_path = item_path_obj.as_posix()
-            item_hash = str(getattr(item, "hash", "") or "")
             item_cdn_path = str(getattr(item, "raw_path", "") or "")
+            item_path = _format_manifest_item_path(manifest, item)
+            if _is_cdb_or_sig_item(item, asset_name, item_cdn_path, item_path):
+                continue
+            item_hash = str(getattr(item, "hash", "") or "")
             key = (manifest_name, asset_name, kind, item_path, item_hash, item_cdn_path)
             if key in seen:
                 continue

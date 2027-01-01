@@ -19,7 +19,6 @@ from . import __version__
 from .bundle_content_index import BundleContentProfile
 from .bundle_renamer import VALID_RENAME_MODES
 from .config import (
-    legacy_master_candidates,
     LEGACY_SETTINGS_PATH,
     MAX_DOWNLOAD_WORKERS,
     SETTINGS_PATH,
@@ -294,139 +293,205 @@ def _print_settings_banner(settings: RuntimeSettings) -> None:
     print("------------------------------------------------------------")
 
 
+def _configure_console_streams(*, force_utf8: bool = False) -> None:
+    """Configure stdout/stderr safely for Windows CP932 TTYs and piped/JSON runs."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            is_tty = bool(stream.isatty())
+        except (AttributeError, ValueError, OSError):
+            is_tty = False
+        try:
+            if force_utf8 or not is_tty:
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _resolve_config_source(args: argparse.Namespace) -> str:
+    if bool(getattr(args, "no_config", False)):
+        return "no_config"
+    if getattr(args, "config", None) is not None:
+        return "explicit"
+    return "default"
+
+
+def _load_cli_settings(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> tuple[RuntimeSettings, str]:
+    """Load CLI settings respecting --no-config and --config PATH hermetically."""
+    import json
+    from pathlib import Path
+
+    no_config = bool(getattr(args, "no_config", False))
+    config_arg = getattr(args, "config", None)
+    if no_config and config_arg is not None:
+        parser.error("--no-config cannot be combined with --config")
+    if no_config:
+        return RuntimeSettings(), "no_config"
+    if config_arg is not None:
+        raw_path = str(config_arg).strip()
+        if not raw_path:
+            parser.error("--config requires a non-empty file path")
+        target = Path(raw_path).expanduser()
+        if not target.exists() or not target.is_file():
+            parser.error(f"Config file was not found: {target}")
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parser.error(f"Config file could not be read as JSON ({target}): {exc}")
+        if not isinstance(parsed, dict):
+            parser.error(f"Config file must contain a JSON object: {target}")
+        return RuntimeSettings.load(target), "explicit"
+    return RuntimeSettings.load(), "default"
+
+
 def configure_settings_wizard(settings: RuntimeSettings) -> RuntimeSettings:
     print("\n================ INITIAL SETTINGS ================")
+    try:
+        out_in = input(f"\n[0] Output folder for downloaded files [{settings.output_dir}]: ").strip()
+        if out_in:
+            settings.output_dir = out_in
 
-    out_in = input(f"\n[0] Output folder for downloaded files [{settings.output_dir}]: ").strip()
-    if out_in:
-        settings.output_dir = out_in
+        print("\n[1] Handling files that have already been downloaded:")
+        print("    (1) Skip if the file exists and its size matches (redownload if corrupted) [Recommended]")
+        print("    (2) Skip all existing files without checking their size (fastest)")
+        print("    (3) Redownload and overwrite all files")
+        mode_map = {
+            "1": DownloadMode.SKIP.value,
+            "2": DownloadMode.SKIP_ANY.value,
+            "3": DownloadMode.REDOWNLOAD.value,
+        }
+        rev_map = {v: k for k, v in mode_map.items()}
+        cur_mode_key = rev_map.get(settings.download_mode, "1")
+        choice = input(f"    Choose [1-3, default {cur_mode_key}]: ").strip() or cur_mode_key
+        settings.download_mode = mode_map.get(choice, DownloadMode.SKIP.value)
 
-    print("\n[1] Handling files that have already been downloaded:")
-    print("    (1) Skip if the file exists and its size matches (redownload if corrupted) [Recommended]")
-    print("    (2) Skip all existing files without checking their size (fastest)")
-    print("    (3) Redownload and overwrite all files")
-    mode_map = {
-        "1": DownloadMode.SKIP.value,
-        "2": DownloadMode.SKIP_ANY.value,
-        "3": DownloadMode.REDOWNLOAD.value,
-    }
-    rev_map = {v: k for k, v in mode_map.items()}
-    cur_mode_key = rev_map.get(settings.download_mode, "1")
-    choice = input(f"    Choose [1-3, default {cur_mode_key}]: ").strip() or cur_mode_key
-    settings.download_mode = mode_map.get(choice, DownloadMode.SKIP.value)
-
-    print("\n[2] Conversion Settings (disabled unless explicitly enabled):")
-    settings.enable_convert = _ask_yes_no(
-        "    Enable automatic conversion after downloads finish?",
-        settings.enable_convert,
-    )
-    if settings.enable_convert:
-        vgm_ok = settings.resolve_vgmstream_path() is not None
-        usm_path = settings.resolve_usmtoolkit_path()
-        usm_adx_ok = (
-            usm_path is not None
-            and settings.resolve_usmtoolkit_adx_vgmstream_path(usm_path) is not None
+        print("\n[2] Conversion Settings (disabled unless explicitly enabled):")
+        settings.enable_convert = _ask_yes_no(
+            "    Enable automatic conversion after downloads finish?",
+            settings.enable_convert,
         )
-        if usm_path is None:
-            usm_status_label = "not detected"
-        elif usm_adx_ok:
-            usm_status_label = "ready"
-        else:
-            usm_status_label = "partial (missing vgmstream\\test.exe for ADX audio)"
-        settings.convert_images = _ask_yes_no(
-            f"      - Convert Unity Images (.unity3d -> {settings.image_format})?",
-            settings.convert_images,
-        )
-        if settings.convert_images:
-            fmt = (
-                input(f"        Image format (.png / .webp / .jpg) [{settings.image_format}]: ").strip()
-                or settings.image_format
+        if settings.enable_convert:
+            vgm_ok = settings.resolve_vgmstream_path() is not None
+            usm_path = settings.resolve_usmtoolkit_path()
+            usm_adx_ok = (
+                usm_path is not None
+                and settings.resolve_usmtoolkit_adx_vgmstream_path(usm_path) is not None
             )
-            try:
-                fmt = normalize_image_format(fmt)
-            except ValueError as exc:
+            if usm_path is None:
+                usm_status_label = "not detected"
+            elif usm_adx_ok:
+                usm_status_label = "ready"
+            else:
+                usm_status_label = "partial (missing vgmstream\\test.exe for ADX audio)"
+            settings.convert_images = _ask_yes_no(
+                f"      - Convert Unity Images (.unity3d -> {settings.image_format})?",
+                settings.convert_images,
+            )
+            if settings.convert_images:
+                fmt = (
+                    input(f"        Image format (.png / .webp / .jpg) [{settings.image_format}]: ").strip()
+                    or settings.image_format
+                )
                 try:
-                    current_format = normalize_image_format(settings.image_format)
-                except ValueError:
-                    current_format = ".png"
-                print(f"        {exc} Keeping {current_format}.")
-                fmt = current_format
-            settings.image_format = fmt
-            Config.image_format = fmt
-        settings.convert_storydata = _ask_yes_no(
-            "      - Convert Storydata Dialog (.unity3d -> .json)?",
-            settings.convert_storydata,
+                    fmt = normalize_image_format(fmt)
+                except ValueError as exc:
+                    try:
+                        current_format = normalize_image_format(settings.image_format)
+                    except ValueError:
+                        current_format = ".png"
+                    print(f"        {exc} Keeping {current_format}.")
+                    fmt = current_format
+                settings.image_format = fmt
+                Config.image_format = fmt
+            settings.convert_storydata = _ask_yes_no(
+                "      - Convert Storydata Dialog (.unity3d -> .json)?",
+                settings.convert_storydata,
+            )
+            settings.convert_text = _ask_yes_no(
+                "      - Extract ordinary Unity TextAssets (.unity3d -> .txt)?",
+                settings.convert_text,
+            )
+            settings.convert_spine = _ask_yes_no(
+                "      - Extract Spine .cysp objects separately?",
+                settings.convert_spine,
+            )
+            settings.convert_audio = _ask_yes_no(
+                f"      - Convert Audio (.awb -> .wav) [vgmstream: {_tool_status(vgm_ok)}]?",
+                settings.convert_audio,
+            )
+            settings.convert_video = _ask_yes_no(
+                f"      - Convert Video (.usm -> .mp4) [UsmToolkit: {usm_status_label}]?",
+                settings.convert_video,
+            )
+
+        print("\n[3] AssetBundle Content Filter:")
+        profile_values = BundleContentProfile.choices()
+        for idx, profile in enumerate(profile_values, start=1):
+            print(f"    ({idx}) {BundleContentProfile.label(profile)}")
+        current_profile = (
+            profile_values.index(settings.asset_content_profile) + 1
+            if settings.asset_content_profile in profile_values
+            else 1
         )
-        settings.convert_text = _ask_yes_no(
-            "      - Extract ordinary Unity TextAssets (.unity3d -> .txt)?",
-            settings.convert_text,
+        profile_choice = input(
+            f"    Choose [1-{len(profile_values)}; default {current_profile}]: "
+        ).strip()
+        if profile_choice.isdigit() and 1 <= int(profile_choice) <= len(profile_values):
+            settings.asset_content_profile = profile_values[int(profile_choice) - 1]
+        settings.skip_unindexed_content_bundles = _ask_yes_no(
+            "    Strict cache-only mode? Skip unknown bundles instead of one-time download/inspection",
+            settings.skip_unindexed_content_bundles,
         )
-        settings.convert_spine = _ask_yes_no(
-            "      - Extract Spine .cysp objects separately?",
-            settings.convert_spine,
-        )
-        settings.convert_audio = _ask_yes_no(
-            f"      - Convert Audio (.awb -> .wav) [vgmstream: {_tool_status(vgm_ok)}]?",
-            settings.convert_audio,
-        )
-        settings.convert_video = _ask_yes_no(
-            f"      - Convert Video (.usm -> .mp4) [UsmToolkit: {usm_status_label}]?",
-            settings.convert_video,
+        print(
+            "    Note: the first scan must download unknown .unity3d containers once. "
+            "A mixed bundle can still contain textures even when only text/story objects are extracted. "
+            "Bundles with unparsed MonoBehaviour/ScriptableObject candidates are retained safely but not parsed."
         )
 
-    print("\n[3] AssetBundle Content Filter:")
-    profile_values = BundleContentProfile.choices()
-    for idx, profile in enumerate(profile_values, start=1):
-        print(f"    ({idx}) {BundleContentProfile.label(profile)}")
-    current_profile = (
-        profile_values.index(settings.asset_content_profile) + 1
-        if settings.asset_content_profile in profile_values
-        else 1
-    )
-    profile_choice = input(
-        f"    Choose [1-{len(profile_values)}; default {current_profile}]: "
-    ).strip()
-    if profile_choice.isdigit() and 1 <= int(profile_choice) <= len(profile_values):
-        settings.asset_content_profile = profile_values[int(profile_choice) - 1]
-    settings.skip_unindexed_content_bundles = _ask_yes_no(
-        "    Strict cache-only mode? Skip unknown bundles instead of one-time download/inspection",
-        settings.skip_unindexed_content_bundles,
-    )
-    print(
-        "    Note: the first scan must download unknown .unity3d containers once. "
-        "A mixed bundle can still contain textures even when only text/story objects are extracted. "
-        "Bundles with unparsed MonoBehaviour/ScriptableObject candidates are retained safely but not parsed."
-    )
+        print("\n[4] Stability Settings (reduce freezes and crashes):")
+        w_in = input(
+            f"    Number of parallel download workers (1 = safest; 2-4 recommended) [{settings.max_workers}]: "
+        ).strip()
+        if w_in.isdigit():
+            settings.max_workers = max(1, min(12, int(w_in)))
 
-    print("\n[4] Stability Settings (reduce freezes and crashes):")
-    w_in = input(
-        f"    Number of parallel download workers (1 = safest; 2-4 recommended) [{settings.max_workers}]: "
-    ).strip()
-    if w_in.isdigit():
-        settings.max_workers = max(1, min(12, int(w_in)))
+        c_in = input(
+            f"    Number of parallel conversion / parse processes (1-8) [{settings.max_convert_workers}]: "
+        ).strip()
+        if c_in.isdigit():
+            settings.max_convert_workers = max(1, min(8, int(c_in)))
 
-    c_in = input(
-        f"    Number of parallel conversion / parse processes (1-8) [{settings.max_convert_workers}]: "
-    ).strip()
-    if c_in.isdigit():
-        settings.max_convert_workers = max(1, min(8, int(c_in)))
+        t_in = input(f"    Read timeout per file (seconds) [{settings.read_timeout}]: ").strip()
+        if t_in.isdigit():
+            settings.read_timeout = max(5, int(t_in))
 
-    t_in = input(f"    Read timeout per file (seconds) [{settings.read_timeout}]: ").strip()
-    if t_in.isdigit():
-        settings.read_timeout = max(5, int(t_in))
+        r_in = input(f"    Number of retries after a failure [{settings.max_retries}]: ").strip()
+        if r_in.isdigit():
+            settings.max_retries = max(0, min(10, int(r_in)))
 
-    r_in = input(f"    Number of retries after a failure [{settings.max_retries}]: ").strip()
-    if r_in.isdigit():
-        settings.max_retries = max(0, min(10, int(r_in)))
-
-    v_hint = str(settings.version) if settings.version else "auto"
-    v_in = input(
-        f"    Manual TruthVersion (enter a number or 'auto' for automatic detection) [{v_hint}]: "
-    ).strip()
-    if v_in.lower() == "auto":
-        settings.version = None
-    elif v_in.isdigit():
-        settings.version = int(v_in)
+        v_hint = str(settings.version) if settings.version else "auto"
+        v_in = input(
+            f"    Manual TruthVersion (enter a number or 'auto' for automatic detection) [{v_hint}]: "
+        ).strip()
+        if v_in.lower() == "auto":
+            settings.version = None
+        elif v_in.isdigit():
+            settings.version = int(v_in)
+    except (EOFError, KeyboardInterrupt):
+        print(
+            "\n[INFO] Input closed; keeping current settings without saving.",
+            file=sys.stderr,
+        )
+        return settings
 
     settings.save()
     print(f"\n[OK] Settings saved to {SETTINGS_PATH.resolve()}.")
@@ -717,7 +782,8 @@ def _skel_builder_menu(dm: Dataminer, settings: RuntimeSettings) -> None:
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__} - GUI & CLI"
+        description=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__} - GUI & CLI",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--app-version",
@@ -727,6 +793,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--gui", action="store_true", help="Launch the desktop GUI (default)")
     parser.add_argument("--cli", action="store_true", help="Launch the interactive terminal menu")
+    config_group = parser.add_mutually_exclusive_group()
+    config_group.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Use default settings without reading kyouka_config.json or CWD config files",
+    )
+    config_group.add_argument(
+        "--config",
+        metavar="PATH",
+        default=None,
+        help="Load settings from an explicit JSON configuration file",
+    )
     parser.add_argument("--manifest", help="Filter manifest names")
     parser.add_argument("--bundle", default="", help="Filter asset bundles")
     parser.add_argument(
@@ -1025,6 +1103,7 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
     import json
     from pathlib import Path
 
+    from .cli_json_reports import sanitize_cli_error_message
     from .config import MASTER_DB_SOURCE_OFFICIAL_CDB, get_master_db_path
     from .db_updater import (
         DatabaseUpdateCancelledError,
@@ -1040,11 +1119,7 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
     raw_timeout = getattr(args, "lock_timeout", None)
     lock_timeout = 30.0 if raw_timeout is None else float(raw_timeout)
 
-    if emit_json and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001, S110
-            pass
+    _configure_console_streams(force_utf8=emit_json)
 
     def _on_log(level: str, message: str) -> None:
         print(f"[{str(level).upper()}] {message}", file=sys.stderr)
@@ -1059,7 +1134,6 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
     if not check_only and active_source != MASTER_DB_SOURCE_OFFICIAL_CDB:
         legacy_candidates = (
             settings.resolve_output_dir() / "master.db",
-            *legacy_master_candidates(),
             *bundled_database_candidates(),
         )
 
@@ -1101,7 +1175,8 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
             exit_code = 0
         except (KeyboardInterrupt, DatabaseUpdateCancelledError) as exc:
             snap = _fallback_snapshot()
-            err_text = (str(exc).strip() or "Master DB update cancelled.")[:500]
+            raw_err = str(exc).strip() or "Master DB update cancelled."
+            err_text = sanitize_cli_error_message(raw_err, max_len=500)
             result = MasterDbUpdateResult(
                 status="cancelled",
                 updated=False,
@@ -1122,11 +1197,12 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
             exit_code = 130
         except Exception as exc:  # noqa: BLE001
             snap = _fallback_snapshot()
-            err_text = (
+            raw_err = (
                 str(exc)
                 if isinstance(exc, DatabaseUpdateError)
                 else f"{type(exc).__name__}: {exc}"
-            )[:500]
+            )
+            err_text = sanitize_cli_error_message(raw_err, max_len=500)
             result = MasterDbUpdateResult(
                 status="error",
                 updated=False,
@@ -1147,12 +1223,12 @@ def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -
             exit_code = 1
 
     if emit_json:
-        print(
-            json.dumps(
-                result.to_json_dict(application_version=__version__),
-                ensure_ascii=False,
+        payload = result.to_json_dict(application_version=__version__)
+        if payload.get("error"):
+            payload["error"] = sanitize_cli_error_message(
+                str(payload["error"]), max_len=500
             )
-        )
+        print(json.dumps(payload, ensure_ascii=False))
     else:
         print(f"Master DB status  : {result.status} (updated={result.updated})")
         print(f"Provider          : {result.provider}")
@@ -1190,11 +1266,7 @@ def _run_list_bundles(args: argparse.Namespace, settings: RuntimeSettings) -> in
     literal = bool(getattr(args, "literal", False))
     explicit_version = getattr(args, "version", None)
 
-    if emit_json and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001, S110
-            pass
+    _configure_console_streams(force_utf8=emit_json)
 
     def _on_log(level: str, message: str) -> None:
         print(f"[{str(level).upper()}] {message}", file=sys.stderr)
@@ -1301,11 +1373,7 @@ def _run_sync_bundles_json(args: argparse.Namespace, settings: RuntimeSettings) 
     )
     from .dataminer import DatamineCallbacks
 
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001, S110
-            pass
+    _configure_console_streams(force_utf8=True)
 
     manifest_filter = str(getattr(args, "manifest", "") or "")
     bundle_filter = str(getattr(args, "bundle", "") or "")
@@ -1321,9 +1389,15 @@ def _run_sync_bundles_json(args: argparse.Namespace, settings: RuntimeSettings) 
         canonical_image_format = ".png"
 
     effective_settings: dict[str, object] = {
+        "config_source": _resolve_config_source(args),
         "mode": settings.mode.value,
         "enable_convert": bool(settings.enable_convert),
         "convert_images": bool(settings.enable_convert and settings.convert_images),
+        "convert_text": bool(settings.enable_convert and settings.convert_text),
+        "convert_storydata": bool(settings.enable_convert and settings.convert_storydata),
+        "convert_spine": bool(settings.enable_convert and settings.convert_spine),
+        "convert_audio": bool(settings.enable_convert and settings.convert_audio),
+        "convert_video": bool(settings.enable_convert and settings.convert_video),
         "image_format": canonical_image_format,
         "flatten_extracted_output": bool(settings.flatten_extracted_output),
         "prefix_extracted_filenames": bool(settings.prefix_extracted_filenames),
@@ -1735,11 +1809,7 @@ def _run_noninteractive(args: argparse.Namespace, settings: RuntimeSettings) -> 
         from .alias_catalog import AliasCatalog
         from .config import APP_ROOT, get_master_db_path
 
-        if hasattr(sys.stdout, "reconfigure"):
-            try:
-                sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+        _configure_console_streams(force_utf8=True)
 
         alias_db_arg = getattr(args, "alias_db", None)
         if alias_db_arg:
@@ -1860,18 +1930,24 @@ def _print_cli_help() -> None:
     print("============================================================")
 
 
-def run_interactive() -> None:
+def run_interactive(
+    settings: RuntimeSettings | None = None,
+    *,
+    skip_first_run_wizard: bool = False,
+) -> None:
+    _configure_console_streams(force_utf8=False)
     print("============================================================")
     print(f"   PriconneRe:TL — Kyouka Asset Explorer v{__version__}")
     print("   Created by Cornelia · Princess Connect! Re:Dive")
     print("   Tips: Run 'python kyouka_asset_explorer.py' to open the desktop GUI.")
     print("============================================================")
 
-    first_run = not SETTINGS_PATH.exists() and not LEGACY_SETTINGS_PATH.exists()
-    settings = RuntimeSettings.load()
-    if first_run:
-        print("\nNo settings file was found. Please configure your preferences first.")
-        settings = configure_settings_wizard(settings)
+    if settings is None:
+        first_run = not SETTINGS_PATH.exists() and not LEGACY_SETTINGS_PATH.exists()
+        settings = RuntimeSettings.load()
+        if first_run and not skip_first_run_wizard:
+            print("\nNo settings file was found. Please configure your preferences first.")
+            settings = configure_settings_wizard(settings)
 
     dm: Dataminer | None = None
 
@@ -1973,11 +2049,7 @@ def _run_atlas(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: 
     for flag in seen - {"--restore-canvas", "--json"}:
         if not getattr(args, flag[2:].replace("-", "_")).strip():
             parser.error(f"{flag} requires a nonempty path")
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
+    _configure_console_streams(force_utf8=bool(args.json))
     try:
         if operation == "slice":
             result = slice_atlas(metadata, args.output, page=args.atlas_page, restore_canvas=args.restore_canvas)
@@ -2008,14 +2080,16 @@ def _run_atlas(parser: argparse.ArgumentParser, args: argparse.Namespace, argv: 
             for row in payload["details"]:
                 if row["status"] != "unchanged":
                     print(json.dumps(row, ensure_ascii=False))
-    return 0 if payload["outcome"] == "ok" else 1
+    return {"ok": 0, "cancelled": 130}.get(payload["outcome"], 1)
 
 
 _BUNDLE_NAME_FLAGS = {
     "--normalize-bundle-names", "--revert-bundle-names", "--bundle-family", "--batch-id", "--apply",
 }
 _UNIT_EXPORT_TRIGGER_FLAGS = {"--export-unit-jsonl", "--db", "--overwrite"}
-_UNIT_EXPORT_ALLOWED_FLAGS = _UNIT_EXPORT_TRIGGER_FLAGS | {"--output", "--json"}
+_UNIT_EXPORT_ALLOWED_FLAGS = _UNIT_EXPORT_TRIGGER_FLAGS | {
+    "--output", "--json", "--no-config", "--config",
+}
 
 
 def _run_export_unit_jsonl(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -2035,11 +2109,11 @@ def _run_export_unit_jsonl(parser: argparse.ArgumentParser, args: argparse.Names
     output_path = Path(str(args.output)).expanduser()
     overwrite = bool(getattr(args, "overwrite", False))
 
-    if emit_json and hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
+    loaded_settings: RuntimeSettings | None = None
+    if args.db is None or getattr(args, "config", None) is not None:
+        loaded_settings, _ = _load_cli_settings(parser, args)
+
+    _configure_console_streams(force_utf8=emit_json)
 
     db_path_str = str(args.db) if args.db is not None else ""
     truth_version = ""
@@ -2069,7 +2143,7 @@ def _run_export_unit_jsonl(parser: argparse.ArgumentParser, args: argparse.Names
                 from .config import get_master_db_path
                 from .db_updater import DatabaseUpdater
 
-                settings = RuntimeSettings.load()
+                settings = loaded_settings if loaded_settings is not None else RuntimeSettings.load()
                 resolved_db = get_master_db_path(settings).expanduser()
                 db_source = str(getattr(settings, "master_db_source", "") or "")
                 try:
@@ -2158,11 +2232,7 @@ def _run_bundle_names(parser: argparse.ArgumentParser, args: argparse.Namespace)
     if args.batch_id is not None and (not undo or not args.batch_id.strip()):
         parser.error("--batch-id requires a nonempty ID and --revert-bundle-names")
     mode = "revert" if undo else (args.bundle_family or "auto")
-    if hasattr(sys.stdout, "reconfigure"):
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
+    _configure_console_streams(force_utf8=bool(args.json))
     try:
         if undo:
             if args.apply:
@@ -2181,7 +2251,7 @@ def _run_bundle_names(parser: argparse.ArgumentParser, args: argparse.Namespace)
             None, {}, (), (), (str(exc) or type(exc).__name__)[:4096],
         )
     if args.json:
-        print(json.dumps(report.to_json_dict(__version__)))
+        print(json.dumps(report.to_json_dict(__version__), ensure_ascii=False))
     else:
         print("Preview" if report.dry_run else "Apply", report.command, report.outcome,
               *(f"{k}={v}" for k, v in report.counts.items()))
@@ -2202,10 +2272,10 @@ def _run_bundle_names(parser: argparse.ArgumentParser, args: argparse.Namespace)
 def main(argv: list[str] | None = None) -> None:
     parser = _build_arg_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
+    _configure_console_streams(force_utf8="--json" in argv)
     flags = [token.partition("=")[0] for token in argv if token.startswith("-")]
     if _BUNDLE_NAME_FLAGS.intersection(flags):
         # Reject even early-exit argparse actions and options equal to their defaults.
-        parser.allow_abbrev = False
         seen = set()
         for flag in flags:
             if flag in seen or (flag not in _BUNDLE_NAME_FLAGS and flag != "--json"):
@@ -2213,7 +2283,6 @@ def main(argv: list[str] | None = None) -> None:
             seen.add(flag)
         sys.exit(_run_bundle_names(parser, parser.parse_args(argv)))
     if _UNIT_EXPORT_TRIGGER_FLAGS.intersection(flags):
-        parser.allow_abbrev = False
         seen = set()
         for flag in flags:
             if flag in seen or flag not in _UNIT_EXPORT_ALLOWED_FLAGS:
@@ -2221,7 +2290,6 @@ def main(argv: list[str] | None = None) -> None:
             seen.add(flag)
         sys.exit(_run_export_unit_jsonl(parser, parser.parse_args(argv)))
     if any(item.startswith(("--atlas-", "--restore-canvas")) for item in argv):
-        parser.allow_abbrev = False
         if "--app-version" in argv:
             parser.error("Atlas operations cannot be combined with --app-version")
     args = parser.parse_args(argv)
@@ -2232,29 +2300,118 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Spell unit corpus export options in full")
     if args.restore_canvas or any(k.startswith("atlas_") and v is not None for k, v in vars(args).items()):
         sys.exit(_run_atlas(parser, args, argv))
-    has_sample_cmd = bool(args.validate_sample or args.inspect_cdb)
-    has_export_cdb = bool(args.export_cdb_text)
-    has_export_unity = bool(args.export_unity_text)
-    has_resolve_alias = args.resolve_alias is not None
-    has_update_master_db = bool(args.update_master_db)
-    has_list_bundles = bool(args.list_bundles)
-    selected_ops = sum(
-        bool(x)
-        for x in (
-            args.validate_sample,
-            args.inspect_cdb,
-            args.export_cdb_text,
-            args.export_unity_text,
+
+    has_gui = bool(getattr(args, "gui", False))
+    has_cli = bool(getattr(args, "cli", False))
+    has_sample_cmd = bool(getattr(args, "validate_sample", None) or getattr(args, "inspect_cdb", None))
+    has_export_cdb = bool(getattr(args, "export_cdb_text", None))
+    has_export_unity = bool(getattr(args, "export_unity_text", None))
+    has_resolve_alias = getattr(args, "resolve_alias", None) is not None
+    has_update_master_db = bool(getattr(args, "update_master_db", False))
+    has_list_bundles = bool(getattr(args, "list_bundles", False))
+    has_manifest_sync = getattr(args, "manifest", None) is not None and not has_list_bundles
+    has_retry_failed = bool(getattr(args, "retry_failed", False))
+    has_explain = bool(getattr(args, "explain", None))
+    has_no_config = bool(getattr(args, "no_config", False))
+    has_explicit_config = getattr(args, "config", None) is not None
+
+    if has_gui and any(
+        (
+            has_cli,
+            has_sample_cmd,
+            has_export_cdb,
+            has_export_unity,
             has_resolve_alias,
             has_update_master_db,
             has_list_bundles,
+            has_manifest_sync,
+            has_retry_failed,
+            has_explain,
+            has_no_config,
+            has_explicit_config,
+            bool(getattr(args, "bundle", "")),
+            getattr(args, "bundle_list", None) is not None,
+            bool(getattr(args, "file", "")),
+            bool(getattr(args, "except_filter", "")),
+            bool(getattr(args, "literal", False)),
+            getattr(args, "mode", None) is not None,
+            bool(getattr(args, "convert", False)),
+            bool(getattr(args, "no_convert", False)),
+            getattr(args, "workers", None) is not None,
+            getattr(args, "convert_workers", None) is not None,
+            getattr(args, "version", None) is not None,
+            getattr(args, "output", None) is not None,
+            getattr(args, "content_profile", None) is not None,
+            bool(getattr(args, "skip_unindexed_content_bundles", False)),
+            bool(getattr(args, "typetree_path", None)),
+            bool(getattr(args, "json", False)),
+            bool(getattr(args, "force", False)),
+            bool(getattr(args, "check_only", False)),
+            getattr(args, "lock_timeout", None) is not None,
+            bool(getattr(args, "alias_db", None)),
+            getattr(args, "export_dir", None) is not None,
+            getattr(args, "export_format", None) is not None,
+            getattr(args, "export_categories", None) is not None,
+            getattr(args, "export_scope", None) is not None,
+            bool(getattr(args, "unity_overwrite", False)),
+            bool(getattr(args, "include_non_japanese", False)),
+            getattr(args, "expected_size", None) is not None,
+            bool(getattr(args, "expected_md5", None)),
+            bool(getattr(args, "expected_sha256", None)),
+            bool(getattr(args, "expected_output_sha256", None)),
+            bool(getattr(args, "cdb_cert", None)),
+            bool(getattr(args, "cdb_tally", None)),
+            bool(getattr(args, "cdb_skip_signature", False)),
+            bool(getattr(args, "cdb_output", None)),
+            bool(getattr(args, "cdb_overwrite", False)),
+            bool(getattr(args, "report_json", None)),
+        )
+    ):
+        parser.error("--gui cannot be combined with CLI operation or filter options")
+
+    selected_ops = sum(
+        bool(x)
+        for x in (
+            getattr(args, "validate_sample", None),
+            getattr(args, "inspect_cdb", None),
+            getattr(args, "export_cdb_text", None),
+            getattr(args, "export_unity_text", None),
+            has_resolve_alias,
+            has_update_master_db,
+            has_list_bundles,
+            has_manifest_sync,
+            has_retry_failed,
+            has_explain,
+            has_cli,
+            has_gui,
         )
     )
     if selected_ops > 1:
         parser.error(
-            "Use only one of --validate-sample, --inspect-cdb, --export-cdb-text, "
+            "Use only one operational mode: --gui, --cli, --manifest, --retry-failed, "
+            "--explain, --validate-sample, --inspect-cdb, --export-cdb-text, "
             "--export-unity-text, --resolve-alias, --update-master-db, or --list-bundles"
         )
+    if has_cli and any(
+        (
+            bool(getattr(args, "bundle", "")),
+            getattr(args, "bundle_list", None) is not None,
+            bool(getattr(args, "file", "")),
+            bool(getattr(args, "except_filter", "")),
+            bool(getattr(args, "literal", False)),
+            getattr(args, "mode", None) is not None,
+            bool(getattr(args, "convert", False)),
+            bool(getattr(args, "no_convert", False)),
+            getattr(args, "workers", None) is not None,
+            getattr(args, "convert_workers", None) is not None,
+            getattr(args, "version", None) is not None,
+            getattr(args, "output", None) is not None,
+            getattr(args, "content_profile", None) is not None,
+            bool(getattr(args, "skip_unindexed_content_bundles", False)),
+            bool(getattr(args, "typetree_path", None)),
+        )
+    ):
+        parser.error("--cli cannot be combined with non-interactive download or filter options")
     if not has_update_master_db and (
         args.force or args.check_only or args.lock_timeout is not None
     ):
@@ -2426,18 +2583,21 @@ def main(argv: list[str] | None = None) -> None:
     if has_update_master_db or has_list_bundles:
         # Read-only load of active user settings (provider, timeouts, output_dir);
         # never writes kyouka_config.json.
-        settings = RuntimeSettings.load()
+        settings, _ = _load_cli_settings(parser, args)
         code = _run_noninteractive(args, settings)
         sys.exit(code)
 
     if has_sample_cmd or has_export_cdb or has_export_unity or has_resolve_alias:
         # The local Parser Lab / CDB inspector / CDB text exporter / alias resolver
-        # is independent of downloader/runtime settings. Keep this path read-only
-        # with respect to the user's application config.
-        code = _run_noninteractive(args, RuntimeSettings())
+        # is independent of downloader/runtime settings unless --config is explicitly passed.
+        if has_explicit_config:
+            settings, _ = _load_cli_settings(parser, args)
+        else:
+            settings = RuntimeSettings()
+        code = _run_noninteractive(args, settings)
         sys.exit(code)
 
-    settings = RuntimeSettings.load()
+    settings, config_source = _load_cli_settings(parser, args)
     if (
         args.explain
         or args.retry_failed
@@ -2448,7 +2608,10 @@ def main(argv: list[str] | None = None) -> None:
         code = _run_noninteractive(args, settings)
         sys.exit(code)
 
-    run_interactive()
+    if config_source != "default":
+        run_interactive(settings=settings, skip_first_run_wizard=True)
+    else:
+        run_interactive()
 
 
 if __name__ == "__main__":

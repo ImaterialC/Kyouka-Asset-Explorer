@@ -1243,8 +1243,36 @@ class MetadataCatalog:
         if not searchable:
             return [], False
 
-        clauses: list[str] = []
-        parameters: list[Any] = []
+        active_limit = max(1, int(table_limit))
+        names = [item["name"] for item in schema]
+        pk_cols = [
+            item["name"]
+            for item in sorted(
+                (item for item in schema if int(item.get("primary_key_order", 0)) > 0),
+                key=lambda item: int(item["primary_key_order"]),
+            )
+        ]
+
+        def _row_to_result(row: Sequence[Any]) -> MetadataSearchResult:
+            values = {
+                names[index]: row[index]
+                for index in range(min(len(names), len(row)))
+            }
+            return MetadataSearchResult(
+                table_name=table_name,
+                key=self._record_key(values, schema),
+                title=self._record_title(values),
+                preview=self._record_preview(values),
+                values=values,
+                derived={
+                    **self._story_annotations(table_name, values),
+                    **self._unit_asset_annotations(table_name, values),
+                },
+            )
+
+        out: list[MetadataSearchResult] = []
+        seen_identities: set[tuple[str, str]] = set()
+        exact_id_cols: list[str] = []
 
         parsed_id = _parse_ascii_int(term)
         if parsed_id is not None:
@@ -1253,45 +1281,68 @@ class MetadataCatalog:
                 if category == "All Japanese text"
                 else set(searchable)
             )
-            for column in _ID_COLUMNS:
-                if column in available_columns:
-                    clauses.append(f"{_quote_identifier(column)} = ?")
-                    parameters.append(parsed_id)
-
-        pattern = self._escape_like_pattern(term)
-        like_parts = [
-            f"CAST({_quote_identifier(column)} AS TEXT) LIKE ? ESCAPE '!'"
-            for column in searchable
-        ]
-        clauses.append("(" + " OR ".join(like_parts) + ")")
-        parameters.extend([pattern] * len(searchable))
-
-        query_sql = (
-            f"SELECT * FROM {_quote_identifier(table_name)} "
-            f"WHERE {' OR '.join(clauses)} LIMIT ?"
-        )
-        parameters.append(max(1, int(table_limit)))
-        rows = self.database.fetchall(query_sql, tuple(parameters))
-        names = [item["name"] for item in schema]
-        out: list[MetadataSearchResult] = []
-        for row in rows:
-            values = {
-                names[index]: row[index]
-                for index in range(min(len(names), len(row)))
-            }
-            out.append(
-                MetadataSearchResult(
-                    table_name=table_name,
-                    key=self._record_key(values, schema),
-                    title=self._record_title(values),
-                    preview=self._record_preview(values),
-                    values=values,
-                    derived={
-                        **self._story_annotations(table_name, values),
-                        **self._unit_asset_annotations(table_name, values),
-                    },
+            exact_id_cols = [column for column in _ID_COLUMNS if column in available_columns]
+            if exact_id_cols:
+                exact_where = " OR ".join(
+                    f"{_quote_identifier(column)} = ?" for column in exact_id_cols
                 )
+                order_cols = pk_cols or exact_id_cols
+                order_sql = ", ".join(_quote_identifier(column) for column in order_cols)
+                exact_sql = (
+                    f"SELECT * FROM {_quote_identifier(table_name)} "
+                    f"WHERE {exact_where} ORDER BY {order_sql} LIMIT ?"
+                )
+                exact_params: list[Any] = [parsed_id] * len(exact_id_cols)
+                exact_params.append(active_limit)
+                for row in self.database.fetchall(exact_sql, tuple(exact_params)):
+                    result = _row_to_result(row)
+                    identity = self._result_identity(table_name, result.key, result.values)
+                    if identity in seen_identities:
+                        continue
+                    seen_identities.add(identity)
+                    out.append(result)
+                    if len(out) >= active_limit:
+                        return out, True
+
+        remaining = active_limit - len(out)
+        if remaining > 0:
+            pattern = self._escape_like_pattern(term)
+            like_parts = [
+                f"CAST({_quote_identifier(column)} AS TEXT) LIKE ? ESCAPE '!'"
+                for column in searchable
+            ]
+            where_sql = "(" + " OR ".join(like_parts) + ")"
+            like_params: list[Any] = [pattern] * len(searchable)
+            if exact_id_cols and parsed_id is not None:
+                # Exclude Pass 1 exact-ID hits in SQL with NULL-safe COALESCE so
+                # Pass 2 fills the full remaining quota without losing NULL-ID rows.
+                exclude_exact = " OR ".join(
+                    f"COALESCE({_quote_identifier(column)} = ?, 0)"
+                    for column in exact_id_cols
+                )
+                where_sql = f"{where_sql} AND NOT ({exclude_exact})"
+                like_params.extend([parsed_id] * len(exact_id_cols))
+
+            order_clause = (
+                f" ORDER BY {', '.join(_quote_identifier(column) for column in pk_cols)}"
+                if pk_cols
+                else ""
             )
+            like_sql = (
+                f"SELECT * FROM {_quote_identifier(table_name)} "
+                f"WHERE {where_sql}{order_clause} LIMIT ?"
+            )
+            like_params.append(remaining)
+            for row in self.database.fetchall(like_sql, tuple(like_params)):
+                result = _row_to_result(row)
+                identity = self._result_identity(table_name, result.key, result.values)
+                if identity in seen_identities:
+                    continue
+                seen_identities.add(identity)
+                out.append(result)
+                if len(out) >= active_limit:
+                    break
+
         return out, True
 
     def _query_table_for_unit_ids(

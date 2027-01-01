@@ -214,7 +214,7 @@ MANIFEST_HINTS: Dict[str, str] = {
     "wac": "Birthday / Calendar / Special daily artwork (WAC)",
     "tower": "Luna Tower assets",
     "clanbattle": "Clan Battle assets (Guild Raid)",
-    "emblem": "Badge / title profil pemain",
+    "emblem": "Player profile badges and titles",
     "gacha": "Gacha banners and animations",
     "minigame": "Event mini-game assets",
     "shader": "Unity shaders (technical graphics assets)",
@@ -275,6 +275,8 @@ def search_glossary(keyword: str = "") -> List[GlossaryTerm]:
 def explain_manifest_name(manifest_name: str) -> str:
     """Return a concise human-readable description for a CDN manifest name."""
     lower = manifest_name.lower().strip()
+    if not lower:
+        return "Unknown CDN manifest"
     if lower in MANIFEST_HINTS:
         return MANIFEST_HINTS[lower]
 
@@ -284,15 +286,23 @@ def explain_manifest_name(manifest_name: str) -> str:
         return MANIFEST_HINTS[base]
 
     for key, desc in MANIFEST_HINTS.items():
-        if key in lower:
+        if re.search(rf"(?:^|[^a-z0-9]){re.escape(key)}(?:[^a-z]|$)", lower):
             return desc
 
     for term in ASSET_GLOSSARY:
         code = term.code.lower().rstrip("/")
-        if len(code) >= 3 and code in lower:
+        if len(code) >= 3 and re.search(
+            rf"(?:^|[^a-z0-9]){re.escape(code)}(?:[^a-z]|$)", lower
+        ):
             return f"{term.meaning} ({term.scope})"
 
-    return "Unity AssetBundle manifest (a/)"
+    if lower.endswith("assetmanifest"):
+        return "Unity AssetBundle manifest (a/)"
+    if "sound" in lower:
+        return "Audio manifest (v/, b/, s/)"
+    if "movie" in lower:
+        return "Video manifest (m/)"
+    return "Unknown CDN manifest"
 
 
 def explain_asset_name(target: str) -> List[str]:
@@ -315,9 +325,7 @@ def explain_asset_name(target: str) -> List[str]:
         if code.endswith("/"):
             if lower.startswith(code):
                 notes.append(f"[{term.code}] {term.meaning} -- {term.notes}")
-        elif re.search(rf"(^|[^a-z0-9]){re.escape(code)}([^a-z0-9]|$)", lower) or (
-            len(code) >= 4 and code in lower
-        ):
+        elif re.search(rf"(?:^|[^a-z0-9]){re.escape(code)}(?:[^a-z]|$)", lower):
             notes.append(f"[{term.code}] {term.meaning} -- {term.notes}")
 
     m_story = re.search(r"storydata[_-](\d{7})", lower)
