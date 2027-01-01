@@ -38,6 +38,7 @@ class Cysp2Skel:
     _unit_class_data: dict[str, dict[str, str]] | None = None
 
     __slots__ = (
+        "_instance_unit_class_data",
         "_cysp_dir",
         "mdb",
         "_current_base",
@@ -54,6 +55,7 @@ class Cysp2Skel:
     def __init__(self, cysp_dir: str | Path, mdb: MDB) -> None:
         self._cysp_dir = Path(cysp_dir)
         self.mdb = mdb
+        self._instance_unit_class_data: dict[str, dict[str, str]] | None = None
         self._base_bytes = self._default_base_bytes = 0
         self._current_base: BufferedReader | None = None
         self._current_base_animation_count: int = 0
@@ -165,9 +167,12 @@ class Cysp2Skel:
 
     @property
     def unit_data(self) -> dict[str, dict[str, str]]:
-        if Cysp2Skel._unit_class_data is None:
-            Cysp2Skel._unit_class_data = self.get_unit_data()
-        return Cysp2Skel._unit_class_data
+        override = type(self)._unit_class_data
+        if override is not None:
+            return override
+        if self._instance_unit_class_data is None:
+            self._instance_unit_class_data = self.get_unit_data()
+        return self._instance_unit_class_data
 
     def get_skeleton_buffer(self, unit_id: int) -> BufferedReader | None:
         self.last_error = ""

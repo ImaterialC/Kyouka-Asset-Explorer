@@ -281,6 +281,10 @@ def classify_exception(
             retryable=False,
             message=safe_msg,
         )
+    if "IncompleteTransferError" in names:
+        return CliJsonError(
+            stage=default_stage, cause_code="transport_error", retryable=True, message=safe_msg,
+        )
     if "DownloadIntegrityError" in names:
         return CliJsonError(
             stage="integrity",

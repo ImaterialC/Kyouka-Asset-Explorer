@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -206,11 +207,9 @@ class SoundFile(AbstractManifestFile, Extractable):
                     )
 
         timeout = settings.converter_timeout if settings is not None else 180
-        with tempfile.TemporaryDirectory(
-            prefix=".kconv-",
-            dir=extract_dir,
-        ) as staging_name:
-            staging_dir = Path(staging_name)
+        staging_dir = Path(tempfile.mkdtemp(prefix=".kconv-", dir=extract_dir))
+        retain_staging = False
+        try:
             output_pattern = str(staging_dir.resolve() / "?n_?s.wav")
             cmd = [
                 str(vgmstream),
@@ -290,14 +289,52 @@ class SoundFile(AbstractManifestFile, Extractable):
                     )
                 planned_outputs = refreshed_outputs
 
-            if cancel_event is not None and cancel_event.is_set():
-                raise ExternalProcessCancelledError(
-                    "Audio conversion cancelled before WAV outputs were installed."
-                )
+            def check_cancelled() -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ExternalProcessCancelledError("Audio conversion cancelled during WAV installation.")
 
-            # Keep partial subsongs private until the full output set is validated.
-            for source, target in planned_outputs:
-                output_file = source.replace(target)
+            backups: dict[Path, Path] = {}
+            installed_new: list[Path] = []
+            try:
+                if should_overwrite:
+                    for index, (_, target) in enumerate(planned_outputs):
+                        check_cancelled()
+                        if target.exists():
+                            if not target.is_file():
+                                raise ValueError(f"Invalid WAV destination: {target}")
+                            backup = staging_dir / f".bkp-{index}"
+                            target.replace(backup)
+                            backups[target] = backup
+
+                for source, target in planned_outputs:
+                    check_cancelled()
+                    if target.exists():
+                        raise FileExistsError(f"WAV destination appeared during conversion: {target}")
+                    source.replace(target)
+                    if target not in backups:
+                        installed_new.append(target)
+                check_cancelled()
+            except BaseException as failure:
+                retain_staging = bool(backups)
+                restore_failed = False
+                errors: list[str] = []
+                for target in reversed(installed_new):
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError as exc:
+                        errors.append(f"{target}: {exc}")
+                for target, backup in reversed(backups.items()):
+                    try:
+                        backup.replace(target)
+                    except OSError as exc:
+                        restore_failed = True
+                        errors.append(f"{backup} -> {target}: {exc}")
+                retain_staging = restore_failed
+                if errors:
+                    raise RuntimeError("Incomplete WAV rollback: " + "; ".join(errors)) from failure
+                raise
+
+            for _, output_file in planned_outputs:
                 note_output(output_file)
                 record_written_output(output_file)
                 msg = f"EX {self.name} -> {output_file.absolute()}"
@@ -305,6 +342,10 @@ class SoundFile(AbstractManifestFile, Extractable):
                     on_log("success", msg)
                 else:
                     print(msg)
+        finally:
+            # Never clean up the only remaining copy after a failed restore.
+            if not retain_staging:
+                shutil.rmtree(staging_dir, ignore_errors=True)
         return "converted"
 
     def extract(

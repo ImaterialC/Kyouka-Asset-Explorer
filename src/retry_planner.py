@@ -17,6 +17,7 @@ from .asset_bundle import AssetBundle
 from .bundle_content_index import BundleContentProfile
 from .config import RuntimeSettings
 from .files import CdbFile, MovieFile, SoundFile
+from .manifests.abstract_manifest import canonical_media_storage_path
 from .local_convert_planner import (
     conversion_enabled_for_kind,
     discover_local_conversion_files,
@@ -171,11 +172,15 @@ def build_retry_target(
             truth_version=int(raw_truth_version or fallback_version),
         )
     if kind == "sound":
-        item = SoundFile(raw_path, hash_, size, base_dir=base_dir)
+        item = SoundFile(
+            canonical_media_storage_path(raw_path, "awb"), hash_, size, base_dir=base_dir, raw_path=raw_path
+        )
         _ = item.path
         return kind, item
     if kind == "movie":
-        item = MovieFile(raw_path, hash_, size, base_dir=base_dir)
+        item = MovieFile(
+            canonical_media_storage_path(raw_path, "usm"), hash_, size, base_dir=base_dir, raw_path=raw_path
+        )
         _ = item.path
         return kind, item
     raise ValueError(f"Unsupported retry kind '{kind}'.")

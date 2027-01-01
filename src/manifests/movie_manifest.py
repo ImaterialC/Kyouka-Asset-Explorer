@@ -6,7 +6,7 @@ from pathlib import Path
 from ..config import ManifestType
 from ..downloader import RobustDownloader
 from ..files import MovieFile
-from .abstract_manifest import AbstractManifest, parse_manifest_row
+from .abstract_manifest import AbstractManifest, canonical_media_storage_path, parse_manifest_row
 
 
 class MovieManifest(AbstractManifest[MovieFile]):
@@ -36,10 +36,9 @@ class MovieManifest(AbstractManifest[MovieFile]):
             if parsed is None:
                 continue
             path, _old_hash, new_hash, size = parsed
-            new_path = Path(path)
             files.append(
                 MovieFile(
-                    new_path.parent / "usm" / new_path.name,
+                    canonical_media_storage_path(path, "usm"),
                     new_hash,
                     size,
                     base_dir=self._base_dir,

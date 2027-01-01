@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 import time
 from contextlib import ExitStack
@@ -15,16 +16,21 @@ def _extract_tracks(source: Path, directory: Path, cancel_event: Any, deadline: 
     """Copy interleaved @SFA data packets, excluding UTF headers and padding."""
     tracks: dict[int, Path] = {}
     writers: dict[int, BinaryIO] = {}
+    first_times: dict[int, int] = {}
+
+    def check_active() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExternalProcessCancelledError("USM audio extraction cancelled.")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"USM audio extraction timed out for {source.name}")
+
     with source.open("rb") as stream, ExitStack() as stack:
         if stream.read(4) != b"CRID":
             return {}
         stream.seek(0)
         size = source.stat().st_size
         while stream.tell() < size:
-            if cancel_event is not None and cancel_event.is_set():
-                raise ExternalProcessCancelledError("USM audio extraction cancelled.")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"USM audio extraction timed out for {source.name}")
+            check_active()
             start = stream.tell()
             header = stream.read(32)
             if not header.strip(b"\0"):
@@ -42,19 +48,25 @@ def _extract_tracks(source: Path, directory: Path, cancel_event: Any, deadline: 
                         raise ValueError("More than 16 USM audio streams")
                     tracks[channel] = directory / f"audio-{channel}.adx"
                 if kind == 0:
-                    offset = start + 8 + int.from_bytes(header[8:10], "big")
+                    offset = start + 8 + header[9]
                     limit = end - int.from_bytes(header[10:12], "big")
                     if not stream.tell() <= offset <= limit:
                         raise ValueError(f"Invalid USM audio payload at {start}")
                     stream.seek(offset)
                     if channel not in writers:
+                        first_times[channel] = int.from_bytes(header[16:20], "big")
                         writers[channel] = stack.enter_context(tracks[channel].open("xb"))
                     while stream.tell() < limit:
+                        check_active()
                         block = stream.read(min(limit - stream.tell(), 65536))
                         if not block:
                             raise ValueError(f"Truncated USM audio stream {channel}")
                         writers[channel].write(block)
             stream.seek(end)
+    if len(tracks) >= 2 and any(first_times.values()):
+        logging.getLogger(__name__).warning(
+            "USM %s initial audio frame_time by channel: %s (no delay correction)", source.name, first_times
+        )
     return tracks
 
 

@@ -2940,6 +2940,33 @@ class Dataminer:
         cdb_files = list(cdb_files or ())
         policy_skipped = list(policy_skipped_bundles or ())
         output_dir = settings.resolve_output_dir()
+        destinations: dict[Path, tuple[Any, ...]] = {}
+
+        def unique_destination(kind: str, item: Any) -> bool:
+            path = Path(item.path).resolve()
+            provenance = (
+                kind, getattr(item, "raw_path", None), getattr(item, "hash", None),
+                getattr(item, "content_md5", None), getattr(item, "size", None),
+            )
+            if path not in destinations:
+                destinations[path] = provenance
+                return True
+            if target_identities or destinations[path] != provenance:
+                raise ValueError(
+                    f"Multiple CDN entries resolve to '{path}'. "
+                    "Select one entry per output path and retry."
+                )
+            return False
+
+        original_count = len(bundles) + len(cdb_files) + len(sounds) + len(movies)
+        bundles = [b for b in bundles if unique_destination("asset_bundle", b)]
+        cdb_files = [c for c in cdb_files if unique_destination("cdb", c)]
+        sounds = [s for s in sounds if unique_destination("sound", s)]
+        movies = [m for m in movies if unique_destination("movie", m)]
+        duplicates = original_count - len(destinations)
+        destinations.clear()
+        if duplicates:
+            _emit_log(callbacks, "info", f"Skipped {duplicates} identical duplicate manifest row(s).")
         summary = DatamineSummary(
             total_targets=len(bundles) + len(cdb_files) + len(sounds) + len(movies),
             excluded_targets=excluded_targets,
@@ -3038,18 +3065,6 @@ class Dataminer:
                         error=st["error"],
                     )
                 )
-        if target_identities:
-            # Distinct manifest rows must never race to replace the same raw file.
-            destinations: set[Path] = set()
-            for _, item in targets:
-                path = Path(item.path)
-                if path in destinations:
-                    raise ValueError(
-                        f"Multiple CDN entries resolve to '{path}'. "
-                        "Select one entry per output path and retry."
-                    )
-                destinations.add(path)
-
         effective_cancel_event = (
             cancel_event if cancel_event is not None else threading.Event()
         )
