@@ -71,3 +71,7 @@ Code, dependency, packaging and CI changes merged to `main` require exactly one 
 | Current session recovery snapshot | `ACTIVE_AUDIT_HANDOFF.md` | Permanent technical specification |
 
 When updating documentation, edit the one owning document and only adjust navigation links elsewhere. Do not copy the same long explanation into multiple files.
+
+## Collaboration Hub (`ImaterialC/A` — `main` only)
+
+Store plans, reports, reviews, handovers, references, and temp docs in `https://github.com/ImaterialC/A` (`D:\A\Kyouka-Asset-Explorer\`). **`main` only:** commit/push directly to `main`; no branches, PRs, extra clones, or worktrees for `A`. Delete temp files before finishing.
