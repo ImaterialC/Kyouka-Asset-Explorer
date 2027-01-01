@@ -1,0 +1,451 @@
+    def _export_sql_csv(self) -> None:
+        if self._disposed or not self._db_available or not self._last_sql_columns:
+            return
+        self.close_aux_windows()
+        dest = self._pick_save_file(
+            parent=self.frame.winfo_toplevel(),
+            title="Export SQL Results to CSV",
+            defaultextension=".csv",
+            initialfile="sql_query_results.csv",
+            filetypes=(("CSV Files", "*.csv"), ("All Files", "*.*")),
+        )
+        if not dest:
+            return
+        self._on_export_sql_csv(
+            DbSqlExportRequest(
+                destination=str(dest),
+                columns=self._last_sql_columns,
+                rows=self._last_sql_rows,
+                overwrite=True,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Auxiliary popups (Quick Find, Global Search, Follow Value, Schema)
+    # ------------------------------------------------------------------
+    def _create_aux_window(self, key: str, title: str, geometry: str) -> tk.Toplevel:
+        self._close_aux_window(key)
+        top = self.frame.winfo_toplevel()
+        win = tk.Toplevel(top)
+        win.title(title)
+        win.transient(top)
+        win.geometry(geometry)
+        win.columnconfigure(0, weight=1)
+        win.rowconfigure(1, weight=1)
+
+        def _close(_event: Any = None) -> None:
+            self._close_aux_window(key)
+
+        def _on_destroy(event: Any) -> None:
+            if getattr(event, "widget", None) is win and self._aux_windows.get(key) is win:
+                self._aux_windows.pop(key, None)
+                self._detach_aux_traces(key)
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", _close)
+        win.bind("<Destroy>", _on_destroy, add="+")
+        self._aux_windows[key] = win
+        return win
+
+    def _detach_aux_traces(self, key: str) -> None:
+        for variable, token in self._aux_traces.pop(key, ()):
+            try:
+                variable.trace_remove("write", token)
+            except tk.TclError:
+                pass
+
+    def _close_aux_window(self, key: str) -> None:
+        self._detach_aux_traces(key)
+        win = self._aux_windows.pop(key, None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+
+    def close_aux_windows(self) -> None:
+        """Close all transient DB Browser popups safely (also invoked by _set_busy)."""
+        for key in list(self._aux_windows):
+            self._close_aux_window(key)
+
+    def open_quick_find(self) -> None:
+        """Open the Ctrl+K Quick Find table jump popup."""
+        if self._disposed or not self._db_available:
+            return
+        if not self._tables:
+            self._notify_user_info(
+                "Quick Find",
+                "Table list is not loaded yet. Click Refresh first.",
+            )
+            return
+
+        win = self._create_aux_window("quick_find", "Quick Find Table (Ctrl+K)", "420x360")
+        query_var = tk.StringVar(master=win)
+        entry = ttk.Entry(win, textvariable=query_var)
+        entry.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(8, 4))
+
+        tree = ttk.Treeview(
+            win, columns=("table", "rows"), show="headings", selectmode="browse", height=12
+        )
+        tree.heading("table", text="Table")
+        tree.heading("rows", text="Rows")
+        tree.column("table", width=280, anchor="w", stretch=True)
+        tree.column("rows", width=90, anchor="e", stretch=False)
+        scroll = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+
+        def _refresh(*_: Any) -> None:
+            if not win.winfo_exists():
+                return
+            needle = query_var.get().strip().casefold()
+            existing = tree.get_children()
+            if existing:
+                tree.delete(*existing)
+            first_id: str | None = None
+            for name, row_count, _col_count in self._tables:
+                if needle and needle not in name.casefold():
+                    continue
+                tree.insert("", "end", iid=name, values=(name, f"{row_count:,}"))
+                if first_id is None:
+                    first_id = name
+            if first_id is not None:
+                tree.selection_set(first_id)
+                tree.focus(first_id)
+
+        def _choose(_event: Any = None) -> str:
+            selected = tree.selection()
+            if not selected:
+                children = tree.get_children()
+                if not children:
+                    return "break"
+                target = str(children[0])
+            else:
+                target = str(selected[0])
+            self._close_aux_window("quick_find")
+            self._open_table(target, reset_filters=True)
+            return "break"
+
+        token = query_var.trace_add("write", _refresh)
+        self._aux_traces["quick_find"] = [(query_var, token)]
+        entry.bind("<Return>", _choose)
+        tree.bind("<Double-1>", _choose)
+        tree.bind("<Return>", _choose)
+        _refresh()
+        entry.focus_set()
+
+    def _submit_global_search(self) -> None:
+        if self._disposed or not self._db_available:
+            return
+        query = self.global_search_var.get().strip()
+        if not query:
+            self._notify_user_info("Search All Tables", "Enter text or an ID to search across tables.")
+            return
+        self.close_aux_windows()
+        self._on_global_search(query)
+
+    def show_global_search_popup(self, query: str, hits: Sequence[Any]) -> None:
+        if self._disposed:
+            return
+        if not hits:
+            self._notify_user_info("Search All Tables", f"No matching tables found for {query!r}.")
+            return
+        win = self._create_aux_window(
+            "global_search", f"Global Search: {query}", "460x360"
+        )
+        ttk.Label(
+            win,
+            text=f"{len(hits)} table(s) matched {query!r}. Double-click a table to open filtered rows.",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 4))
+
+        tree = ttk.Treeview(
+            win, columns=("table", "matches"), show="headings", selectmode="browse", height=12
+        )
+        tree.heading("table", text="Table")
+        tree.heading("matches", text="Matches")
+        tree.column("table", width=310, anchor="w", stretch=True)
+        tree.column("matches", width=100, anchor="e", stretch=False)
+        scroll = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+
+        for hit in hits:
+            tree.insert(
+                "",
+                "end",
+                values=(str(hit.table_name), f"{int(hit.match_count):,}"),
+            )
+
+        def _open_hit(_event: Any = None) -> str:
+            selected = tree.selection()
+            if not selected:
+                return "break"
+            vals = tree.item(selected[0], "values")
+            if not vals:
+                return "break"
+            target_table = str(vals[0])
+            self._close_aux_window("global_search")
+            self._open_table(target_table, reset_filters=True, search=query)
+            return "break"
+
+        tree.bind("<Double-1>", _open_hit)
+        tree.bind("<Return>", _open_hit)
+
+    def _request_schema(self) -> None:
+        if self._disposed or not self._db_available or not self._selected_table:
+            return
+        self.close_aux_windows()
+        self._on_load_schema(self._selected_table)
+
+    def show_schema_popup(self, schema: Any) -> None:
+        if self._disposed:
+            return
+        table_name = str(schema.table_name)
+        win = self._create_aux_window("schema", f"Schema: {table_name}", "620x440")
+        win.rowconfigure(0, weight=0)
+        win.rowconfigure(1, weight=1)
+        ttk.Label(
+            win,
+            text=f"Table {table_name} ({len(schema.columns)} column(s), {len(schema.indexes)} index(es))",
+            style="Section.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 4))
+
+        text = tk.Text(
+            win,
+            wrap="word",
+            bg=self._colors["input_bg"],
+            fg=self._colors["text"],
+            relief="flat",
+            font=_mono_font(),
+            state="disabled",
+        )
+        scroll = ttk.Scrollbar(win, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+
+        lines: list[str] = ["Columns:"]
+        for col in schema.columns:
+            flags: list[str] = []
+            if col.pk:
+                flags.append(f"PK#{col.pk}")
+            if col.notnull:
+                flags.append("NOT NULL")
+            if col.default_value is not None:
+                flags.append(f"DEFAULT {col.default_value}")
+            flag_text = f"  [{', '.join(flags)}]" if flags else ""
+            lines.append(f"  {col.cid:>2}. {col.name} ({col.col_type or 'ANY'}){flag_text}")
+        if schema.indexes:
+            lines.append("")
+            lines.append("Indexes:")
+            for idx_name in schema.indexes:
+                lines.append(f"  - {idx_name}")
+        if schema.create_sql:
+            lines.append("")
+            lines.append("CREATE TABLE SQL:")
+            lines.append(str(schema.create_sql))
+        _write_readonly_text(text, "\n".join(lines))
+
+    def _open_follow_value_picker(self) -> None:
+        if self._disposed or not self._db_available or not self._selected_table or not self._full_rows:
+            return
+        selected = self.data_tree.selection()
+        row_idx = 0
+        if selected:
+            try:
+                row_idx = int(selected[0])
+            except (TypeError, ValueError):
+                row_idx = 0
+        if row_idx < 0 or row_idx >= len(self._full_rows):
+            return
+
+        row = self._full_rows[row_idx]
+        candidates: list[tuple[str, str]] = []
+        for col, val in zip(self._all_columns, row):
+            clean = val.strip()
+            if not clean or clean.startswith("<BLOB "):
+                continue
+            candidates.append((col, val))
+        if not candidates:
+            self._notify_user_info("Follow Value", "Selected row has no non-empty values to follow.")
+            return
+
+        # Prioritize *_id / id columns first for quick cross-table navigation.
+        candidates.sort(
+            key=lambda pair: (
+                0 if (pair[0].casefold() == "id" or pair[0].casefold().endswith("_id")) else 1,
+                pair[0].casefold(),
+            )
+        )
+
+        win = self._create_aux_window(
+            "follow_picker", f"Follow Value from {self._selected_table}", "480x340"
+        )
+        ttk.Label(
+            win,
+            text="Select a column value to locate references in other tables:",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 4))
+
+        tree = ttk.Treeview(
+            win, columns=("column", "value"), show="headings", selectmode="browse", height=10
+        )
+        tree.heading("column", text="Column")
+        tree.heading("value", text="Value")
+        tree.column("column", width=180, anchor="w", stretch=False)
+        tree.column("value", width=260, anchor="w", stretch=True)
+        scroll = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+
+        for idx, (col, val) in enumerate(candidates):
+            preview = val if len(val) <= 120 else val[:119] + "\u2026"
+            tree.insert("", "end", iid=str(idx), values=(col, preview))
+        tree.selection_set("0")
+        tree.focus("0")
+
+        def _dispatch(_event: Any = None) -> str:
+            sel = tree.selection()
+            if not sel:
+                return "break"
+            col_name, full_val = candidates[int(sel[0])]
+            exclude = self._selected_table
+            self._close_aux_window("follow_picker")
+            self._on_find_references(col_name, full_val, exclude)
+            return "break"
+
+        tree.bind("<Double-1>", _dispatch)
+        tree.bind("<Return>", _dispatch)
+        btn_row = ttk.Frame(win)
+        btn_row.grid(row=2, column=0, columnspan=2, sticky="e", padx=8, pady=(0, 8))
+        ttk.Button(btn_row, text="Find References", style="Primary.TButton", command=_dispatch).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(
+            btn_row, text="Cancel", command=lambda: self._close_aux_window("follow_picker")
+        ).pack(side="left")
+
+    def show_value_references_popup(
+        self,
+        column_name: str,
+        value: str,
+        hits: Sequence[Any],
+    ) -> None:
+        if self._disposed:
+            return
+        if not hits:
+            self._notify_user_info(
+                "Follow Value",
+                f"No other tables reference {column_name} = {value}.",
+            )
+            return
+        win = self._create_aux_window(
+            "follow_results", f"References: {column_name} = {value}", "480x360"
+        )
+        ttk.Label(
+            win,
+            text=f"{len(hits)} table(s) reference {column_name} = {value}. Double-click to open.",
+            style="Muted.TLabel",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 4))
+
+        tree = ttk.Treeview(
+            win, columns=("table", "column", "matches"), show="headings", selectmode="browse", height=12
+        )
+        tree.heading("table", text="Table")
+        tree.heading("column", text="Column")
+        tree.heading("matches", text="Rows")
+        tree.column("table", width=220, anchor="w", stretch=True)
+        tree.column("column", width=130, anchor="w", stretch=False)
+        tree.column("matches", width=80, anchor="e", stretch=False)
+        scroll = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(0, 8))
+        scroll.grid(row=1, column=1, sticky="ns", padx=(0, 8), pady=(0, 8))
+
+        for hit in hits:
+            tree.insert(
+                "",
+                "end",
+                values=(str(hit.table_name), str(hit.column_name), f"{int(hit.match_count):,}"),
+            )
+
+        def _jump(_event: Any = None) -> str:
+            sel = tree.selection()
+            if not sel:
+                return "break"
+            vals = tree.item(sel[0], "values")
+            if len(vals) < 2:
+                return "break"
+            target_table, target_col = str(vals[0]), str(vals[1])
+            self._close_aux_window("follow_results")
+            self._open_table(
+                target_table,
+                reset_filters=True,
+                exact_column_filter=(target_col, value),
+            )
+            return "break"
+
+        tree.bind("<Double-1>", _jump)
+        tree.bind("<Return>", _jump)
+
+    # ------------------------------------------------------------------
+    # Lifecycle & A-17 disposal
+    # ------------------------------------------------------------------
+    def _on_destroy(self, event: Any) -> None:
+        if getattr(event, "widget", None) is self.frame:
+            self.dispose()
+
+    def dispose(self) -> None:
+        """Cancel timers, detach variable traces, close aux popups, and drop cached rows."""
+        if self._disposed:
+            return
+        self._disposed = True
+
+        if self._table_filter_after_id is not None:
+            try:
+                self.frame.after_cancel(self._table_filter_after_id)
+            except tk.TclError:
+                pass
+            self._table_filter_after_id = None
+        self._cancel_data_render()
+        self._cancel_sql_render()
+
+        for var, token in self._trace_bindings:
+            try:
+                var.trace_remove("write", token)
+            except (tk.TclError, ValueError):
+                pass
+        self._trace_bindings.clear()
+
+        self.close_aux_windows()
+
+        for tip in self._tooltips:
+            with suppress(tk.TclError):
+                tip._hide()
+        self._tooltips.clear()
+
+        self._tables = ()
+        self._all_columns = ()
+        self._visible_columns = ()
+        self._full_rows = ()
+        self._last_sql_columns = ()
+        self._last_sql_rows = ()
+        self._sql_history.clear()
+
+
+__all__ = [
+    "DEFAULT_PAGE_SIZE",
+    "MAX_SQL_HISTORY",
+    "PAGE_SIZE_CHOICES",
+    "DbBrowserTab",
+    "DbCharacterMapRequest",
+    "DbSqlExportRequest",
+    "DbSqlRequest",
+    "DbTableExportRequest",
+    "DbTableQueryRequest",
+]

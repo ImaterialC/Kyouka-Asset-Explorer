@@ -1,0 +1,442 @@
+    try:
+        for bundle_path, bundle_rel_path in bundles:
+            if run_limit_hit:
+                break
+            remaining_input_bytes = active_limits.max_total_input_bytes - total_input_bytes
+            try:
+                bundle_size, bundle_md5, bundle_sha256 = _hash_bundle_file(
+                    bundle_path,
+                    max_bytes=remaining_input_bytes,
+                )
+            except _InputBudgetExceeded:
+                run_limit_hit = True
+                run_warnings.append(
+                    f"Reached max_total_input_bytes limit ({active_limits.max_total_input_bytes}); remaining bundles were not scanned."
+                )
+                break
+            except OSError as exc:
+                failed_bundles += 1
+                bundle_reports.append(
+                    {
+                        "relative_path": bundle_rel_path,
+                        "size": 0,
+                        "md5": "",
+                        "sha256": "",
+                        "object_count": 0,
+                        "extracted_entries": 0,
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                    }
+                )
+                continue
+
+            total_input_bytes += bundle_size
+
+            env: Any = None
+            bundle_status = "complete"
+            bundle_error = ""
+            bundle_objects = 0
+            bundle_entries = 0
+            bundle_raw_text_asset_bytes = 0
+            occurrence_tracker: dict[tuple[str, int, str], int] = {}
+
+            def _next_occurrence(sf_key: str, pid: int, fpath: str) -> int:
+                key = (sf_key, pid, fpath)
+                occ = occurrence_tracker.get(key, 0)
+                occurrence_tracker[key] = occ + 1
+                return occ
+
+            hierarchy_resolver: UnityHierarchyResolver | None = None
+            bundle_object_list: list[Any] = []
+            raw_obj: Any = None
+            obj: Any = None
+            data: Any = None
+            raw_payload: Any = None
+            tree: Any = None
+
+            effective_version = ""
+            try:
+                env = unitypy.load(str(bundle_path))
+                attach_warnings: list[str] = []
+                attached_gen = provider.attach_to_environment(
+                    env,
+                    warnings_out=attach_warnings,
+                )
+                version = getattr(attached_gen, "unity_version", "")
+                if isinstance(version, str):
+                    effective_version = version
+                for warn in attach_warnings:
+                    if warn not in run_warnings:
+                        run_warnings.append(warn)
+                if provider.active and attached_gen is None:
+                    provider_degraded = True
+                hierarchy_resolver = UnityHierarchyResolver()
+                for raw_obj in env.objects:
+                    if run_limit_hit:
+                        bundle_status = "partial"
+                        break
+                    bundle_objects += 1
+                    if bundle_objects > active_limits.max_objects_per_bundle:
+                        truncated_objects += 1
+                        truncation_reasons_set.add("max_objects_per_bundle")
+                        raise BundleInspectionLimitError(
+                            f"Bundle {bundle_rel_path} exceeded max_objects ({active_limits.max_objects_per_bundle})."
+                        )
+                    obj_type_name = str(
+                        _value(_value(raw_obj, "type"), "name", "") or "Unknown"
+                    )
+                    if obj_type_name in {"GameObject", "Transform", "RectTransform"}:
+                        hierarchy_resolver.register_object(raw_obj)
+                    elif obj_type_name in {"TextAsset", "MonoBehaviour", "ScriptableObject"}:
+                        bundle_object_list.append(raw_obj)
+
+                for obj in bundle_object_list:
+                    if run_limit_hit:
+                        bundle_status = "partial"
+                        break
+                    object_type = str(
+                        _value(_value(obj, "type"), "name", "") or "Unknown"
+                    )
+                    try:
+                        path_id = int(_value(obj, "path_id", 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        path_id = 0
+                    assets_file = getattr(obj, "assets_file", None)
+                    sf_key = str(getattr(assets_file, "name", "") or "")
+                    container = str(getattr(obj, "container", "") or "")
+
+                    if object_type == "TextAsset":
+                        declared = _object_declared_byte_size(obj)
+                        remaining = active_limits.max_raw_text_bytes_per_bundle - bundle_raw_text_asset_bytes
+                        if remaining <= 0 or (declared is not None and declared > remaining):
+                            truncated_objects += 1
+                            truncation_reasons_set.add("max_raw_text_bytes")
+                            bundle_status = "partial"
+                            continue
+
+                    try:
+                        if object_type == "MonoBehaviour":
+                            data = read_monobehaviour_header_safe(obj)
+                        elif object_type == "ScriptableObject":
+                            data = obj.read(check_read=False)
+                        else:
+                            data = obj.read()
+                    except Exception as exc:
+                        bundle_status = "partial"
+                        if not bundle_error:
+                            bundle_error = f"path_id={path_id} {type(exc).__name__}: {exc}"[:300]
+                        continue
+
+                    object_name = str(_value(data, "m_Name", "") or "")
+
+                    if object_type == "TextAsset":
+                        raw_payload = _value(data, "m_Script", None)
+                        if isinstance(raw_payload, str):
+                            if len(raw_payload) > active_limits.max_raw_text_bytes_per_bundle:
+                                payload_bytes = active_limits.max_raw_text_bytes_per_bundle + 1
+                            else:
+                                payload_bytes = len(
+                                    raw_payload.encode("utf-8", errors="surrogateescape")
+                                )
+                        elif isinstance(raw_payload, memoryview):
+                            payload_bytes = raw_payload.nbytes
+                        elif isinstance(raw_payload, (bytes, bytearray)):
+                            payload_bytes = len(raw_payload)
+                        else:
+                            payload_bytes = 0
+                        bundle_raw_text_asset_bytes += payload_bytes
+                        if bundle_raw_text_asset_bytes > active_limits.max_raw_text_bytes_per_bundle:
+                            truncated_objects += 1
+                            truncation_reasons_set.add("max_raw_text_bytes_per_bundle")
+                            raise BundleInspectionLimitError(
+                                f"Bundle {bundle_rel_path} exceeded raw TextAsset byte cap "
+                                f"({active_limits.max_raw_text_bytes_per_bundle})."
+                            )
+
+                        sniffed = sniff_text_asset_payload(raw_payload)
+                        payload_kind_counts[sniffed.value] = (
+                            payload_kind_counts.get(sniffed.value, 0) + 1
+                        )
+                        category = classify_text_asset_name(
+                            object_name,
+                            bundle_path.name,
+                            payload=raw_payload,
+                        )
+                        if category == BundleContentProfile.STORY_ONLY.value:
+                            try:
+                                if isinstance(raw_payload, str):
+                                    story_bytes = raw_payload.encode(
+                                        "utf-8", errors="surrogateescape"
+                                    )
+                                elif isinstance(raw_payload, memoryview):
+                                    story_bytes = raw_payload.tobytes()
+                                elif isinstance(raw_payload, (bytes, bytearray)):
+                                    story_bytes = bytes(raw_payload)
+                                else:
+                                    raise TypeError("Unsupported Story payload type.")
+
+                                story_res = extract_story_command_texts(
+                                    story_bytes,
+                                    include_non_japanese=include_non_japanese,
+                                    max_commands=CORPUS_EXTRACTION_BOUNDS.max_nodes,
+                                    max_fields=CORPUS_EXTRACTION_BOUNDS.max_fields,
+                                    max_text_length=CORPUS_EXTRACTION_BOUNDS.max_text_length,
+                                    collect_commands=True,
+                                )
+                                story_decode_warnings += story_res.decode_warning_count
+                                if story_res.truncated:
+                                    truncated_objects += 1
+                                    truncation_reasons_set.update(story_res.truncation_reasons)
+                                    bundle_status = "partial"
+                                if story_res.decode_warning_count > 0:
+                                    bundle_status = "partial"
+                                if story_res.total_commands == 0 and not story_res.truncated:
+                                    story_parse_failures += 1
+                                    bundle_status = "partial"
+
+                                cmd_by_idx = {
+                                    rec.command_index: rec for rec in story_res.commands
+                                }
+                                for field in story_res.text_fields:
+                                    # Parse command index from story[{idx}].arguments[{arg_idx}]
+                                    cmd_idx = -1
+                                    try:
+                                        cmd_idx = int(
+                                            field.field_path.split("[", 1)[1].split("]", 1)[0]
+                                        )
+                                    except (IndexError, ValueError):
+                                        cmd_idx = -1
+                                    cmd_rec = cmd_by_idx.get(cmd_idx)
+                                    speaker_hint = ""
+                                    if (
+                                        cmd_rec is not None
+                                        and cmd_rec.command_id == CommandId.PRINT.value
+                                        and len(cmd_rec.arguments) >= 2
+                                    ):
+                                        speaker_hint = cmd_rec.arguments[0]
+                                    occ = _next_occurrence(sf_key, path_id, field.field_path)
+                                    emitted = _emit_row(
+                                        bundle_rel_path=bundle_rel_path,
+                                        serialized_file_key=sf_key,
+                                        path_id=path_id,
+                                        source_table="unity_story",
+                                        category_key="story",
+                                        record_key=f"{bundle_rel_path}::{object_name or path_id}",
+                                        record_title=object_name or bundle_path.name,
+                                        full_field_path=field.field_path,
+                                        occurrence_index=occ,
+                                        source_text=field.source_text,
+                                        context={
+                                            "bundle_rel_path": bundle_rel_path,
+                                            "serialized_file": sf_key,
+                                            "path_id": path_id,
+                                            "object_name": object_name,
+                                            "container": container,
+                                            "payload_kind": sniffed.value,
+                                            "command_id": cmd_rec.command_id if cmd_rec else -1,
+                                            "command_name": cmd_rec.command_name if cmd_rec else "",
+                                            "is_unknown_command": cmd_rec.is_unknown if cmd_rec else False,
+                                            "speaker_hint": speaker_hint,
+                                        },
+                                    )
+                                    if not emitted:
+                                        bundle_status = "partial"
+                                        break
+                                    bundle_entries += 1
+                            except _ExportWriterError:
+                                raise
+                            except Exception as exc:
+                                story_parse_failures += 1
+                                bundle_status = "partial"
+                                if not bundle_error:
+                                    bundle_error = f"Story path_id={path_id} {type(exc).__name__}: {exc}"[:300]
+                        elif category == BundleContentProfile.SPINE_ONLY.value:
+                            continue
+                        elif sniffed == TextAssetPayloadKind.UTF16_UNSUPPORTED:
+                            text_decode_failures += 1
+                            bundle_status = "partial"
+                        elif sniffed == TextAssetPayloadKind.BINARY_OPAQUE:
+                            if isinstance(raw_payload, (str, bytes, bytearray, memoryview)) and len(raw_payload) > 0:
+                                text_decode_failures += 1
+                                bundle_status = "partial"
+                        elif sniffed == TextAssetPayloadKind.EMPTY:
+                            pass
+                        else:
+                            decoded_text = decode_text_asset_payload(raw_payload)
+                            if decoded_text is None:
+                                if raw_payload is not None and (
+                                    not isinstance(raw_payload, (str, bytes, bytearray, memoryview))
+                                    or len(raw_payload) > 0
+                                ):
+                                    text_decode_failures += 1
+                                    bundle_status = "partial"
+                                continue
+                            ta_res = extract_text_asset_fields_detailed(
+                                decoded_text,
+                                bounds=CORPUS_EXTRACTION_BOUNDS,
+                                include_non_japanese=include_non_japanese,
+                            )
+                            if ta_res.json_error:
+                                bundle_status = "partial"
+                            if ta_res.truncated:
+                                truncated_objects += 1
+                                truncation_reasons_set.update(ta_res.truncation_reasons)
+                                bundle_status = "partial"
+                            for field in ta_res.fields:
+                                occ = _next_occurrence(sf_key, path_id, field.field_path)
+                                emitted = _emit_row(
+                                    bundle_rel_path=bundle_rel_path,
+                                    serialized_file_key=sf_key,
+                                    path_id=path_id,
+                                    source_table="unity_text_asset",
+                                    category_key="text_asset",
+                                    record_key=f"{bundle_rel_path}::{object_name or path_id}",
+                                    record_title=object_name or bundle_path.name,
+                                    full_field_path=field.field_path,
+                                    occurrence_index=occ,
+                                    source_text=field.source_text,
+                                    context={
+                                        "bundle_rel_path": bundle_rel_path,
+                                        "serialized_file": sf_key,
+                                        "path_id": path_id,
+                                        "object_name": object_name,
+                                        "container": container,
+                                        "payload_kind": sniffed.value,
+                                    },
+                                )
+                                if not emitted:
+                                    bundle_status = "partial"
+                                    break
+                                bundle_entries += 1
+                        continue
+
+                    # MonoBehaviour / ScriptableObject
+                    script_name = ""
+                    script_namespace = ""
+                    script_assembly = ""
+                    if object_type == "MonoBehaviour":
+                        script_name, script_namespace, script_assembly = read_monoscript_metadata(data)
+
+                    if not has_game_specific_typetree(
+                        obj,
+                        env,
+                        script_name=script_name,
+                        script_namespace=script_namespace,
+                        script_assembly=script_assembly,
+                    ):
+                        unparsed_monobehaviour_count += 1
+                        bundle_status = "partial"
+                        full_class = (
+                            f"{script_namespace}.{script_name}"
+                            if script_namespace and script_name
+                            else (script_name or "(unknown)")
+                        )
+                        cls_key = (
+                            f"{script_assembly}::{full_class}"
+                            if script_assembly
+                            else full_class
+                        )[:200]
+                        if cls_key in unparsed_monobehaviour_classes:
+                            unparsed_monobehaviour_classes[cls_key] += 1
+                        elif len(unparsed_monobehaviour_classes) < _MAX_UNPARSED_CLASS_KEYS:
+                            unparsed_monobehaviour_classes[cls_key] = 1
+                        continue
+
+                    try:
+                        tree = read_monobehaviour_typetree_checked(
+                            obj,
+                            env,
+                            base_data=data,
+                            script_name=script_name,
+                            script_namespace=script_namespace,
+                            script_assembly=script_assembly,
+                        )
+                    except Exception as exc:
+                        bundle_status = "partial"
+                        if not bundle_error:
+                            bundle_error = f"TypeTree path_id={path_id} {type(exc).__name__}: {exc}"[:300]
+                        continue
+
+                    if not object_name and isinstance(tree, Mapping):
+                        object_name = str(tree.get("m_Name", "") or "")
+
+                    # Structured Elements.ConstTextScriptableObject
+                    if (
+                        script_namespace == "Elements"
+                        and script_name == "ConstTextScriptableObject"
+                        and isinstance(tree, Mapping)
+                    ):
+                        ct_res = extract_consttext_records(
+                            tree,
+                            max_text_length=CORPUS_EXTRACTION_BOUNDS.max_text_length,
+                        )
+                        if ct_res.valid_shape:
+                            if ct_res.truncated or ct_res.invalid_row_count > 0:
+                                bundle_status = "partial"
+                                if ct_res.truncated:
+                                    truncated_objects += 1
+                                    truncation_reasons_set.update(ct_res.truncation_reasons)
+                            seen_ct_ids: dict[int, int] = {}
+                            for rec in ct_res.records:
+                                text_val = str(rec["text"])
+                                if not include_non_japanese and not contains_japanese_text(text_val):
+                                    continue
+                                if include_non_japanese and not text_val:
+                                    continue
+                                tid = int(rec["text_id"])
+                                tid_occ = seen_ct_ids.get(tid, 0) + 1
+                                seen_ct_ids[tid] = tid_occ
+                                rec_key = (
+                                    f"text_id={tid}"
+                                    if tid_occ == 1
+                                    else f"text_id={tid}#occ{tid_occ}"
+                                )
+                                fpath = f"dataArray[{rec['index']}].TextString"
+                                occ = _next_occurrence(sf_key, path_id, fpath)
+                                emitted = _emit_row(
+                                    bundle_rel_path=bundle_rel_path,
+                                    serialized_file_key=sf_key,
+                                    path_id=path_id,
+                                    source_table="unity_consttext",
+                                    category_key="consttext",
+                                    record_key=rec_key,
+                                    record_title=object_name or "ConstText",
+                                    full_field_path=fpath,
+                                    occurrence_index=occ,
+                                    source_text=text_val,
+                                    context={
+                                        "bundle_rel_path": bundle_rel_path,
+                                        "serialized_file": sf_key,
+                                        "path_id": path_id,
+                                        "object_name": object_name,
+                                        "text_id": tid,
+                                        "array_index": rec["index"],
+                                    },
+                                )
+                                if not emitted:
+                                    bundle_status = "partial"
+                                    break
+                                bundle_entries += 1
+                            continue
+
+                    # Structured Elements.SubtitleData
+                    if (
+                        script_name == "SubtitleData"
+                        and isinstance(tree, Mapping)
+                        and (script_namespace == "Elements" or "recordList" in tree)
+                    ):
+                        sub_res = extract_subtitle_records(
+                            tree,
+                            max_text_length=CORPUS_EXTRACTION_BOUNDS.max_text_length,
+                        )
+                        if sub_res.skipped_bounds:
+                            truncated_objects += 1
+                            truncation_reasons_set.add("max_subtitle_records")
+                            bundle_status = "partial"
+                            continue
+                        if sub_res.status != "invalid":
+                            if sub_res.truncated or sub_res.invalid_row_count > 0:
+                                bundle_status = "partial"
+                                if sub_res.truncated:
+                                    truncated_objects += 1
+                                    truncation_reasons_set.add("max_subtitle_text_length")

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+src/cli.py
+==========
+Interactive CLI for PriconneRe:TL — Kyouka Asset Explorer.
+Eliminates manual script editing, integrates the Cygames asset glossary,
+provides upfront download/converter configuration, dry-run previews,
+and failed-download retries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+
+from . import __version__
+from .bundle_content_index import BundleContentProfile
+from .bundle_renamer import VALID_RENAME_MODES
+from .config import (
+    LEGACY_SETTINGS_PATH,
+    MAX_DOWNLOAD_WORKERS,
+    SETTINGS_PATH,
+    Config,
+    DownloadMode,
+    RuntimeSettings,
+    normalize_image_format,
+)
+from .dataminer import DataminePreview, Dataminer, DatamineSummary
+from .files.file_container import compile_filter
+from .glossary import (
+    ASSET_GLOSSARY,
+    decode_unit_id,
+    explain_asset_name,
+    explain_manifest_name,
+    search_glossary,
+)
+from .preset_resolver import resolve_preset_targets
+
+PRESETS: list[dict[str, str]] = [
+    {
+        "label": "Master Data (CDB) — Raw CDN acquisition",
+        "manifest_filter": "assetmanifest",
+        "assetbundle_filter": r"^masterdata_master_.*\.cdb(?:\.sig)?$",
+        "file_filter": "",
+        "target_family": "cdb",
+        "cdn": "a/",
+        "desc": (
+            "Acquire only live-manifest Master Data CDB files and .sig companions as opaque raw bytes. "
+            "Preview is required; exact manifest size and content MD5 are verified. No Unity parsing, "
+            "decryption, or conversion is performed."
+        ),
+    },
+    {
+        "label": "Story Dialogue Scripts (storydata -> .json)",
+        "manifest_filter": r"^storydata2_assetmanifest$",
+        "assetbundle_filter": r"^storydata_\d+\.unity3d$",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "ADV story dialogue script bundles only (~9,541 targets / ~76.9 MiB; excludes CGs, Spine, "
+            "and movie subtitles). Pair with Storydata (.json) conversion."
+        ),
+    },
+    {
+        "label": "Movie Subtitles (storydata_movie_)",
+        "manifest_filter": r"^storydata2_assetmanifest$",
+        "assetbundle_filter": r"^storydata_movie_",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "Anime and cutscene subtitle bundles from storydata2_assetmanifest (~477 targets / ~1.17 MiB). "
+            "Enable Storydata (.json) or TextAssets (.txt) conversion to export .subtitle.json files."
+        ),
+    },
+    {
+        "label": "Bond Dialogue (lipsync_love_)",
+        "manifest_filter": r"^lipsyncothers2_assetmanifest$",
+        "assetbundle_filter": r"^lipsyncothers_lipsync_love_\d+\.unity3d$",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "Character bond dialogue bundles from lipsyncothers2_assetmanifest (~356 targets / ~1.5 MiB). "
+            "Narrow AssetBundle Filter to a unit ID (e.g. 1413) or swap 'love' for 'gacha' (~356 targets). "
+            "Enable TextAssets (.txt) conversion to export structured .lipsync.json files."
+        ),
+    },
+    {
+        "label": "NGUI UI Texture Atlases (atlasngui)",
+        "manifest_filter": r"^atlasngui2_assetmanifest$",
+        "assetbundle_filter": r"^atlasngui_",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "NGUI UI texture atlas bundles from atlasngui2_assetmanifest (~580 targets / ~138.4 MiB). "
+            "Enable Images conversion to export sprite textures and .atlas.json metadata."
+        ),
+    },
+    {
+        "label": "Unit CG",
+        "manifest_filter": r"^bg2_assetmanifest$",
+        "assetbundle_filter": r"^bg_still_unit_[0-9]+\.unity3d$",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "Unit illustrations such as bg_still_unit_180931.unity3d. "
+            "Enable Images (.png/.webp) to extract the artwork."
+        ),
+    },
+    {
+        "label": "Visual Novel Backgrounds (bg_bg_*)",
+        "manifest_filter": r"^bg2_assetmanifest$",
+        "assetbundle_filter": r"^bg_bg_",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "Story and menu background bundles only (~5,638 targets / ~1,372.2 MiB; excludes unit stills "
+            "and profile cards). Enable Images (.png/.webp) conversion."
+        ),
+    },
+    {
+        "label": "Spine2D Chibi Rigs (spine)",
+        "manifest_filter": r"^spine2_assetmanifest$",
+        "assetbundle_filter": r"^spine_",
+        "file_filter": "",
+        "cdn": "a/",
+        "desc": (
+            "2D chibi skeletal animation bundles from spine2_assetmanifest (~8,563 targets / ~856.4 MiB). "
+            "Use the Spine tab to assemble .skel rigs, or use Explorer for a single character."
+        ),
+    },
+    {
+        "label": "Character Voice Audio (v/ - vo_*)",
+        "manifest_filter": r"^soundmanifest$",
+        "assetbundle_filter": "",
+        "file_filter": r"^vo_",
+        "cdn": "v/",
+        "desc": (
+            "Story dialogue and character voice audio (.acb/.awb). Very large set (~25,038 targets / "
+            "~30.2 GiB): narrow File Filter (e.g. ^vo_cmn_ or Unit ID) or use Explorer for one character."
+        ),
+    },
+    {
+        "label": "Background Music / BGM (b/ - bgm_*)",
+        "manifest_filter": r"^soundmanifest$",
+        "assetbundle_filter": "",
+        "file_filter": r"^bgm_",
+        "cdn": "b/",
+        "desc": (
+            "Game background music (.acb/.awb) from soundmanifest (~2,504 targets / ~4.0 GiB). "
+            "Enable Audio (.wav) and configure Audio Codec via Settings -> Auto-Detect to convert."
+        ),
+    },
+    {
+        "label": "Sound Effects / SE (s/ - se_*)",
+        "manifest_filter": r"^soundmanifest$",
+        "assetbundle_filter": "",
+        "file_filter": r"^se_",
+        "cdn": "s/",
+        "desc": (
+            "UI, battle, and cutscene sound effects (.acb/.awb; ~3,345 targets / ~1.5 GiB; excludes "
+            "ambient loops). Enable Audio (.wav) with vgmstream-cli to convert."
+        ),
+    },
+    {
+        "label": "Union Burst Cut-Ins (m/ - cutin_*)",
+        "manifest_filter": r"^movie2manifest$",
+        "assetbundle_filter": "",
+        "file_filter": r"^cutin_",
+        "cdn": "m/",
+        "desc": (
+            "Character Union Burst cut-in videos (.usm) from movie2manifest (~375 targets / ~993.5 MiB). "
+            "Enable Video (.mp4) with UsmToolkit to convert. For per-character 3*/6* character_* "
+            "animations or one character, use Explorer's UB / Char chip."
+        ),
+    },
+    {
+        "label": "Story Cutscene Videos (m/ - story_*)",
+        "manifest_filter": r"^movie2manifest$",
+        "assetbundle_filter": "",
+        "file_filter": r"^story_",
+        "cdn": "m/",
+        "desc": (
+            "Anime and story cutscene videos (.usm) from movie2manifest. Very large set (~1,057 targets / "
+            "~63.7 GiB): preview or add a File Filter first, or pick episodes in Explorer; subtitles live "
+            "in Movie Subtitles."
+        ),
+    },
+    {
+        "label": "All CDN Targets (* — clear filters)",
+        "manifest_filter": "__CUSTOM__",
+        "assetbundle_filter": "",
+        "file_filter": "",
+        "cdn": "*",
+        "desc": "Desktop UI: clear all target filters and include every CDN root. CLI: enter custom filters manually.",
+    },
+]
+
+
+def _compose_preset_extra_filter(base_filter: str, extra: str) -> str:
+    """Safely narrow a preset regex with an additional CLI pattern.
+
+    Validates ``base_filter`` and ``extra`` standalone, anchors and isolates
+    both sides in lookaheads so top-level ``|``, ``$``-anchored bases, and
+    unanchored bases all compose cleanly, and validates the final regex.
+    """
+    cleaned_extra = str(extra or "").strip()
+    cleaned_base = str(base_filter or "").strip()
+    if cleaned_base:
+        compile_filter(cleaned_base)
+    if not cleaned_extra:
+        return cleaned_base
+    compile_filter(cleaned_extra)
+    if not cleaned_base:
+        return cleaned_extra
+    composed = f"^(?=.*?(?:{cleaned_base}))(?=.*?(?:{cleaned_extra}))"
+    compile_filter(composed)
+    return composed
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    size = float(num_bytes)
+    for unit in units:
+        if size < 1024.0 or unit == units[-1]:
+            return f"{size:.2f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _ask_yes_no(prompt: str, default: bool) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        ans = input(f"{prompt} [{hint}]: ").strip().lower()
+        if not ans:
+            return default
+        if ans in {"y", "yes", "ya"}:
+            return True
+        if ans in {"n", "no"}:
+            return False
+        print("  Enter 'y' or 'n'.")
+
+
+def _tool_status(path_exists: bool) -> str:
+    return "AVAILABLE" if path_exists else "NOT FOUND"
+
+
+def _print_settings_banner(settings: RuntimeSettings) -> None:
+    mode_desc = {
+        DownloadMode.SKIP: "SKIP when size matches (automatically redownload if corrupted)",
+        DownloadMode.SKIP_ANY: "SKIP all existing files (fastest)",
+        DownloadMode.REDOWNLOAD: "REDOWNLOAD and overwrite all files",
+    }[settings.mode]
+
+    if not settings.enable_convert:
+        conv_desc = "OFF (raw downloads only)"
+    else:
+        enabled: list[str] = []
+        if settings.convert_images:
+            enabled.append(f"Image({settings.image_format})")
+        if settings.convert_storydata:
+            enabled.append("Storydata(.json)")
+        if settings.convert_text:
+            enabled.append("TextAssets(.txt)")
+        if settings.convert_spine:
+            enabled.append("Spine(.cysp)")
+        if settings.convert_audio:
+            enabled.append("Audio(.wav)")
+        if settings.convert_video:
+            enabled.append("Video(.mp4)")
+        conv_desc = "ON -> " + (", ".join(enabled) if enabled else "no conversion types enabled")
+
+    ver_desc = str(settings.version) if settings.version else "Auto-detect latest"
+    print("\n------------------------------------------------------------")
+    print("  ACTIVE SETTINGS (kyouka_config.json)")
+    print("------------------------------------------------------------")
+    print(f"  Output Folder  : {settings.resolve_output_dir().resolve()}")
+    print(f"  Existing File Mode : {mode_desc}")
+    print(f"  Converter      : {conv_desc}")
+    print(
+        f"  Asset Content  : {BundleContentProfile.label(settings.asset_content_profile)} "
+        f"(strict cache-only={settings.skip_unindexed_content_bundles})"
+    )
+    print(
+        f"  Stability       : workers={settings.max_workers}, "
+        f"timeout={settings.connect_timeout}s/{settings.read_timeout}s, "
+        f"retry={settings.max_retries}x"
+    )
+    print(f"  TruthVersion   : {ver_desc}")
+    print("------------------------------------------------------------")
+
+
+def _configure_console_streams(*, force_utf8: bool = False) -> None:
+    """Configure stdout/stderr safely for Windows CP932 TTYs and piped/JSON runs."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            is_tty = bool(stream.isatty())
+        except (AttributeError, ValueError, OSError):
+            is_tty = False
+        try:
+            if force_utf8 or not is_tty:
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _resolve_config_source(args: argparse.Namespace) -> str:
+    if bool(getattr(args, "no_config", False)):
+        return "no_config"
+    if getattr(args, "config", None) is not None:
+        return "explicit"
+    return "default"
+
+
+def _load_cli_settings(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> tuple[RuntimeSettings, str]:
+    """Load CLI settings respecting --no-config and --config PATH hermetically."""
+    import json
+    from pathlib import Path
+
+    no_config = bool(getattr(args, "no_config", False))
+    config_arg = getattr(args, "config", None)
+    if no_config and config_arg is not None:
+        parser.error("--no-config cannot be combined with --config")
+    if no_config:
+        return RuntimeSettings(), "no_config"
+    if config_arg is not None:
+        raw_path = str(config_arg).strip()
+        if not raw_path:
+            parser.error("--config requires a non-empty file path")
+        target = Path(raw_path).expanduser()
+        if not target.exists() or not target.is_file():
+            parser.error(f"Config file was not found: {target}")
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parser.error(f"Config file could not be read as JSON ({target}): {exc}")
+        if not isinstance(parsed, dict):
+            parser.error(f"Config file must contain a JSON object: {target}")
+        return RuntimeSettings.load(target), "explicit"
+    return RuntimeSettings.load(), "default"
+
+

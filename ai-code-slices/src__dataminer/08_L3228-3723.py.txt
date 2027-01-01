@@ -1,0 +1,496 @@
+        convert_inflight_cap = max(2, convert_workers * 2)
+        convert_queue_cap = max(4, convert_workers * 2)
+
+        cdb_attempt_records: list[tuple[CdbFile, str, str, str]] = []
+        cdb_satisfied_keys: list[tuple[str, str, str]] = []
+        scan_failed_item_ids: set[int] = set()
+        newly_downloaded_bundles: set[str] = set()
+
+        def _record_target(kind: str, item: Any, *, excluded: bool = False) -> None:
+            if not excluded and id(item) in scan_failed_item_ids:
+                return
+            resolved = target_identities.get(id(item)) if target_identities else None
+            key = resolved.delta_key if resolved else _target_identity_key(kind, item)
+            if excluded:
+                summary.excluded_target_keys.append(key)
+                if resolved:
+                    summary.excluded_queue_identities.extend(resolved.queue_identities)
+            else:
+                summary.satisfied_target_keys.append(key)
+                if resolved:
+                    summary.satisfied_queue_identities.extend(resolved.queue_identities)
+
+        pending_failed_records: list[dict[str, Any]] = []
+        pending_resolved_records: list[dict[str, Any]] = []
+        ready_targets_sink: list[tuple[str, AssetBundle | SoundFile | MovieFile]] = []
+
+        inspect_queue: deque[dict[str, Any]] = deque()
+        convert_queue: deque[tuple[str, AssetBundle | SoundFile | MovieFile]] = deque()
+
+        download_in_flight: dict[Any, tuple[str, AssetBundle | CdbFile | SoundFile | MovieFile]] = {}
+        inspect_in_flight: dict[Any, dict[str, Any]] = {}
+        convert_in_flight: dict[Any, tuple[str, AssetBundle | SoundFile | MovieFile]] = {}
+
+        download_done = 0
+        inspect_discovered_total = 0
+        inspect_done = 0
+        convert_scheduled_total = 0
+        convert_done = 0
+        content_stores_since_save = 0
+        cancelled = False
+        inspect_pool_broken = False
+        inspect_broken_reason = ""
+        convert_pool_broken = False
+        convert_broken_reason = ""
+
+        use_patched_iter = _iter_worker_results is not _DEFAULT_ITER_WORKER_RESULTS
+        def _flush_failed_records(*, force: bool = False) -> None:
+            if not pending_failed_records and not pending_resolved_records:
+                return
+            if (
+                not force
+                and (len(pending_failed_records) + len(pending_resolved_records)) < 25
+            ):
+                return
+            self._save_failed_records(
+                list(pending_failed_records),
+                resolved_records=list(pending_resolved_records),
+            )
+            pending_failed_records.clear()
+            pending_resolved_records.clear()
+
+        def _download_item(
+            kind: str, item: AssetBundle | CdbFile | SoundFile | MovieFile
+        ) -> tuple[str, AssetBundle | CdbFile | SoundFile | MovieFile, str, str]:
+            item_mode = settings.mode
+            if kind == "cdb" and item_mode == DownloadMode.SKIP_ANY:
+                # CDB acquisition never permits the explicit cache-integrity bypass.
+                item_mode = DownloadMode.SKIP
+            try:
+                hit = None
+                if (
+                    reuse_index is not None and item_mode == DownloadMode.SKIP
+                    and kind == "asset_bundle"
+                    and normalize_optional_md5(getattr(item, "content_md5", ""))
+                    and item.size > 0
+                    and not is_cdb_or_sig_path(_manifest_raw_path(item), item.name)
+                ):
+                    dest = Path(item.path)
+                    if dest.suffix.casefold() == ".unity3d" and not dest.exists():
+                        try:
+                            hit = reuse_index.try_reuse_into(
+                                dest, expected_size=item.size, expected_md5=item.content_md5
+                            )
+                        except LocalReuseCancelled as exc:
+                            raise DownloadCancelledError(str(exc)) from exc
+                if hit is not None:
+                    source_rel = hit.source_path.relative_to(output_dir).as_posix()
+                    dest_rel = hit.destination_path.relative_to(output_dir).as_posix()
+                    _emit_log(callbacks, "info", f"[REUSE] Reused verified local bundle "
+                              f"({source_rel}) -> {dest_rel} (size + MD5 matched)")
+                    status = "skipped"
+                elif isinstance(item, AbstractManifestFile) and _download_accepts_target_id(
+                    item.download
+                ):
+                    status = item.download(
+                        downloader=dl,
+                        mode=item_mode,
+                        quiet=True,
+                        target_id=item_canonical_telemetry_id(kind, item),
+                    )
+                else:
+                    status = item.download(downloader=dl, mode=item_mode, quiet=True)
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, None)
+                return kind, item, status, ""
+            except DownloadCancelledError as exc:
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, exc)
+                return kind, item, "cancelled", str(exc)
+            except Exception as exc:
+                if sync_recorder is not None:
+                    with download_meta_lock:
+                        download_meta[id(item)] = (item_mode, exc)
+                return kind, item, "failed", f"{type(exc).__name__}: {exc}"
+
+        def _record_conversion_failure(
+            kind: str,
+            item: AssetBundle | SoundFile | MovieFile,
+            err_msg: str,
+        ) -> None:
+            nonlocal convert_done
+            if _conversion_enabled_for_kind(kind, settings):
+                summary.failed_converts += 1
+                summary.errors.append(err_msg)
+                _emit_log(callbacks, "error", f"  [CONV-FAIL] {err_msg}")
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "failed"
+                    sync_state[id(item)]["output_paths"] = ()
+                    sync_state[id(item)]["error"] = classify_conversion_error_messages(
+                        (err_msg,),
+                        redact_tokens=(str(getattr(item, "hash", "") or ""),),
+                    )
+                pending_failed_records.append(
+                    _failed_record_for_target(
+                        kind,
+                        item,
+                        failure_stage="conversion",
+                        error=err_msg,
+                        file_filter=file_filter,
+                        literal=literal,
+                        content_profile=content_profile,
+                    )
+                )
+            else:
+                summary.skipped_convert += 1
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "disabled"
+                    sync_state[id(item)]["output_paths"] = ()
+                _record_target(kind, item)
+            convert_done += 1
+            _emit_telemetry(
+                callbacks,
+                {
+                    "kind": "proc_settled",
+                    "target_id": item_canonical_telemetry_id(kind, item),
+                    "outcome": (
+                        "failed_convert"
+                        if _conversion_enabled_for_kind(kind, settings)
+                        else "skipped_convert"
+                    ),
+                    "name": item.name,
+                },
+            )
+            _emit_progress(
+                callbacks,
+                "convert",
+                convert_done,
+                max(convert_done, convert_scheduled_total),
+                item.name,
+                summary,
+            )
+
+        def _enqueue_conversion(
+            kind: str, item: AssetBundle | SoundFile | MovieFile
+        ) -> None:
+            nonlocal convert_scheduled_total
+            if cancelled:
+                return
+            if not settings.enable_convert:
+                if sync_recorder is not None and id(item) in sync_state:
+                    sync_state[id(item)]["conversion_status"] = "disabled"
+                    sync_state[id(item)]["output_paths"] = ()
+                _record_target(kind, item)
+                if kind == "asset_bundle" and (needs_stage2 or index_asset_inventory):
+                    _emit_telemetry(
+                        callbacks,
+                        {
+                            "kind": "proc_settled",
+                            "target_id": item_canonical_telemetry_id(kind, item),
+                            "outcome": (
+                                "skipped_convert" if needs_stage2 else "inventory_failed"
+                            ),
+                            "name": item.name,
+                        },
+                    )
+                return
+            convert_scheduled_total += 1
+            if convert_pool_broken:
+                _record_conversion_failure(
+                    kind,
+                    item,
+                    f"Conversion worker pool crashed for {item.name}: {convert_broken_reason}",
+                )
+                return
+            convert_queue.append((kind, item))
+
+        def _apply_profile_and_route(
+            item: AssetBundle,
+            content: BundleContentSummary,
+            *,
+            after_integrity: tuple[int, str, str] | None,
+            was_downloaded_now: bool,
+        ) -> None:
+            if not content_filtering_active:
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            if content.matches(content_profile):
+                if content.unparsed_script_objects:
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[CONTENT INDEX] {item.name} contains "
+                        f"{content.unparsed_script_objects} MonoBehaviour/"
+                        "ScriptableObject object(s). Raw bundle is retained; "
+                        "those objects are not parsed yet.",
+                    )
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            if was_downloaded_now:
+                try:
+                    current_integrity = _local_file_integrity(
+                        item.path,
+                        expected_size=item.size,
+                        manifest_content_md5=item.content_md5,
+                    )
+                    if (
+                        not current_integrity[2]
+                        or (
+                            after_integrity is not None
+                            and current_integrity != after_integrity
+                        )
+                    ):
+                        raise RuntimeError(
+                            "The downloaded file no longer matches the bytes that were classified."
+                        )
+                    item.path.unlink(missing_ok=True)
+                except Exception as exc:
+                    summary.content_scan_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[CONTENT INDEX] Cannot safely remove non-matching bundle "
+                        f"{item.name}; retaining the raw file: {exc}",
+                    )
+                    _emit_telemetry(
+                        callbacks,
+                        {
+                            "kind": "proc_settled",
+                            "target_id": item_canonical_telemetry_id("asset_bundle", item),
+                            "outcome": "content_filtered",
+                            "name": item.name,
+                        },
+                    )
+                    if sync_recorder is not None and id(item) in sync_state:
+                        sync_state[id(item)]["conversion_status"] = "skipped_by_policy"
+                        sync_state[id(item)]["output_paths"] = ()
+                    return
+
+            summary.content_filtered_bundles += 1
+            if sync_recorder is not None and id(item) in sync_state:
+                sync_state[id(item)]["conversion_status"] = "skipped_by_policy"
+                sync_state[id(item)]["output_paths"] = ()
+            _record_target("asset_bundle", item, excluded=True)
+            _emit_telemetry(
+                callbacks,
+                {
+                    "kind": "proc_settled",
+                    "target_id": item_canonical_telemetry_id("asset_bundle", item),
+                    "outcome": "content_filtered",
+                    "name": item.name,
+                },
+            )
+            _emit_log(
+                callbacks,
+                "info",
+                f"[CONTENT INDEX] {item.name}: no objects for profile "
+                f"'{content_profile}'; "
+                f"{'new download removed' if was_downloaded_now else 'existing local file kept'}.",
+            )
+
+        def _emit_inspect_progress(item_name: str) -> None:
+            if inspect_discovered_total <= 0:
+                return
+            stage_name = "content_index" if content_filtering_active else "asset_inventory"
+            _emit_progress(
+                callbacks,
+                stage_name,
+                inspect_done,
+                inspect_discovered_total,
+                item_name,
+                summary,
+            )
+
+        def _route_bundle_stage2(item: AssetBundle, *, was_downloaded_now: bool) -> None:
+            nonlocal inspect_discovered_total, inspect_done
+            if index_asset_inventory and inventory is None:
+                scan_failed_item_ids.add(id(item))
+            if not needs_stage2:
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            local_integrity = None
+            if item.path.is_file():
+                try:
+                    local_integrity = _local_file_integrity(
+                        item.path,
+                        expected_size=item.size,
+                        manifest_content_md5="",
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    local_integrity = None
+            local_sha256 = local_integrity[2] if local_integrity is not None else ""
+
+            cached_content = (
+                content_index.lookup(
+                    item.hash,
+                    item.size,
+                    item.raw_path,
+                    manifest_content_md5=item.content_md5,
+                    local_sha256=local_sha256,
+                    typetree_fingerprint=pipeline_tt_fp,
+                )
+                if content_index is not None
+                else None
+            )
+            content_missing = content_index is not None and cached_content is None
+
+            inventory_missing = False
+            if inventory is not None:
+                try:
+                    already_indexed = inventory.contains_bundle(
+                        truth_version=item.truth_version or self.version,
+                        manifest_name=item.manifest_name,
+                        raw_path=item.raw_path,
+                        pool_token=item.hash,
+                        manifest_content_md5=item.content_md5,
+                        local_sha256=local_sha256,
+                        expected_size=item.size,
+                    )
+                    text_scan_current = (
+                        inventory.has_current_text_scan(
+                            truth_version=item.truth_version or self.version,
+                            manifest_name=item.manifest_name,
+                            raw_path=item.raw_path,
+                            pool_token=item.hash,
+                            manifest_content_md5=item.content_md5,
+                            local_sha256=local_sha256,
+                            expected_size=item.size,
+                            typetree_fingerprint=pipeline_tt_fp,
+                        )
+                        if already_indexed
+                        else False
+                    )
+                    inventory_missing = not (already_indexed and text_scan_current)
+                except Exception as exc:
+                    summary.asset_inventory_failures += 1
+                    scan_failed_item_ids.add(id(item))
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[ASSET INVENTORY] Could not check {item.name}: "
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                    inventory_missing = False
+
+            if not content_missing and not inventory_missing:
+                if content_filtering_active and cached_content is not None:
+                    _apply_profile_and_route(
+                        item,
+                        cached_content,
+                        after_integrity=local_integrity,
+                        was_downloaded_now=was_downloaded_now,
+                    )
+                else:
+                    _enqueue_conversion("asset_bundle", item)
+                return
+
+            try:
+                before_integrity = _local_file_integrity(
+                    item.path,
+                    expected_size=item.size,
+                    manifest_content_md5=item.content_md5,
+                )
+            except (OSError, RuntimeError, ValueError):
+                before_integrity = None
+
+            safe_to_scan = (
+                before_integrity is not None
+                and bool(before_integrity[2])
+                and (local_integrity is None or local_integrity == before_integrity)
+            )
+            if not safe_to_scan:
+                scan_failed_item_ids.add(id(item))
+                if content_filtering_active:
+                    summary.content_scan_failures += 1
+                    if inventory is None or inventory_missing:
+                        summary.asset_inventory_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[CONTENT INDEX] Cannot safely inspect {item.name}: the local file "
+                        "is absent or does not match the current manifest integrity. Keeping it "
+                        "without indexing; use Skip or Redownload to refresh it.",
+                    )
+                else:
+                    summary.asset_inventory_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[ASSET INVENTORY] Cannot safely inspect {item.name}: the local file is "
+                        "missing or its size differs from the selected manifest entry. "
+                        "The download result is retained; use Redownload to refresh it.",
+                    )
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            inspect_discovered_total += 1
+            if inspect_pool_broken:
+                inspect_done += 1
+                scan_failed_item_ids.add(id(item))
+                if content_filtering_active:
+                    summary.content_scan_failures += 1
+                if inventory is None or inventory_missing:
+                    summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[CONTENT INDEX] Inspection worker pool unavailable for {item.name}; "
+                    f"keeping the raw bundle: {inspect_broken_reason}",
+                )
+                _emit_inspect_progress(item.name)
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            inspect_queue.append(
+                {
+                    "item": item,
+                    "before_integrity": before_integrity,
+                    "inventory_missing": inventory_missing,
+                    "was_downloaded_now": was_downloaded_now,
+                    "cached_before": cached_content,
+                }
+            )
+
+        def _handle_broken_inspect_pool(
+            exc: BaseException,
+            failed_task: dict[str, Any] | None = None,
+        ) -> None:
+            nonlocal inspect_pool_broken, inspect_broken_reason, inspect_done
+            if not inspect_pool_broken:
+                inspect_pool_broken = True
+                inspect_broken_reason = f"{type(exc).__name__}: {exc}"
+
+            tasks_to_recover: list[dict[str, Any]] = []
+            if failed_task is not None:
+                tasks_to_recover.append(failed_task)
+
+            for fut, pending_task in list(inspect_in_flight.items()):
+                if fut.cancel():
+                    inspect_in_flight.pop(fut, None)
+                    tasks_to_recover.append(pending_task)
+
+            while inspect_queue:
+                tasks_to_recover.append(inspect_queue.popleft())
+
+            for task in tasks_to_recover:
+                bundle = task["item"]
+                inspect_done += 1
+                scan_failed_item_ids.add(id(bundle))
+                if content_filtering_active:
+                    summary.content_scan_failures += 1
+                if inventory is None or task["inventory_missing"]:
+                    summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[CONTENT INDEX] Inspection worker crashed for {bundle.name}; "
+                    f"keeping the raw bundle: {inspect_broken_reason}",
+                )
+                _emit_inspect_progress(bundle.name)
+                _enqueue_conversion("asset_bundle", bundle)
+

@@ -1,0 +1,546 @@
+def _build_skills_sections(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    unit_id: int,
+    *,
+    cancel_event: Event | None = None,
+) -> tuple[list[CharacterMapSection], list[str]]:
+    sections: list[CharacterMapSection] = []
+    warnings: list[str] = []
+    if "unit_skill_data" not in tables or "skill_data" not in tables:
+        return sections, warnings
+
+    usd_cols = [col.name for col in _table_columns_info(conn, "unit_skill_data")]
+    if "unit_id" not in usd_cols:
+        return sections, warnings
+    slot_cols = [col for col in usd_cols if _SKILL_SLOT_RE.fullmatch(col)]
+    if not slot_cols:
+        return sections, warnings
+
+    select_slots = ", ".join(_quote_ident(col) for col in slot_cols)
+    usd_rows = conn.execute(
+        f'SELECT {select_slots} FROM "unit_skill_data" WHERE "unit_id" = ?',
+        (unit_id,),
+    ).fetchall()
+    if not usd_rows:
+        return sections, warnings
+
+    # Ordered list of (slot_label, skill_id, rf_note)
+    skill_entries: list[tuple[str, int, str]] = []
+    base_skill_ids: list[int] = []
+    seen_entry: set[tuple[str, int, str]] = set()
+    for row in usd_rows:
+        for slot_name, raw_val in zip(slot_cols, row):
+            sid = _positive_int(raw_val)
+            if sid is None:
+                continue
+            key = (slot_name, sid, "")
+            if key not in seen_entry:
+                seen_entry.add(key)
+                skill_entries.append(key)
+            if sid not in base_skill_ids:
+                base_skill_ids.append(sid)
+
+    # Optional unit_skill_data_rf replacement skills
+    if "unit_skill_data_rf" in tables and base_skill_ids:
+        rf_cols = {col.name for col in _table_columns_info(conn, "unit_skill_data_rf")}
+        if {"skill_id", "rf_skill_id"}.issubset(rf_cols):
+            rf_select = [
+                col for col in ("skill_id", "rf_skill_id", "min_lv", "max_lv") if col in rf_cols
+            ]
+            rf_rows = _fetch_in_chunks(
+                conn,
+                "unit_skill_data_rf",
+                "skill_id",
+                base_skill_ids,
+                rf_select,
+                cancel_event=cancel_event,
+            )
+            slot_by_base: dict[int, list[str]] = {}
+            for slot_name, sid, _ in skill_entries:
+                slot_by_base.setdefault(sid, []).append(slot_name)
+            for row in rf_rows:
+                item = dict(zip(rf_select, row))
+                base_id = _positive_int(item.get("skill_id"))
+                rf_id = _positive_int(item.get("rf_skill_id"))
+                if base_id is None or rf_id is None:
+                    continue
+                min_lv = item.get("min_lv")
+                max_lv = item.get("max_lv")
+                if min_lv is not None or max_lv is not None:
+                    note = f"RF of {base_id} (Lv {min_lv}..{max_lv})"
+                else:
+                    note = f"RF of {base_id}"
+                for slot_name in slot_by_base.get(base_id, ("rf_skill",)):
+                    key = (f"{slot_name} [RF]", rf_id, note)
+                    if key not in seen_entry:
+                        seen_entry.add(key)
+                        skill_entries.append(key)
+
+    all_skill_ids = list(dict.fromkeys(sid for _, sid, _ in skill_entries))
+    if not all_skill_ids:
+        return sections, warnings
+
+    skill_cols = [col.name for col in _table_columns_info(conn, "skill_data")]
+    if "skill_id" not in skill_cols:
+        warnings.append("skill_data is missing skill_id column.")
+        return sections, warnings
+
+    # Dynamic action_N discovery sorted numerically by suffix
+    action_cols = sorted(
+        (col for col in skill_cols if _ACTION_COL_RE.fullmatch(col)),
+        key=lambda col: int(col.split("_", 1)[1]),
+    )
+    fetch_skill_cols = ["skill_id"]
+    for optional_col in ("name", "name_jp", "description", "skill_cast_time"):
+        if optional_col in skill_cols and optional_col not in fetch_skill_cols:
+            fetch_skill_cols.append(optional_col)
+    for col in action_cols:
+        if col not in fetch_skill_cols:
+            fetch_skill_cols.append(col)
+
+    skill_rows_raw = _fetch_in_chunks(
+        conn, "skill_data", "skill_id", all_skill_ids, fetch_skill_cols, cancel_event=cancel_event
+    )
+    skill_by_id: dict[int, list[dict[str, Any]]] = {}
+    for row in skill_rows_raw:
+        record = dict(zip(fetch_skill_cols, row))
+        sid = _positive_int(record.get("skill_id"))
+        if sid is not None:
+            skill_by_id.setdefault(sid, []).append(record)
+            if len(skill_by_id[sid]) == 2:
+                warnings.append(f"Multiple skill_data variants for skill_id={sid}.")
+
+    skill_section_rows: list[tuple[str, ...]] = []
+    skill_action_links: list[tuple[int, int]] = []
+    all_action_ids: list[int] = []
+    for slot_name, sid, rf_note in skill_entries:
+        for rec in skill_by_id.get(sid) or [{}]:
+            name_val = rec.get("name") or rec.get("name_jp") or ""
+            desc_val = rec.get("description") or ""
+            actions_for_skill: list[int] = []
+            for col in action_cols:
+                aid = _positive_int(rec.get(col))
+                if aid is not None:
+                    actions_for_skill.append(aid)
+                    skill_action_links.append((sid, aid))
+                    if aid not in all_action_ids:
+                        all_action_ids.append(aid)
+            skill_section_rows.append(
+                (
+                    slot_name,
+                    str(sid),
+                    _format_cell_full(name_val),
+                    _format_cell_full(desc_val),
+                    ", ".join(str(aid) for aid in actions_for_skill),
+                    rf_note,
+                )
+            )
+
+    sections.append(
+        CharacterMapSection(
+            title="Skills",
+            source_table="skill_data",
+            columns=("slot", "skill_id", "name", "description", "actions", "rf_note"),
+            rows=tuple(skill_section_rows),
+        )
+    )
+
+    if "skill_action" in tables and all_action_ids:
+        sa_cols = [col.name for col in _table_columns_info(conn, "skill_action")]
+        if "action_id" in sa_cols:
+            preferred = [
+                col
+                for col in ("action_id", "action_type", "description", "level_up_disp")
+                if col in sa_cols
+            ]
+            if not preferred:
+                preferred = sa_cols[:8]
+            sa_raw = _fetch_in_chunks(
+                conn,
+                "skill_action",
+                "action_id",
+                all_action_ids,
+                preferred,
+                cancel_event=cancel_event,
+            )
+            sa_by_id: dict[int, list[dict[str, Any]]] = {}
+            for row in sa_raw:
+                rec = dict(zip(preferred, row))
+                aid = _positive_int(rec.get("action_id"))
+                if aid is not None:
+                    sa_by_id.setdefault(aid, []).append(rec)
+                    if len(sa_by_id[aid]) == 2:
+                        warnings.append(f"Multiple skill_action variants for action_id={aid}.")
+            action_rows: list[tuple[str, ...]] = []
+            for sid, aid in dict.fromkeys(skill_action_links):
+                for rec in sa_by_id.get(aid, ()):
+                    action_rows.append(
+                        (str(sid), *(_format_cell_full(rec.get(col)) for col in preferred))
+                    )
+            if action_rows:
+                sections.append(
+                    CharacterMapSection(
+                        title="Skill Actions",
+                        source_table="skill_action",
+                        columns=("skill_id", *preferred),
+                        rows=tuple(action_rows),
+                    )
+                )
+
+    return sections, warnings
+
+
+def _build_unique_equipment_sections(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    unit_id: int,
+    *,
+    cancel_event: Event | None = None,
+) -> list[CharacterMapSection]:
+    sections: list[CharacterMapSection] = []
+    link_table = (
+        "unit_unique_equip"
+        if "unit_unique_equip" in tables
+        else ("unit_unique_equipment" if "unit_unique_equipment" in tables else None)
+    )
+    if link_table is None:
+        return sections
+
+    link_cols = [col.name for col in _table_columns_info(conn, link_table)]
+    if "unit_id" not in link_cols:
+        return sections
+    equip_col = (
+        "equip_id"
+        if "equip_id" in link_cols
+        else ("equipment_id" if "equipment_id" in link_cols else None)
+    )
+    if equip_col is None:
+        return sections
+
+    select_link = ", ".join(_quote_ident(col) for col in link_cols)
+    link_rows = conn.execute(
+        f"SELECT {select_link} FROM {_quote_ident(link_table)} WHERE \"unit_id\" = ?",
+        (unit_id,),
+    ).fetchall()
+    if not link_rows:
+        return sections
+
+    equip_col_idx = link_cols.index(equip_col)
+    equip_ids = list(
+        dict.fromkeys(
+            eid
+            for row in link_rows
+            if (eid := _positive_int(row[equip_col_idx])) is not None
+        )
+    )
+    if not equip_ids:
+        return sections
+
+    if "unique_equipment_data" in tables:
+        ued_cols = [col.name for col in _table_columns_info(conn, "unique_equipment_data")]
+        ued_id_col = (
+            "equipment_id"
+            if "equipment_id" in ued_cols
+            else ("equip_id" if "equip_id" in ued_cols else None)
+        )
+        if ued_id_col is not None:
+            ued_rows = _fetch_in_chunks(
+                conn,
+                "unique_equipment_data",
+                ued_id_col,
+                equip_ids,
+                ued_cols,
+                cancel_event=cancel_event,
+            )
+            if ued_rows:
+                sections.append(
+                    CharacterMapSection(
+                        title="Unique Equipment",
+                        source_table="unique_equipment_data",
+                        columns=tuple(ued_cols),
+                        rows=tuple(
+                            tuple(_format_cell_full(cell) for cell in row) for row in ued_rows
+                        ),
+                    )
+                )
+    else:
+        sections.append(
+            CharacterMapSection(
+                title="Unique Equipment",
+                source_table=link_table,
+                columns=tuple(link_cols),
+                rows=tuple(
+                    tuple(_format_cell_full(cell) for cell in row) for row in link_rows
+                ),
+            )
+        )
+
+    if "unique_equipment_enhance_rate" in tables:
+        rate_cols = [
+            col.name for col in _table_columns_info(conn, "unique_equipment_enhance_rate")
+        ]
+        rate_id_col = (
+            "equipment_id"
+            if "equipment_id" in rate_cols
+            else ("equip_id" if "equip_id" in rate_cols else None)
+        )
+        if rate_id_col is not None:
+            rate_rows = _fetch_in_chunks(
+                conn,
+                "unique_equipment_enhance_rate",
+                rate_id_col,
+                equip_ids,
+                rate_cols,
+                cancel_event=cancel_event,
+            )
+            if rate_rows:
+                sections.append(
+                    CharacterMapSection(
+                        title="Unique Equipment Enhance Rate",
+                        source_table="unique_equipment_enhance_rate",
+                        columns=tuple(rate_cols),
+                        rows=tuple(
+                            tuple(_format_cell_full(cell) for cell in row) for row in rate_rows
+                        ),
+                    )
+                )
+
+    return sections
+
+
+def _query_simple_unit_section(
+    conn: sqlite3.Connection,
+    table_name: str,
+    title: str,
+    unit_id: int,
+    *,
+    where_col: str = "unit_id",
+) -> CharacterMapSection | None:
+    cols = [col.name for col in _table_columns_info(conn, table_name)]
+    if where_col not in cols:
+        return None
+    select_sql = ", ".join(_quote_ident(col) for col in cols)
+    rows = conn.execute(
+        f"SELECT {select_sql} FROM {_quote_ident(table_name)} "
+        f"WHERE {_quote_ident(where_col)} = ?",
+        (unit_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    return CharacterMapSection(
+        title=title,
+        source_table=table_name,
+        columns=tuple(cols),
+        rows=tuple(tuple(_format_cell_full(cell) for cell in row) for row in rows),
+    )
+
+
+def build_character_map(
+    db_path: Path | str,
+    query: str,
+    *,
+    alias_catalog: Any | None = None,
+    cancel_event: Event | None = None,
+) -> CharacterMapResult:
+    """Aggregate all schema-available character data and references for one unit."""
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        tables = set(_list_ordinary_tables(conn))
+        if "unit_data" not in tables:
+            raise DbBrowserQueryError("Table 'unit_data' is not present in the active database.")
+
+        unit_cols = tuple(col.name for col in _table_columns_info(conn, "unit_data"))
+        if "unit_id" not in unit_cols:
+            raise DbBrowserQueryError("Table 'unit_data' is missing the 'unit_id' column.")
+
+        unit_row, warnings = _resolve_unit_row(
+            conn, unit_cols, query, alias_catalog=alias_catalog
+        )
+        unit_id = _positive_int(unit_row.get("unit_id"))
+        if unit_id is None:
+            raise DbBrowserQueryError("Resolved unit_data record has no valid integer unit_id.")
+
+        unit_name = _format_cell_full(
+            unit_row.get("unit_name")
+            or unit_row.get("unit_name_jp")
+            or unit_row.get("kana")
+            or unit_id
+        )
+        unit_name_jp = _format_cell_full(
+            unit_row.get("unit_name_jp") or unit_row.get("unit_name") or ""
+        )
+
+        prev_row = conn.execute(
+            'SELECT MAX("unit_id") FROM "unit_data" WHERE "unit_id" < ?',
+            (unit_id,),
+        ).fetchone()
+        next_row = conn.execute(
+            'SELECT MIN("unit_id") FROM "unit_data" WHERE "unit_id" > ?',
+            (unit_id,),
+        ).fetchone()
+        prev_unit_id = _positive_int(prev_row[0]) if prev_row else None
+        next_unit_id = _positive_int(next_row[0]) if next_row else None
+
+        sections: list[CharacterMapSection] = [
+            CharacterMapSection(
+                title="Basic Info",
+                source_table="unit_data",
+                columns=unit_cols,
+                rows=(tuple(_format_cell_full(unit_row.get(col)) for col in unit_cols),),
+            )
+        ]
+
+        # Profile (+ optional display override)
+        _check_cancel(cancel_event)
+        if "unit_profile" in tables:
+            sec = _query_simple_unit_section(conn, "unit_profile", "Profile", unit_id)
+            if sec is not None:
+                sections.append(sec)
+        if "unit_profile_display_override" in tables:
+            sec = _query_simple_unit_section(
+                conn,
+                "unit_profile_display_override",
+                "Profile Display Override",
+                unit_id,
+            )
+            if sec is not None:
+                sections.append(sec)
+
+        # Skills (+ optional RF + skill_data + skill_action)
+        _check_cancel(cancel_event)
+        skill_sections, skill_warnings = _build_skills_sections(
+            conn, tables, unit_id, cancel_event=cancel_event
+        )
+        sections.extend(skill_sections)
+        warnings.extend(skill_warnings)
+
+        # Stories (story_detail + optional chara_story_status)
+        _check_cancel(cancel_event)
+        if "story_detail" in tables:
+            sd_cols = {col.name for col in _table_columns_info(conn, "story_detail")}
+            if "requirement_id" in sd_cols:
+                sec = _query_simple_unit_section(
+                    conn, "story_detail", "Stories", unit_id, where_col="requirement_id"
+                )
+                if sec is not None:
+                    sections.append(sec)
+        if "chara_story_status" in tables:
+            css_cols = [col.name for col in _table_columns_info(conn, "chara_story_status")]
+            select_css = ", ".join(_quote_ident(col) for col in css_cols)
+            css_rows: list[tuple[Any, ...]] = []
+            if "unit_id" in css_cols:
+                css_rows = conn.execute(
+                    f'SELECT {select_css} FROM "chara_story_status" WHERE "unit_id" = ?',
+                    (unit_id,),
+                ).fetchall()
+            else:
+                chara_cols = sorted(
+                    (col for col in css_cols if _CHARA_ID_COL_RE.fullmatch(col)),
+                    key=lambda col: int(col.rsplit("_", 1)[1]),
+                )
+                if chara_cols:
+                    chara_ids = [unit_id]
+                    if unit_id >= 100_000:
+                        chara_ids.append(unit_id // 100)
+                    or_parts: list[str] = []
+                    css_params: list[int] = []
+                    for col in chara_cols:
+                        for cid in chara_ids:
+                            or_parts.append(f"{_quote_ident(col)} = ?")
+                            css_params.append(cid)
+                    css_rows = conn.execute(
+                        f'SELECT {select_css} FROM "chara_story_status" WHERE '
+                        + " OR ".join(or_parts),
+                        tuple(css_params),
+                    ).fetchall()
+            if css_rows:
+                sections.append(
+                    CharacterMapSection(
+                        title="Character Story Status",
+                        source_table="chara_story_status",
+                        columns=tuple(css_cols),
+                        rows=tuple(
+                            tuple(_format_cell_full(cell) for cell in row) for row in css_rows
+                        ),
+                    )
+                )
+
+        # Comments
+        _check_cancel(cancel_event)
+        if "unit_comments" in tables:
+            sec = _query_simple_unit_section(conn, "unit_comments", "Comments", unit_id)
+            if sec is not None:
+                sections.append(sec)
+
+        # Room Comments (plural primary, singular fallback)
+        _check_cancel(cancel_event)
+        room_table = (
+            "room_unit_comments"
+            if "room_unit_comments" in tables
+            else ("room_unit_comment" if "room_unit_comment" in tables else None)
+        )
+        if room_table is not None:
+            sec = _query_simple_unit_section(conn, room_table, "Room Comments", unit_id)
+            if sec is not None:
+                sections.append(sec)
+
+        # Unique Equipment
+        _check_cancel(cancel_event)
+        sections.extend(
+            _build_unique_equipment_sections(conn, tables, unit_id, cancel_event=cancel_event)
+        )
+
+        # Related tables across DB
+        _check_cancel(cancel_event)
+        related_tables = _find_value_references_conn(
+            conn,
+            "unit_id",
+            str(unit_id),
+            exclude_table="unit_data",
+            cancel_event=cancel_event,
+        )
+
+        return CharacterMapResult(
+            unit_id=unit_id,
+            unit_name=unit_name,
+            unit_name_jp=unit_name_jp,
+            sections=tuple(sections),
+            related_tables=related_tables,
+            warnings=tuple(warnings),
+            prev_unit_id=prev_unit_id,
+            next_unit_id=next_unit_id,
+        )
+
+
+__all__ = [
+    "DEFAULT_PAGE_SIZE",
+    "DEFAULT_PROGRESS_TICK_LIMIT",
+    "MAX_CELL_PREVIEW_CHARS",
+    "MAX_CSV_EXPORT_ROWS",
+    "MAX_SQL_CONSOLE_ROWS",
+    "MAX_SQL_HISTORY",
+    "PAGE_SIZE_CHOICES",
+    "CharacterMapResult",
+    "CharacterMapSection",
+    "DbBrowserCancelled",
+    "DbBrowserQueryError",
+    "DbOverview",
+    "GlobalSearchHit",
+    "SqlQueryResult",
+    "TableColumnSchema",
+    "TablePageResult",
+    "TableSchemaInfo",
+    "TableSummary",
+    "ValueReferenceHit",
+    "build_character_map",
+    "execute_readonly_sql",
+    "export_rows_to_csv",
+    "export_table_query_to_csv",
+    "find_value_references",
+    "get_table_schema",
+    "global_search_tables",
+    "inspect_database_overview",
+    "parse_column_filter_clause",
+    "parse_column_filter_text",
+    "query_table_page",
+]

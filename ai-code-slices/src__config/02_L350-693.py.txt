@@ -1,0 +1,344 @@
+class ManifestType(Enum):
+    ASSET = "dl/Resources/%s/Jpn/AssetBundles/Windows/manifest/%s"
+    MOVIE = "dl/Resources/%s/Jpn/Movie/PC/High/manifest/%s"
+    SOUND = "dl/Resources/%s/Jpn/Sound/manifest/%s"
+
+
+class AssetType(Enum):
+    ASSET = "dl/pool/AssetBundles"
+    MOVIE = "dl/pool/Movie"
+    SOUND = "dl/pool/Sound"
+
+
+class BundleType(Enum):
+    TEXTURE_2D = "Texture2D"
+    Sprite = "Sprite"
+    TEXT_ASSET = "TextAsset"
+
+
+class BundleSource(Enum):
+    WEB = 0
+    LOCAL = 1  # not implemented
+
+
+class PricoHost(Enum):
+    JP = "prd-priconne-redive.akamaized.net"
+    EN = "assets-priconne-redive-us.akamaized.net"  # not implemented
+
+
+class DownloadMode(str, Enum):
+    """Behavior when a target file already exists locally."""
+
+    SKIP = "skip"  # Skip if exists & matches manifest size; redownload if corrupt/size mismatch
+    SKIP_ANY = "skip_any"  # Skip any non-empty existing file (fastest)
+    REDOWNLOAD = "redownload"  # Always redownload and overwrite existing files
+
+
+@dataclass
+class Config:
+    image_format: str = ".png"
+    bundle_source: BundleSource = BundleSource.WEB
+    host: PricoHost = PricoHost.JP
+    usmtoolkit_path: Path = APP_ROOT / "usmtoolkit" / "UsmToolkit.exe"
+    vgmstream_path: Path = APP_ROOT / "usmtoolkit" / "vgmstream" / "vgmstream-cli.exe"
+    disable_multiprocessing: bool = False
+
+
+@dataclass
+class RuntimeSettings:
+    """User-configurable settings loaded at startup (saved to kyouka_config.json)."""
+
+    # Existing file handling: "skip" | "skip_any" | "redownload"
+    download_mode: str = DownloadMode.SKIP.value
+
+    # Conversion controls (manual opt-in at startup instead of auto-converting)
+    enable_convert: bool = False
+    convert_images: bool = True
+    convert_text: bool = True
+    convert_storydata: bool = True
+    convert_spine: bool = False
+
+    # Optional object-aware AssetBundle selection. Unknown bundles can be scanned
+    # once and indexed, or skipped in strict cached-only mode.
+    asset_content_profile: str = BundleContentProfile.ALL.value
+    skip_unindexed_content_bundles: bool = False
+    convert_audio: bool = False
+    convert_video: bool = False
+    image_format: str = ".png"
+    flatten_extracted_output: bool = False
+    prefix_extracted_filenames: bool = False
+
+    # Stability & performance settings
+    max_workers: int = 4
+    # CPU-heavy parsing and conversion are independent from network download workers.
+    max_convert_workers: int = field(default_factory=default_conversion_workers)
+    # Settings migration marker: older releases hard-coded a default of two processes.
+    worker_policy_version: int = 1
+    connect_timeout: int = 15
+    read_timeout: int = 45
+    max_retries: int = 4
+    converter_timeout: int = 180
+
+    # Hard ceilings used only when a sound/movie manifest row declares no
+    # positive expected size. Values are editable in kyouka_config.json.
+    max_unknown_size_sound_bytes: int = DEFAULT_MAX_UNKNOWN_SIZE_SOUND_BYTES
+    max_unknown_size_movie_bytes: int = DEFAULT_MAX_UNKNOWN_SIZE_MOVIE_BYTES
+
+    # Optional pinned TruthVersion (None = auto-detect latest)
+    version: int | None = None
+
+    # Output folder and optional external tool paths
+    output_dir: str = "."
+    vgmstream_path: str = ""
+    usmtoolkit_path: str = ""
+    typetree_path: str = ""
+
+    # Official Direct CDN (0003.cdb) is the built-in default Master DB provider
+    # via the read-only derived SQLite adapter; Robo Ninon and Custom HTTPS URL
+    # remain selectable fallback providers.
+    master_db_source: str = MASTER_DB_SOURCE_OFFICIAL_CDB
+    master_db_custom_url: str = ""
+
+    # Opt-in window and system-tray UX preferences (defaults preserve classic close/focus behavior)
+    minimize_to_tray_on_close: bool = False
+    bring_to_front_on_finish: bool = False
+
+    @property
+    def mode(self) -> DownloadMode:
+        try:
+            return DownloadMode(self.download_mode)
+        except (ValueError, TypeError):
+            return DownloadMode.SKIP
+
+    @property
+    def overwrite(self) -> bool:
+        return self.mode == DownloadMode.REDOWNLOAD
+
+    @property
+    def should_extract_unity(self) -> bool:
+        return self.enable_convert and (
+            self.convert_images or self.convert_text or self.convert_storydata or self.convert_spine
+        )
+
+    @property
+    def should_convert_audio(self) -> bool:
+        return self.enable_convert and self.convert_audio
+
+    @property
+    def should_convert_video(self) -> bool:
+        return self.enable_convert and self.convert_video
+
+    def resolve_output_dir(self) -> Path:
+        """Resolve relative output paths against the application directory, not CWD."""
+        raw = self.output_dir.strip() if isinstance(self.output_dir, str) else "."
+        target = Path(raw or ".").expanduser()
+        if not target.is_absolute():
+            target = APP_ROOT / target
+        return target.resolve()
+
+    def get_master_db_path(self, app_root: Path | None = None) -> Path:
+        """Return the isolated Master DB path for this settings instance's provider."""
+        return get_master_db_path(self, app_root=app_root)
+
+    def resolve_vgmstream_path(self) -> Path | None:
+        candidates: list[Path] = []
+        if isinstance(self.vgmstream_path, str) and self.vgmstream_path.strip():
+            candidates.append(Path(self.vgmstream_path.strip()).expanduser())
+        candidates.append(Config.vgmstream_path)
+        for exe_name in ("vgmstream-cli", "vgmstream-cli.exe"):
+            found = shutil.which(exe_name)
+            if found:
+                candidates.append(Path(found))
+        for path in candidates:
+            if path.is_file():
+                return path.resolve()
+        return None
+
+    def resolve_usmtoolkit_path(self) -> Path | None:
+        candidates: list[Path] = []
+        if isinstance(self.usmtoolkit_path, str) and self.usmtoolkit_path.strip():
+            candidates.append(Path(self.usmtoolkit_path.strip()).expanduser())
+        candidates.append(Config.usmtoolkit_path)
+        for exe_name in ("UsmToolkit", "UsmToolkit.exe"):
+            found = shutil.which(exe_name)
+            if found:
+                candidates.append(Path(found))
+        for path in candidates:
+            if path.is_file():
+                return path.resolve()
+        return None
+
+    def resolve_usmtoolkit_adx_vgmstream_path(
+        self, usmtoolkit_path: Path | None = None
+    ) -> Path | None:
+        """Return vgmstream/test.exe beside UsmToolkit when present for ADX .usm audio."""
+        resolved = usmtoolkit_path if usmtoolkit_path is not None else self.resolve_usmtoolkit_path()
+        if resolved is None:
+            return None
+        candidate = usmtoolkit_adx_test_exe_path(resolved)
+        if candidate.is_file():
+            return candidate.resolve()
+        return None
+
+    def save(self, path: Path | None = None) -> None:
+        """Atomically save settings to the stable application config location."""
+        target = Path(path) if path is not None else SETTINGS_PATH
+        self.image_format = normalize_image_format(self.image_format)
+        lock = target.with_name(f".{target.name}.lock")
+        with _SETTINGS_LOCK, process_file_lock(lock), staged_path(target) as temporary:
+            temporary.write_text(
+                json.dumps(_portable_paths(asdict(self), loading=False), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            replace_file_with_retry(temporary, target)
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> RuntimeSettings:
+        """Load settings from the app directory, with legacy/CWD migration fallback."""
+        with _SETTINGS_LOCK:
+            return cls._load_locked(path)
+
+    @classmethod
+    def _load_locked(cls, path: Path | None) -> RuntimeSettings:
+        target = Path(path) if path is not None else SETTINGS_PATH
+        candidates = [target]
+        if target == SETTINGS_PATH:
+            candidates.append(LEGACY_SETTINGS_PATH)
+        if path is None and not FROZEN:
+            # Older direct launches may have written the config in the launcher's CWD.
+            cwd = Path.cwd()
+            if cwd != APP_ROOT:
+                candidates.extend((cwd / "kyouka_config.json", cwd / "pae_config.json"))
+        source = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if source is None:
+            return cls()
+        try:
+            raw_data = json.loads(read_text_with_retry(source), parse_int=_parse_strict_int)
+            if not isinstance(raw_data, dict):
+                return cls()
+            raw: dict[str, Any] = raw_data
+            valid = cls.__dataclass_fields__.keys()
+            filtered = {k: v for k, v in raw.items() if k in valid}
+            defaults = cls()
+
+            # Config JSON is untrusted input. Sanitize each field independently so
+            # one malformed preference does not crash startup or reset other valid
+            # preferences from the same file.
+            string_fields = (
+                "download_mode",
+                "asset_content_profile",
+                "image_format",
+                "output_dir",
+                "vgmstream_path",
+                "usmtoolkit_path",
+                "typetree_path",
+                "master_db_source",
+                "master_db_custom_url",
+            )
+            for name in string_fields:
+                value = filtered.get(name, getattr(defaults, name))
+                if not isinstance(value, str) or (name in _PATH_FIELDS and "\x00" in value):
+                    filtered[name] = getattr(defaults, name)
+
+            _portable_paths(filtered, loading=True)
+            boolean_fields = (
+                "enable_convert",
+                "convert_images",
+                "convert_text",
+                "convert_storydata",
+                "convert_spine",
+                "skip_unindexed_content_bundles",
+                "convert_audio",
+                "convert_video",
+                "flatten_extracted_output",
+                "prefix_extracted_filenames",
+                "minimize_to_tray_on_close",
+                "bring_to_front_on_finish",
+            )
+            for name in boolean_fields:
+                if not isinstance(filtered.get(name, getattr(defaults, name)), bool):
+                    filtered[name] = getattr(defaults, name)
+
+            integer_fields = (
+                "max_workers",
+                "max_convert_workers",
+                "worker_policy_version",
+                "connect_timeout",
+                "read_timeout",
+                "max_retries",
+                "converter_timeout",
+                "max_unknown_size_sound_bytes",
+                "max_unknown_size_movie_bytes",
+            )
+            for name in integer_fields:
+                parsed = _parse_strict_int(filtered.get(name))
+                filtered[name] = getattr(defaults, name) if parsed is None else parsed
+
+            version = _parse_strict_int(filtered.get("version"))
+            filtered["version"] = version if version is not None and version > 0 else None
+
+            if "worker_policy_version" not in raw:
+                # Upgrade the previous hard-coded default of two processes, but keep
+                # a user-selected value from older config files intact.
+                try:
+                    old_worker_value = int(filtered.get("max_convert_workers", 2))
+                except (TypeError, ValueError, OverflowError):
+                    old_worker_value = 2
+                if old_worker_value == 2:
+                    filtered["max_convert_workers"] = default_conversion_workers()
+                filtered["worker_policy_version"] = 1
+            if filtered.get("download_mode") not in {mode.value for mode in DownloadMode}:
+                filtered["download_mode"] = defaults.download_mode
+            settings = cls(**filtered)
+            settings.max_workers = max(1, min(MAX_DOWNLOAD_WORKERS, int(settings.max_workers)))
+            settings.max_convert_workers = max(
+                1,
+                min(MAX_CONVERSION_WORKERS, available_cpu_count(), int(settings.max_convert_workers)),
+            )
+            settings.connect_timeout = max(3, int(settings.connect_timeout))
+            settings.read_timeout = max(5, int(settings.read_timeout))
+            settings.max_retries = max(0, min(10, int(settings.max_retries)))
+            if settings.asset_content_profile not in BundleContentProfile.choices():
+                settings.asset_content_profile = BundleContentProfile.ALL.value
+            if settings.master_db_source not in VALID_MASTER_DB_SOURCES:
+                settings.master_db_source = MASTER_DB_SOURCE_OFFICIAL_CDB
+            if not isinstance(settings.master_db_custom_url, str):
+                settings.master_db_custom_url = ""
+            settings.converter_timeout = max(10, int(settings.converter_timeout))
+            for cap_name in (
+                "max_unknown_size_sound_bytes",
+                "max_unknown_size_movie_bytes",
+            ):
+                cap_value = int(getattr(settings, cap_name))
+                if cap_value <= 0:
+                    cap_value = int(getattr(defaults, cap_name))
+                setattr(
+                    settings,
+                    cap_name,
+                    min(MAX_UNKNOWN_SIZE_MEDIA_DOWNLOAD_BYTES, cap_value),
+                )
+            try:
+                settings.image_format = normalize_image_format(settings.image_format)
+            except ValueError:
+                # An invalid legacy image-format field must not reset other
+                # otherwise-valid preferences from the same config file.
+                settings.image_format = ".png"
+            return settings
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            return cls()
+
+    @classmethod
+    def for_legacy_api(cls) -> RuntimeSettings:
+        """Defaults matching original Dataminer() API for backward compatibility (example.py)."""
+        return cls(
+            download_mode=DownloadMode.SKIP.value,
+            enable_convert=True,
+            convert_images=True,
+            convert_text=True,
+            convert_storydata=True,
+            convert_spine=True,
+            convert_audio=True,
+            convert_video=True,
+            image_format=Config.image_format,
+            max_workers=1 if Config.disable_multiprocessing else 4,
+        )

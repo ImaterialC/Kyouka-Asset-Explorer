@@ -1,0 +1,452 @@
+"""Read-only Master DB browser, safe SQL console, Character Map, and CSV export.
+
+Uses Python stdlib + ``sqlite3`` only (zero GUI, Pillow, UnityPy, or network
+dependencies). Every database connection enforces triple read-only isolation:
+``build_sqlite_file_uri(..., mode="ro")``, ``PRAGMA query_only = ON``,
+``set_progress_handler`` (cancellation + execution budget), and on the SQL
+Console an explicit ``set_authorizer`` read-only allowlist.
+"""
+from __future__ import annotations
+
+import csv
+import math
+import os
+import re
+import sqlite3
+import stat
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+from .config import staged_path
+from .path_safety import build_sqlite_file_uri
+from .translation_export import (
+    _is_redirect,
+    commit_staged_export_file,
+    spreadsheet_safe_cell,
+    validate_export_destination,
+)
+
+PAGE_SIZE_CHOICES: tuple[int, ...] = (50, 100, 250, 500, 1000)
+DEFAULT_PAGE_SIZE = 100
+MAX_SQL_CONSOLE_ROWS = 5_000
+MAX_SQL_HISTORY = 20
+MAX_CSV_EXPORT_ROWS = 100_000
+DEFAULT_PROGRESS_TICK_LIMIT = 5_000_000
+MAX_CELL_PREVIEW_CHARS = 500
+
+_SQLITE_RECURSIVE = getattr(sqlite3, "SQLITE_RECURSIVE", 33)
+_ALLOWED_READONLY_PRAGMAS = frozenset(
+    {
+        "table_info",
+        "table_xinfo",
+        "table_list",
+        "index_list",
+        "index_info",
+        "foreign_key_list",
+    }
+)
+_BLOCKED_SQL_FUNCTIONS = frozenset({"load_extension", "fts3_tokenizer"})
+_IN_CHUNK_SIZE = 400
+
+# Matches playable unit skill slot columns in unit_skill_data.
+_SKILL_SLOT_RE = re.compile(
+    r"(?:union_burst|sp_union_burst|main_skill_\d+|ex_skill_\d+|sp_skill_\d+|"
+    r"main_skill_evolution_\d+|ex_skill_evolution_\d+|union_burst_evolution|"
+    r"main_skill_revolution_\d+|sp_skill_evolution_\d+|sp_skill_revolution_\d+)$"
+)
+_ACTION_COL_RE = re.compile(r"^action_(\d+)$")
+_CHARA_ID_COL_RE = re.compile(r"^chara_id_(\d+)$")
+_FILTER_OP_RE = re.compile(r"^\s*([^=<>!:\s;]+)\s*(!=|>=|<=|=|>|<)(.*)$")
+_FILTER_COLON_RE = re.compile(r"^\s*([^=<>!:\s;]+)\s*:\s*(.*)$")
+_FILTER_SPACE_RE = re.compile(r"^\s*([^=<>!:\s;]+)\s+(.+)$")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"[\r\n\t]+")
+
+
+class DbBrowserCancelled(RuntimeError):
+    """Raised when a read-only DB browser operation is cancelled."""
+
+
+class DbBrowserQueryError(ValueError):
+    """Raised when a table, column, filter, character lookup, or SQL query is invalid."""
+
+
+@dataclass(frozen=True)
+class TableSummary:
+    name: str
+    row_count: int
+    column_count: int
+
+
+@dataclass(frozen=True)
+class DbOverview:
+    db_path: Path
+    size_bytes: int
+    table_count: int
+    total_rows: int
+    empty_tables: int
+    tables: tuple[TableSummary, ...]
+
+
+@dataclass(frozen=True)
+class TableColumnSchema:
+    cid: int
+    name: str
+    col_type: str
+    notnull: bool
+    default_value: str | None
+    pk: int
+
+
+@dataclass(frozen=True)
+class TableSchemaInfo:
+    table_name: str
+    columns: tuple[TableColumnSchema, ...]
+    indexes: tuple[str, ...]
+    create_sql: str
+
+
+@dataclass(frozen=True)
+class TablePageResult:
+    table_name: str
+    columns: tuple[str, ...]
+    visible_columns: tuple[str, ...]
+    visible_indices: tuple[int, ...]
+    rows: tuple[tuple[str, ...], ...]
+    full_rows: tuple[tuple[str, ...], ...]
+    page: int
+    page_size: int
+    total_rows: int
+    page_count: int
+    hidden_empty_columns: int
+
+
+@dataclass(frozen=True)
+class ValueReferenceHit:
+    table_name: str
+    column_name: str
+    match_count: int
+
+
+@dataclass(frozen=True)
+class GlobalSearchHit:
+    table_name: str
+    match_count: int
+
+
+@dataclass(frozen=True)
+class SqlQueryResult:
+    columns: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    row_count: int
+    truncated: bool
+    elapsed_ms: float
+
+
+@dataclass(frozen=True)
+class CharacterMapSection:
+    title: str
+    source_table: str
+    columns: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
+class CharacterMapResult:
+    unit_id: int
+    unit_name: str
+    unit_name_jp: str
+    sections: tuple[CharacterMapSection, ...]
+    related_tables: tuple[ValueReferenceHit, ...]
+    warnings: tuple[str, ...]
+    prev_unit_id: int | None = None
+    next_unit_id: int | None = None
+
+
+def _check_cancel(cancel_event: Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise DbBrowserCancelled("Database query cancelled.")
+
+
+def _validate_db_path(db_path: Path | str) -> Path:
+    raw = os.fspath(db_path) if isinstance(db_path, Path) else str(db_path or "")
+    if not raw or not raw.strip() or "\x00" in raw:
+        raise ValueError("Database path is empty or contains a NUL byte.")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    for ancestor in (*reversed(path.parents), path):
+        if _is_redirect(ancestor):
+            raise ValueError(f"Refusing symlink or reparse point path: {ancestor}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Database file not found: {path}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Database path is not a regular file: {path}")
+    return path
+
+
+def _readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    dbname: str | None,
+    source: str | None,
+) -> int:
+    del dbname, source
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, _SQLITE_RECURSIVE):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        func_name = (arg2 or "").strip().casefold()
+        if func_name in _BLOCKED_SQL_FUNCTIONS:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        pragma_name = (arg1 or "").strip().casefold()
+        if pragma_name in _ALLOWED_READONLY_PRAGMAS:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
+
+
+@contextmanager
+def _open_readonly_db(
+    db_path: Path | str,
+    *,
+    cancel_event: Event | None = None,
+    max_ticks: int = DEFAULT_PROGRESS_TICK_LIMIT,
+    timeout_seconds: float | None = 30.0,
+    strict_authorizer: bool = False,
+) -> Iterator[tuple[sqlite3.Connection, Path]]:
+    """Open a validated SQLite file with triple read-only isolation."""
+    _check_cancel(cancel_event)
+    validated = _validate_db_path(db_path)
+    tick_limit = max(1, int(max_ticks))
+    uri = build_sqlite_file_uri(validated, mode="ro")
+    deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    state = {"ticks": 0, "cancelled": False, "timed_out": False}
+
+    def _progress() -> int:
+        if cancel_event is not None and cancel_event.is_set():
+            state["cancelled"] = True
+            return 1
+        state["ticks"] += 1
+        if state["ticks"] > tick_limit or (
+            deadline is not None and (state["ticks"] & 63) == 0 and time.monotonic() >= deadline
+        ):
+            state["timed_out"] = True
+            return 1
+        return 0
+
+    try:
+        conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.set_progress_handler(_progress, 1_000)
+        if strict_authorizer:
+            conn.set_authorizer(_readonly_authorizer)
+        try:
+            yield conn, validated
+        except sqlite3.OperationalError as exc:
+            if state["cancelled"] or (cancel_event is not None and cancel_event.is_set()):
+                raise DbBrowserCancelled("Database query cancelled.") from exc
+            if state["timed_out"]:
+                raise TimeoutError("Query exceeded read-only execution budget.") from exc
+            raise
+    finally:
+        try:
+            conn.set_authorizer(None)
+        except sqlite3.Error:
+            pass
+        try:
+            conn.set_progress_handler(None, 0)
+        except sqlite3.Error:
+            pass
+        conn.close()
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _is_blob_type(col_type: str) -> bool:
+    return "BLOB" in (col_type or "").upper()
+
+
+def _is_int_affinity(col_type: str) -> bool:
+    return "INT" in (col_type or "").upper()
+
+
+def _is_real_affinity(col_type: str) -> bool:
+    upper = (col_type or "").upper()
+    return any(tok in upper for tok in ("REAL", "FLOA", "DOUB"))
+
+
+def _parse_int_strict(text: str) -> int | None:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped[0] in "+-":
+        digits = stripped[1:]
+    else:
+        digits = stripped
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def _parse_number(text: str) -> int | float | None:
+    as_int = _parse_int_strict(text)
+    if as_int is not None:
+        return as_int
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        value = float(stripped)
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def _positive_int(value: Any) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _format_cell_full(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<BLOB {len(value)} bytes>"
+    return str(value)
+
+
+def _csv_safe_cell(value: Any, *, numeric_text: bool = False) -> str:
+    if type(value) is int or (isinstance(value, float) and math.isfinite(value)):
+        return str(value)
+    # SQL console cells have already been formatted.
+    if numeric_text and isinstance(value, str) and re.fullmatch(
+        r"-(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value
+    ) and math.isfinite(float(value)):
+        return value
+    return spreadsheet_safe_cell(_format_cell_full(value))
+
+
+def _format_cell_preview(full_text: str) -> str:
+    flat = _WHITESPACE_COLLAPSE_RE.sub(" ", full_text)
+    if len(flat) > MAX_CELL_PREVIEW_CHARS:
+        return flat[: MAX_CELL_PREVIEW_CHARS - 1] + "\u2026"
+    return flat
+
+
+def _list_ordinary_tables(conn: sqlite3.Connection) -> tuple[str, ...]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY name"
+    ).fetchall()
+    return tuple(str(row[0]) for row in rows if row and row[0])
+
+
+def _resolve_table_name(conn: sqlite3.Connection, table_name: str) -> str:
+    clean = str(table_name or "").strip()
+    if not clean:
+        raise DbBrowserQueryError("Table name is empty.")
+    tables = _list_ordinary_tables(conn)
+    if clean in tables:
+        return clean
+    folded = clean.casefold()
+    for name in tables:
+        if name.casefold() == folded:
+            return name
+    raise DbBrowserQueryError(f"Table does not exist in active database: {clean!r}")
+
+
+def _table_columns_info(conn: sqlite3.Connection, table_name: str) -> tuple[TableColumnSchema, ...]:
+    rows = conn.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()
+    result: list[TableColumnSchema] = []
+    for row in rows:
+        default_val = None if row[4] is None else str(row[4])
+        result.append(
+            TableColumnSchema(
+                cid=int(row[0]),
+                name=str(row[1]),
+                col_type=str(row[2] or ""),
+                notnull=bool(row[3]),
+                default_value=default_val,
+                pk=int(row[5]),
+            )
+        )
+    return tuple(result)
+
+
+def parse_column_filter_text(
+    text: str,
+    valid_columns: Sequence[str] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Parse ``col=val; col2>=3; col3!=null`` filter text into ``(column, expr)`` pairs."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ()
+
+    col_lookup: dict[str, str] | None = None
+    if valid_columns is not None:
+        col_lookup = {str(col).casefold(): str(col) for col in valid_columns}
+
+    parsed: list[tuple[str, str]] = []
+    for segment in raw.split(";"):
+        token = segment.strip()
+        if not token:
+            continue
+        match = _FILTER_OP_RE.match(token)
+        if match is not None:
+            col_raw, op, rhs = match.group(1), match.group(2), match.group(3).strip()
+            if op in {"!=", ">=", "<=", ">", "<"} and not rhs:
+                raise DbBrowserQueryError(f"Missing filter value after '{op}' in {token!r}.")
+            expr = f"{op}{rhs}"
+        else:
+            match = _FILTER_COLON_RE.match(token)
+            if match is not None:
+                col_raw, rhs = match.group(1), match.group(2).strip()
+                if not rhs:
+                    raise DbBrowserQueryError(f"Missing filter value after ':' in {token!r}.")
+                expr = rhs
+            else:
+                match = _FILTER_SPACE_RE.match(token)
+                if match is None:
+                    raise DbBrowserQueryError(
+                        f"Invalid column filter segment {token!r}. "
+                        "Use forms like col=val, col>=3, col!=null, or col:text."
+                    )
+                col_raw, expr = match.group(1), match.group(2).strip()
+
+        col_name = col_raw
+        if col_lookup is not None:
+            canonical = col_lookup.get(col_raw.casefold())
+            if canonical is None:
+                raise DbBrowserQueryError(f"Unknown column in filter: {col_raw!r}")
+            col_name = canonical
+        parsed.append((col_name, expr))
+
+    return tuple(parsed)
+
+

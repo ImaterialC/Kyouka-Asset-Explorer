@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+src/alias_catalog.py
+====================
+Stage 1 Synonym, Alias, and Romaji Resolution Catalog for Kyouka Asset Explorer.
+
+Provides three deterministic, stdlib-only resolution layers:
+1. Dynamic Kana -> Romaji normalization over live ``unit_data`` rows
+   (from ``master.db``, synthetic unit lists, or decoded ``0003.cdb`` SQLite).
+2. Curated packaged character/variant aliases (``config/aliases.json``) plus
+   optional user overrides (``runtime_state_path("user_aliases.json")``).
+3. Feature, category, and developer-codename synonyms bridging ``src/glossary.py``
+   to Master DB tables and CDN prefixes.
+
+All SQLite inspection in this module is strictly read-only. User alias storage
+uses bounded schema validation, cross-process locking, atomic replacement, and
+never overwrites malformed user JSON files.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+from .config import RESOURCE_ROOT, runtime_state_path
+from .glossary import ASSET_GLOSSARY, MANIFEST_HINTS
+from .mdb import MDB
+from .path_safety import build_sqlite_file_uri
+
+SCHEMA_VERSION = 1
+DEFAULT_ALIASES_PATH = RESOURCE_ROOT / "config" / "aliases.json"
+
+MAX_ALIAS_EXPANSIONS = 4
+MAX_RESOLVED_UNIT_IDS = 12
+MAX_CANDIDATES = 16
+MAX_USER_TARGETS = 500
+MAX_ALIASES_PER_TARGET = 50
+MAX_ALIAS_LENGTH = 80
+MAX_QUERY_LENGTH = 256
+MAX_USER_ALIAS_FILE_BYTES = 256 * 1024  # 256 KiB
+MIN_ASCII_ALIAS_LENGTH = 3
+MAX_SQLITE_PROGRESS_TICKS = 500_000
+DEFAULT_ALIAS_LOCK_TIMEOUT_SECONDS = 5.0
+
+_USER_ALIAS_LOCK = threading.RLock()
+
+# SHA-256 digests of immutable early-game (unit_id, kana) pairs used only to
+# detect the kana column inside obfuscated v1_<hash> unit_data tables from
+# decoded Coneshell V3 0003.cdb databases without storing raw dialogue/names.
+_UNIT_DATA_KANA_ANCHORS: tuple[tuple[int, str], ...] = (
+    (100101, "dd907d4bd03716cff8c3bd166fe20eb56dd6b955e833fbda53f984d10d25d031"),
+    (100201, "eff27386a5dfaf0260164a49e9649b6b2d60a0838853da36ecb1895157c2d1d4"),
+    (100301, "751f413e39d904b8887a1512b74c1c723be71cb2fa5513d457e682e5dae9615a"),
+)
+
+_JAPANESE_CHAR_RE = re.compile(
+    r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]"
+)
+_TRAILING_VARIANT_RE = re.compile(r"[\uff08(]([^\uff08\uff09()]+)[\uff09)]\s*$")
+_TOKEN_SPLIT_RE = re.compile(r"[\s._\-:()\uff08\uff09\[\]{}]+")
+
+_MACRON_TRANSLATION = str.maketrans({
+    "ā": "a",
+    "ī": "i",
+    "ū": "u",
+    "ē": "e",
+    "ō": "o",
+})
+
+_ROMAJI_KUNREI_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("cch", "tch"),
+    ("dzu", "zu"),
+    ("zya", "ja"),
+    ("zyu", "ju"),
+    ("zyo", "jo"),
+    ("jya", "ja"),
+    ("jyu", "ju"),
+    ("jyo", "jo"),
+    ("sya", "sha"),
+    ("syu", "shu"),
+    ("syo", "sho"),
+    ("tya", "cha"),
+    ("tyu", "chu"),
+    ("tyo", "cho"),
+    ("si", "shi"),
+    ("ti", "chi"),
+    ("tu", "tsu"),
+    ("hu", "fu"),
+    ("zi", "ji"),
+    ("di", "ji"),
+    ("du", "zu"),
+    ("mb", "nb"),
+    ("mp", "np"),
+    ("mm", "nm"),
+    ("ou", "o"),
+    ("ei", "e"),
+)
+
+# Hiragana digraphs (two-character sequences) mapped to Hepburn Romaji.
+_DIGRAPH_MAP: dict[str, str] = {
+    "\u304d\u3083": "kya", "\u304d\u3085": "kyu", "\u304d\u3087": "kyo",
+    "\u3057\u3083": "sha", "\u3057\u3085": "shu", "\u3057\u3087": "sho",
+    "\u3061\u3083": "cha", "\u3061\u3085": "chu", "\u3061\u3087": "cho",
+    "\u306b\u3083": "nya", "\u306b\u3085": "nyu", "\u306b\u3087": "nyo",
+    "\u3072\u3083": "hya", "\u3072\u3085": "hyu", "\u3072\u3087": "hyo",
+    "\u307f\u3083": "mya", "\u307f\u3085": "myu", "\u307f\u3087": "myo",
+    "\u308a\u3083": "rya", "\u308a\u3085": "ryu", "\u308a\u3087": "ryo",
+    "\u304e\u3083": "gya", "\u304e\u3085": "gyu", "\u304e\u3087": "gyo",
+    "\u3058\u3083": "ja",  "\u3058\u3085": "ju",  "\u3058\u3087": "jo",
+    "\u3062\u3083": "ja",  "\u3062\u3085": "ju",  "\u3062\u3087": "jo",
+    "\u3073\u3083": "bya", "\u3073\u3085": "byu", "\u3073\u3087": "byo",
+    "\u3074\u3083": "pya", "\u3074\u3085": "pyu", "\u3074\u3087": "pyo",
+    # Extended loanword / Katakana combinations
+    "\u3075\u3041": "fa",  "\u3075\u3043": "fi",  "\u3075\u3047": "fe",  "\u3075\u3049": "fo",  "\u3075\u3085": "fyu",
+    "\u3094\u3041": "va",  "\u3094\u3043": "vi",  "\u3094\u3047": "ve",  "\u3094\u3049": "vo",  "\u3094\u3085": "vyu",
+    "\u3046\u3043": "wi",  "\u3046\u3047": "we",  "\u3046\u3049": "wo",
+    "\u3066\u3043": "ti",  "\u3067\u3043": "di",  "\u3066\u3085": "tyu", "\u3067\u3085": "dyu",
+    "\u3068\u3045": "tu",  "\u3069\u3045": "du",
+    "\u3057\u3047": "she", "\u3058\u3047": "je",  "\u3061\u3047": "che",
+    "\u3064\u3041": "tsa", "\u3064\u3043": "tsi", "\u3064\u3047": "tse", "\u3064\u3049": "tso",
+    "\u304f\u3041": "kwa", "\u304f\u3043": "kwi", "\u304f\u3047": "kwe", "\u304f\u3049": "kwo",
+    "\u3050\u3041": "gwa",
+    "\u3044\u3047": "ye",  "\u304d\u3047": "kye", "\u3073\u3047": "bye", "\u3074\u3047": "pye",
+}
+
+_MONOGRAPH_MAP: dict[str, str] = {
+    "\u3042": "a",  "\u3044": "i",   "\u3046": "u",   "\u3048": "e",  "\u304a": "o",
+    "\u3041": "a",  "\u3043": "i",   "\u3045": "u",   "\u3047": "e",  "\u3049": "o",
+    "\u304b": "ka", "\u304d": "ki",  "\u304f": "ku",  "\u3051": "ke", "\u3053": "ko",
+    "\u304c": "ga", "\u304e": "gi",  "\u3050": "gu",  "\u3052": "ge", "\u3054": "go",
+    "\u3055": "sa", "\u3057": "shi", "\u3059": "su",  "\u305b": "se", "\u305d": "so",
+    "\u3056": "za", "\u3058": "ji",  "\u305a": "zu",  "\u305c": "ze", "\u305e": "zo",
+    "\u305f": "ta", "\u3061": "chi", "\u3064": "tsu", "\u3066": "te", "\u3068": "to",
+    "\u3060": "da", "\u3062": "ji",  "\u3065": "zu",  "\u3067": "de", "\u3069": "do",
+    "\u306a": "na", "\u306b": "ni",  "\u306c": "nu",  "\u306d": "ne", "\u306e": "no",
+    "\u306f": "ha", "\u3072": "hi",  "\u3075": "fu",  "\u3078": "he", "\u307b": "ho",
+    "\u3070": "ba", "\u3073": "bi",  "\u3076": "bu",  "\u3079": "be", "\u307c": "bo",
+    "\u3071": "pa", "\u3074": "pi",  "\u3077": "pu",  "\u307a": "pe", "\u307d": "po",
+    "\u307e": "ma", "\u307f": "mi",  "\u3080": "mu",  "\u3081": "me", "\u3082": "mo",
+    "\u3084": "ya", "\u3086": "yu",  "\u3088": "yo",
+    "\u3083": "ya", "\u3085": "yu",  "\u3087": "yo",
+    "\u3089": "ra", "\u308a": "ri",  "\u308b": "ru",  "\u308c": "re", "\u308d": "ro",
+    "\u308f": "wa", "\u3090": "wi",  "\u3091": "we",  "\u3092": "wo", "\u308e": "wa",
+    "\u3093": "n",  "\u3094": "vu",
+    "\u30f5": "ka", "\u30f6": "ke",
+}
+
+_ASCII_CONSONANTS = frozenset("bcdfghjklmnpqrstvwxyz")
+_ASCII_VOWELS = frozenset("aiueo")
+
+# Compact emergency fallback if config/aliases.json is missing on a misconfigured install.
+_BUILTIN_FALLBACK_CATALOG: dict[str, Any] = {
+    "schema_version": SCHEMA_VERSION,
+    "characters": {
+        "\u30da\u30b3\u30ea\u30fc\u30cc": ["pecorine", "peco"],
+        "\u30ad\u30e3\u30eb": ["karyl", "kyaru", "cal"],
+        "\u30b3\u30c3\u30b3\u30ed": ["kokkoro", "kokoro"],
+        "\u30ad\u30e7\u30a6\u30ab": ["kyouka", "kyoka"],
+        "\u30e6\u30a4": ["yui"],
+        "\u30af\u30ea\u30b9\u30c6\u30a3\u30fc\u30ca": ["christina", "chris"],
+        "\u30cd\u30cd\u30ab": ["neneka"],
+        "\u30a2\u30e1\u30b9": ["ames", "amisu", "ameth", "fio"],
+        "\u30a2\u30f3": ["an", "anne"],
+    },
+    "variants": {
+        "\u30b5\u30de\u30fc": ["summer", "swimsuit", "s.", "s"],
+        "\u30cb\u30e5\u30fc\u30a4\u30e4\u30fc": ["new year", "newyear", "ny.", "ny"],
+        "\u30d7\u30ea\u30f3\u30bb\u30b9": ["princess", "prifes", "p.", "p"],
+        "\u30cf\u30ed\u30a6\u30a3\u30f3": ["halloween", "hw.", "hw"],
+        "\u30af\u30ea\u30b9\u30de\u30b9": ["christmas", "xmas.", "xmas"],
+        "\u30d0\u30ec\u30f3\u30bf\u30a4\u30f3": ["valentine", "v.", "v"],
+        "\u30aa\u30fc\u30a8\u30c9": ["ooedo", "oedo", "o.", "o"],
+        "\u30ef\u30f3\u30c0\u30fc": ["wonderland", "wonder", "w.", "w"],
+        "★6": ["star6", "6*", "6star"],
+    },
+    "features": {
+        "homescreen": {
+            "aliases": ["homescreen", "lobby", "mypage"],
+            "terms": ["unit_comments", "mypage"],
+            "tables": ["unit_comments"],
+            "categories": ["Homescreen dialogue"],
+            "cdn_prefixes": ["vo_cmn_", "a/mypage"],
+            "glossary_codes": ["mypage"],
+        },
+        "guildhouse": {
+            "aliases": ["guildhouse", "dorm", "room", "chibi"],
+            "terms": ["room_unit_comments", "room_unit_comment", "room"],
+            "tables": ["room_unit_comments", "room_unit_comment"],
+            "categories": ["Guildhouse chibi chirps"],
+            "cdn_prefixes": ["vo_room_", "a/room"],
+            "glossary_codes": ["room"],
+        },
+        "monster": {
+            "aliases": ["monster", "enemy", "boss"],
+            "terms": ["unit_enemy_data", "enemy_comment_override"],
+            "tables": ["unit_enemy_data", "enemy_comment_override"],
+            "categories": ["Monster descriptions"],
+            "cdn_prefixes": [],
+            "glossary_codes": ["unit_enemy", "enemy_parameter"],
+        },
+        "skill": {
+            "aliases": ["skill", "skills", "ex skill"],
+            "terms": ["skill_data", "skill_action", "unit_skill_data"],
+            "tables": ["skill_data", "skill_action", "unit_skill_data", "unit_skill_data_rf"],
+            "categories": ["Unit skills"],
+            "cdn_prefixes": ["icon_skill_"],
+            "glossary_codes": [],
+        },
+        "union_burst": {
+            "aliases": ["ub", "union burst", "unionburst", "cutin", "cut-in", "cut in"],
+            "terms": ["skill_data", "skill_action", "unit_skill_data", "cutin_"],
+            "tables": ["skill_data", "skill_action", "unit_skill_data", "unit_skill_data_rf"],
+            "categories": ["Unit skills"],
+            "cdn_prefixes": ["m/cutin_", "m/character_"],
+            "glossary_codes": ["m/"],
+        },
+        "event": {
+            "aliases": ["event", "story event", "hatsune"],
+            "terms": ["hatsune", "event_story_detail", "seven_story_data"],
+            "tables": ["event_story_detail", "seven_story_data", "event_navi_comment", "seven_navi_comment"],
+            "categories": ["Story metadata"],
+            "cdn_prefixes": ["a/event_", "a/storydata_5", "m/event_", "hatsune"],
+            "glossary_codes": ["hatsune"],
+        },
+        "side_story": {
+            "aliases": ["side story", "sidestory", "shiori"],
+            "terms": ["shiori", "event_story_detail", "seven_story_data"],
+            "tables": ["event_story_detail", "seven_story_data"],
+            "categories": ["Story metadata"],
+            "cdn_prefixes": ["a/event_shiori_teaser_", "shiori"],
+            "glossary_codes": ["shiori"],
+        },
+        "subtitle": {
+            "aliases": ["subtitle", "anime"],
+            "terms": ["storydata_movie_", "movie_subtitle"],
+            "tables": ["story_detail"],
+            "categories": ["Story metadata"],
+            "cdn_prefixes": ["storydata_movie_", "m/"],
+            "glossary_codes": ["movie_subtitle", "m/"],
+        },
+    },
+}
+
+
+class AliasStoreError(ValueError):
+    """Raised when reading/writing user_aliases.json encounters invalid or corrupt state."""
+
+
+@dataclass(frozen=True)
+class UnitAliasRecord:
+    """Normalized read-only unit entry used for Layer 1 dynamic Romaji resolution."""
+
+    unit_id: int
+    unit_name: str = ""
+    unit_name_jp: str = ""
+    kana: str = ""
+
+
+@dataclass(frozen=True)
+class AliasUnitCandidate:
+    """Single unit_data candidate matched during alias resolution."""
+
+    unit_id: int
+    unit_name: str = ""
+    unit_name_jp: str = ""
+    kana: str = ""
+    match_source: str = ""
+
+
+@dataclass(frozen=True)
+class FeatureAliasSpec:
+    """Curated Layer 3 feature/table/CDN synonym specification."""
+
+    key: str
+    aliases: tuple[str, ...]
+    terms: tuple[str, ...]
+    tables: tuple[str, ...]
+    categories: tuple[str, ...]
+    cdn_prefixes: tuple[str, ...]
+    glossary_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AliasResolution:
+    """Structured metadata returned by ``AliasCatalog.resolve``."""
+
+    original_query: str
+    normalized_query: str
+    matched_aliases: tuple[str, ...] = ()
+    expanded_terms: tuple[str, ...] = ()
+    resolved_unit_ids: tuple[int, ...] = ()
+    candidates: tuple[AliasUnitCandidate, ...] = ()
+    suggested_tables: tuple[str, ...] = ()
+    suggested_categories: tuple[str, ...] = ()
+    cdn_prefixes: tuple[str, ...] = ()
+    glossary_hints: tuple[str, ...] = ()
+    variant_terms: tuple[str, ...] = ()
+    rarity_hint: int | None = None
+    ambiguous: bool = False
+    blocked_reason: str = ""
+    warnings: tuple[str, ...] = ()
+    summary_note: str = ""
+    matched_feature_key: str = ""
+
+    @property
+    def has_expansion(self) -> bool:
+        return bool(
+            self.expanded_terms
+            or self.resolved_unit_ids
+            or self.suggested_tables
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["has_expansion"] = self.has_expansion
+        payload["matched_aliases"] = list(self.matched_aliases)
+        payload["expanded_terms"] = list(self.expanded_terms)
+        payload["resolved_unit_ids"] = list(self.resolved_unit_ids)
+        payload["candidates"] = [asdict(item) for item in self.candidates]
+        payload["suggested_tables"] = list(self.suggested_tables)
+        payload["suggested_categories"] = list(self.suggested_categories)
+        payload["cdn_prefixes"] = list(self.cdn_prefixes)
+        payload["glossary_hints"] = list(self.glossary_hints)
+        payload["variant_terms"] = list(self.variant_terms)
+        payload["warnings"] = list(self.warnings)
+        return payload
+
+
+def _katakana_to_hiragana(text: str) -> str:
+    chars: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x30A1 <= code <= 0x30F6:
+            chars.append(chr(code - 0x60))
+        elif code == 0x30FD:
+            chars.append("\u309d")
+        elif code == 0x30FE:
+            chars.append("\u309e")
+        else:
+            chars.append(ch)
+    return "".join(chars)
+
+
+def _transliterate_hiragana(text: str) -> str:
+    """Transliterate NFKC-normalized Hiragana text into clean Hepburn Romaji."""
+    out: list[str] = []
+    length = len(text)
+    index = 0
+    while index < length:
+        ch = text[index]
+        if ch == "\u3063":
+            next_syllable = ""
+            if index + 2 < length and text[index + 1 : index + 3] in _DIGRAPH_MAP:
+                next_syllable = _DIGRAPH_MAP[text[index + 1 : index + 3]]
+            elif index + 1 < length and text[index + 1] in _MONOGRAPH_MAP:
+                next_syllable = _MONOGRAPH_MAP[text[index + 1]]
+            if next_syllable and next_syllable[0] in _ASCII_CONSONANTS:
+                if next_syllable.startswith("ch"):
+                    out.append("t")
+                else:
+                    out.append(next_syllable[0])
+            index += 1
+            continue
+
+        if ch == "\u30fc":
+            if out:
+                prev_tail = out[-1][-1:]
+                if prev_tail in _ASCII_VOWELS:
+                    out.append(prev_tail)
+            index += 1
+            continue
+
+        if index + 1 < length:
+            pair = text[index : index + 2]
+            if pair in _DIGRAPH_MAP:
+                out.append(_DIGRAPH_MAP[pair])
+                index += 2
+                continue
+
+        if ch in _MONOGRAPH_MAP:
+            out.append(_MONOGRAPH_MAP[ch])
+            index += 1
+            continue
+
+        out.append(ch)
+        index += 1
+
+    return "".join(out)
+
+
+def kana_to_romaji(text: str) -> str:
+    """Convert Katakana/Hiragana (including half-width) to lowercase Hepburn Romaji.
+
+    Full-width ASCII/punctuation is NFKC-normalized before transliteration.
+    """
+    nfkc = unicodedata.normalize("NFKC", str(text or ""))
+    hiragana = _katakana_to_hiragana(nfkc)
+    return _transliterate_hiragana(hiragana).lower()
+
+
+def _fold_romaji_variants(romaji: str) -> str:
+    """Canonicalize macrons, Kunrei/Hepburn, syllabic n, and long-vowel variants."""
+    folded = unicodedata.normalize("NFKC", str(romaji or "")).lower()
+    # Fold macrons before stripping non-ASCII characters (e.g. "kyōka" -> "kyoka").
+    folded = folded.translate(_MACRON_TRANSLATION)
+    # Strip punctuation/spaces/apostrophes/parentheses while preserving ASCII letters/digits.
+    folded = re.sub(r"[^a-z0-9]+", "", folded)
+    if not folded:
+        return ""
+    for src_seq, dst_seq in _ROMAJI_KUNREI_REPLACEMENTS:
+        folded = folded.replace(src_seq, dst_seq)
+    # Collapse standard Japanese long vowels (aa/ii/uu/ee/oo -> single).
+    folded = re.sub(r"([aiueo])\1+", r"\1", folded)
+    return folded
+
+
+def normalize_romaji(text: str) -> str:
+    """Normalize Kana or Latin/Romaji input into a canonical ASCII lookup key.
+
+    Handles full-width/half-width NFKC conversion, Hiragana/Katakana digraphs,
+    geminate ``\u30c3``/``\u3063``, long vowel ``\u30fc``, ``\u30f3``/``\u3093``, and Kunrei/Hepburn +
+    long-vowel equivalences (``ou``/``oo``/``o``, ``uu``/``u``, ``shi``/``si``,
+    ``chi``/``ti``, ``tsu``/``tu``, ``fu``/``hu``, ``ji``/``zi``).
+    """
+    hepburn = kana_to_romaji(text)
+    return _fold_romaji_variants(hepburn)
+
+
+def _normalize_ascii_phrase(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", str(text or "")).casefold().strip()
+    return re.sub(r"\s+", " ", nfkc)
+
+
+def _compact_ascii_key(text: str) -> str:
+    nfkc = (
+        unicodedata.normalize("NFKC", str(text or ""))
+        .casefold()
+        .translate(_MACRON_TRANSLATION)
+    )
+    return re.sub(r"[^a-z0-9*]+", "", nfkc)
+
+

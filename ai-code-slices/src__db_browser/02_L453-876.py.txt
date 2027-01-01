@@ -1,0 +1,424 @@
+def parse_column_filter_clause(
+    column: str,
+    expr: str,
+    *,
+    col_type: str = "",
+) -> tuple[str, tuple[Any, ...]]:
+    """Convert one validated ``(column, expr)`` pair into a parameterized SQL predicate."""
+    quoted = _quote_ident(column)
+    clean = str(expr or "").strip()
+    lowered = clean.casefold()
+
+    if lowered in {"null", "=null"}:
+        return f"{quoted} IS NULL", ()
+    if lowered in {"!null", "!=null"}:
+        return f"{quoted} IS NOT NULL", ()
+
+    for op in (">=", "<=", ">", "<"):
+        if clean.startswith(op):
+            rhs = clean[len(op) :].strip()
+            number = _parse_number(rhs)
+            if number is None:
+                raise DbBrowserQueryError(
+                    f"Operator '{op}' on column {column!r} requires a numeric value, got {rhs!r}."
+                )
+            return f"{quoted} {op} ?", (number,)
+
+    if clean.startswith("!="):
+        rhs = clean[2:].strip()
+        if rhs.casefold() == "null":
+            return f"{quoted} IS NOT NULL", ()
+        if _is_int_affinity(col_type):
+            as_int = _parse_int_strict(rhs)
+            if as_int is not None:
+                return f"{quoted} != ?", (as_int,)
+        return f"CAST({quoted} AS TEXT) != ?", (rhs,)
+
+    if clean.startswith("="):
+        rhs = clean[1:].strip()
+        if rhs.casefold() == "null":
+            return f"{quoted} IS NULL", ()
+        if _is_int_affinity(col_type):
+            as_int = _parse_int_strict(rhs)
+            if as_int is not None:
+                return f"{quoted} = ?", (as_int,)
+        if _is_real_affinity(col_type):
+            as_num = _parse_number(rhs)
+            if as_num is not None:
+                return f"{quoted} = ?", (float(as_num),)
+        return f"CAST({quoted} AS TEXT) = ?", (rhs,)
+
+    pattern = f"%{_escape_like(clean)}%"
+    return f"CAST({quoted} AS TEXT) LIKE ? ESCAPE '!'", (pattern,)
+
+
+def _normalize_column_filters(
+    column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None,
+    col_schemas: tuple[TableColumnSchema, ...],
+) -> tuple[tuple[str, str, str], ...]:
+    if not column_filters:
+        return ()
+    col_map = {col.name.casefold(): col for col in col_schemas}
+    if isinstance(column_filters, str):
+        pairs = parse_column_filter_text(column_filters, [c.name for c in col_schemas])
+    elif isinstance(column_filters, Mapping):
+        pairs = tuple((str(k), str(v)) for k, v in column_filters.items() if str(v).strip() != "")
+    else:
+        pairs = tuple((str(k), str(v)) for k, v in column_filters)
+
+    resolved: list[tuple[str, str, str]] = []
+    for raw_col, raw_expr in pairs:
+        schema = col_map.get(str(raw_col).strip().casefold())
+        if schema is None:
+            raise DbBrowserQueryError(f"Unknown column in filter: {raw_col!r}")
+        if _is_blob_type(schema.col_type):
+            raise DbBrowserQueryError(f"Cannot filter on BLOB column: {schema.name!r}")
+        resolved.append((schema.name, str(raw_expr), schema.col_type))
+    return tuple(resolved)
+
+
+def _exact_value_predicate(
+    column: TableColumnSchema, value: str | None
+) -> tuple[str, tuple[Any, ...]]:
+    quoted = _quote_ident(column.name)
+    if value is None:
+        return f"{quoted} IS NULL", ()
+    number = _parse_int_strict(value) if value == value.strip() else None
+    if number is not None and -(1 << 63) <= number < (1 << 63):
+        if not column.col_type.strip():
+            return f"{quoted} = ? OR {quoted} = ?", (number, value)
+        if _is_int_affinity(column.col_type):
+            return f"{quoted} = ?", (number,)
+    return f"CAST({quoted} AS TEXT) = ? COLLATE BINARY", (value,)
+
+
+def _build_table_where(
+    col_schemas: tuple[TableColumnSchema, ...],
+    *,
+    search: str = "",
+    column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    clean_search = str(search or "").strip()
+    if clean_search:
+        searchable = [col for col in col_schemas if not _is_blob_type(col.col_type)]
+        if searchable:
+            pattern = f"%{_escape_like(clean_search)}%"
+            or_parts: list[str] = []
+            for col in searchable:
+                or_parts.append(f"CAST({_quote_ident(col.name)} AS TEXT) LIKE ? ESCAPE '!'")
+                params.append(pattern)
+            clauses.append("(" + " OR ".join(or_parts) + ")")
+
+    if exact_column_filter is not None:
+        name, value = exact_column_filter
+        column = next((col for col in col_schemas if col.name == name), None)
+        if column is None or _is_blob_type(column.col_type):
+            raise DbBrowserQueryError(f"Invalid exact filter column: {name!r}")
+        predicate, bindings = _exact_value_predicate(column, value)
+        clauses.append(f"({predicate})")
+        params.extend(bindings)
+    else:
+        for name, expr, kind in _normalize_column_filters(column_filters, col_schemas):
+            sql_part, part_params = parse_column_filter_clause(name, expr, col_type=kind)
+            clauses.append(f"({sql_part})")
+            params.extend(part_params)
+
+    if not clauses:
+        return "", params
+    return " WHERE " + " AND ".join(clauses), params
+
+
+def _build_order_by(
+    conn: sqlite3.Connection,
+    table_name: str,
+    col_schemas: tuple[TableColumnSchema, ...],
+    sort_column: str | None,
+    sort_desc: bool,
+) -> str:
+    if not sort_column:
+        keys = sorted((col for col in col_schemas if col.pk > 0), key=lambda col: col.pk)
+        if keys:
+            return " ORDER BY " + ", ".join(f"{_quote_ident(col.name)} ASC" for col in keys)
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+        ).fetchone()
+        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0] or "", re.IGNORECASE):
+            names = {col.name.casefold() for col in col_schemas}
+            for alias in ("_rowid_", "rowid", "oid"):
+                if alias not in names:
+                    return f" ORDER BY {_quote_ident(alias)} ASC"
+        return ""
+    col_map = {col.name.casefold(): col for col in col_schemas}
+    schema = col_map.get(str(sort_column).strip().casefold())
+    if schema is None:
+        raise DbBrowserQueryError(f"Unknown sort column: {sort_column!r}")
+    if _is_blob_type(schema.col_type):
+        raise DbBrowserQueryError(f"Cannot sort by BLOB column: {schema.name!r}")
+    direction = "DESC" if sort_desc else "ASC"
+    return f" ORDER BY {_quote_ident(schema.name)} {direction}"
+
+
+def inspect_database_overview(
+    db_path: Path | str,
+    *,
+    cancel_event: Event | None = None,
+) -> DbOverview:
+    """List ordinary user tables with exact row and column counts."""
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, validated):
+        size_bytes = validated.stat().st_size
+        table_names = _list_ordinary_tables(conn)
+        summaries: list[TableSummary] = []
+        total_rows = 0
+        empty_tables = 0
+        for name in table_names:
+            _check_cancel(cancel_event)
+            cols = _table_columns_info(conn, name)
+            row = conn.execute(f"SELECT COUNT(*) FROM {_quote_ident(name)}").fetchone()
+            row_count = int(row[0]) if row else 0
+            total_rows += row_count
+            if row_count == 0:
+                empty_tables += 1
+            summaries.append(
+                TableSummary(name=name, row_count=row_count, column_count=len(cols))
+            )
+        return DbOverview(
+            db_path=validated,
+            size_bytes=size_bytes,
+            table_count=len(summaries),
+            total_rows=total_rows,
+            empty_tables=empty_tables,
+            tables=tuple(summaries),
+        )
+
+
+def get_table_schema(
+    db_path: Path | str,
+    table_name: str,
+    *,
+    cancel_event: Event | None = None,
+) -> TableSchemaInfo:
+    """Inspect columns, indexes, and ``CREATE TABLE`` SQL for one validated table."""
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        resolved = _resolve_table_name(conn, table_name)
+        columns = _table_columns_info(conn, resolved)
+        idx_rows = conn.execute(f"PRAGMA index_list({_quote_ident(resolved)})").fetchall()
+        indexes = tuple(str(row[1]) for row in idx_rows if len(row) > 1 and row[1])
+        sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (resolved,),
+        ).fetchone()
+        create_sql = str(sql_row[0] or "") if sql_row else ""
+        return TableSchemaInfo(
+            table_name=resolved,
+            columns=columns,
+            indexes=indexes,
+            create_sql=create_sql,
+        )
+
+
+def query_table_page(
+    db_path: Path | str,
+    table_name: str,
+    *,
+    page: int = 0,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    search: str = "",
+    column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
+    sort_column: str | None = None,
+    sort_desc: bool = False,
+    hide_empty_cols: bool = False,
+    cancel_event: Event | None = None,
+) -> TablePageResult:
+    """Query one bounded, filtered, sorted page from a validated SQLite table."""
+    clamped_size = max(1, min(1000, int(page_size)))
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        resolved = _resolve_table_name(conn, table_name)
+        col_schemas = _table_columns_info(conn, resolved)
+        columns = tuple(col.name for col in col_schemas)
+        where_sql, params = _build_table_where(
+            col_schemas, search=search, column_filters=column_filters,
+            exact_column_filter=exact_column_filter,
+        )
+        order_sql = _build_order_by(conn, resolved, col_schemas, sort_column, sort_desc)
+
+        count_row = conn.execute(
+            f"SELECT COUNT(*) FROM {_quote_ident(resolved)}{where_sql}",
+            tuple(params),
+        ).fetchone()
+        total_rows = int(count_row[0]) if count_row else 0
+
+        if total_rows == 0:
+            return TablePageResult(
+                table_name=resolved,
+                columns=columns,
+                visible_columns=columns,
+                visible_indices=tuple(range(len(columns))),
+                rows=(),
+                full_rows=(),
+                page=0,
+                page_size=clamped_size,
+                total_rows=0,
+                page_count=0,
+                hidden_empty_columns=0,
+            )
+
+        page_count = (total_rows + clamped_size - 1) // clamped_size
+        clamped_page = max(0, min(int(page), page_count - 1))
+        offset = clamped_page * clamped_size
+
+        select_cols = ", ".join(_quote_ident(col) for col in columns)
+        raw_rows = conn.execute(
+            f"SELECT {select_cols} FROM {_quote_ident(resolved)}"
+            f"{where_sql}{order_sql} LIMIT ? OFFSET ?",
+            (*params, clamped_size, offset),
+        ).fetchall()
+
+        full_rows = tuple(
+            tuple(_format_cell_full(cell) for cell in row) for row in raw_rows
+        )
+        preview_full = tuple(
+            tuple(_format_cell_preview(cell) for cell in row) for row in full_rows
+        )
+
+        if hide_empty_cols and columns and full_rows:
+            kept = [
+                idx
+                for idx in range(len(columns))
+                if any(row[idx] not in ("", "0") for row in full_rows)
+            ]
+            if not kept:
+                kept = [0]
+            visible_indices = tuple(kept)
+            visible_columns = tuple(columns[idx] for idx in visible_indices)
+            hidden_empty = len(columns) - len(visible_indices)
+            visible_rows = tuple(
+                tuple(row[idx] for idx in visible_indices) for row in preview_full
+            )
+        else:
+            visible_indices = tuple(range(len(columns)))
+            visible_columns = columns
+            hidden_empty = 0
+            visible_rows = preview_full
+
+        return TablePageResult(
+            table_name=resolved,
+            columns=columns,
+            visible_columns=visible_columns,
+            visible_indices=visible_indices,
+            rows=visible_rows,
+            full_rows=full_rows,
+            page=clamped_page,
+            page_size=clamped_size,
+            total_rows=total_rows,
+            page_count=page_count,
+            hidden_empty_columns=hidden_empty,
+        )
+
+
+def export_table_query_to_csv(
+    db_path: Path | str,
+    table_name: str,
+    destination: Path | str,
+    *,
+    search: str = "",
+    column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
+    sort_column: str | None = None,
+    sort_desc: bool = False,
+    columns: Sequence[str] | None = None,
+    overwrite: bool = False,
+    max_rows: int = MAX_CSV_EXPORT_ROWS,
+    cancel_event: Event | None = None,
+) -> int:
+    """Stream all matching rows across pages into an atomic, formula-hardened UTF-8 BOM CSV."""
+    dest = validate_export_destination(destination, overwrite=overwrite, label="Export destination")
+    row_limit = max(1, min(MAX_CSV_EXPORT_ROWS, int(max_rows)))
+
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        resolved = _resolve_table_name(conn, table_name)
+        col_schemas = _table_columns_info(conn, resolved)
+        col_lookup = {col.name.casefold(): col.name for col in col_schemas}
+
+        if columns is not None:
+            selected_cols: list[str] = []
+            for requested in columns:
+                canonical = col_lookup.get(str(requested).strip().casefold())
+                if canonical is None:
+                    raise DbBrowserQueryError(f"Unknown export column: {requested!r}")
+                selected_cols.append(canonical)
+            if not selected_cols:
+                raise DbBrowserQueryError("At least one column is required for CSV export.")
+            export_cols = tuple(selected_cols)
+        else:
+            export_cols = tuple(col.name for col in col_schemas)
+
+        where_sql, params = _build_table_where(
+            col_schemas, search=search, column_filters=column_filters,
+            exact_column_filter=exact_column_filter,
+        )
+        order_sql = _build_order_by(conn, resolved, col_schemas, sort_column, sort_desc)
+        select_sql = ", ".join(_quote_ident(col) for col in export_cols)
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if _is_redirect(dest.parent):
+            raise ValueError(f"Refusing symlink or reparse point directory: {dest.parent}")
+
+        cursor = conn.execute(
+            f"SELECT {select_sql} FROM {_quote_ident(resolved)}"
+            f"{where_sql}{order_sql} LIMIT ?",
+            (*params, row_limit),
+        )
+        written = 0
+        with staged_path(dest) as tmp:
+            with tmp.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle, lineterminator="\n")
+                writer.writerow([spreadsheet_safe_cell(col) for col in export_cols])
+                while True:
+                    _check_cancel(cancel_event)
+                    batch = cursor.fetchmany(1_000)
+                    if not batch:
+                        break
+                    for row in batch:
+                        writer.writerow([_csv_safe_cell(cell) for cell in row])
+                        written += 1
+                handle.flush()
+                os.fsync(handle.fileno())
+            commit_staged_export_file(tmp, dest, overwrite=overwrite)
+        return written
+
+
+def export_rows_to_csv(
+    destination: Path | str,
+    columns: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    *,
+    overwrite: bool = False,
+) -> int:
+    """Write bounded tabular rows (such as SQL Console output) atomically with CSV formula safety."""
+    dest = validate_export_destination(destination, overwrite=overwrite, label="Export destination")
+    export_cols = tuple(str(col) for col in columns)
+    if not export_cols:
+        raise DbBrowserQueryError("No columns to export.")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _is_redirect(dest.parent):
+        raise ValueError(f"Refusing symlink or reparse point directory: {dest.parent}")
+
+    written = 0
+    with staged_path(dest) as tmp:
+        with tmp.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow([spreadsheet_safe_cell(col) for col in export_cols])
+            for row in rows:
+                writer.writerow([_csv_safe_cell(cell, numeric_text=True) for cell in row])
+                written += 1
+            handle.flush()
+            os.fsync(handle.fileno())
+        commit_staged_export_file(tmp, dest, overwrite=overwrite)
+    return written
+
+

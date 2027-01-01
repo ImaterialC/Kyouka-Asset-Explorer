@@ -1,0 +1,469 @@
+    def _get_selected_manifests(self) -> list[Any]:
+        indices = self._manifests_tab_ui.get_selected_indices()
+        return [
+            self._loaded_manifests[i]
+            for i in indices
+            if i < len(self._loaded_manifests)
+        ]
+
+    def _review_is_current(self, source_version: int | None) -> bool:
+        effective = self._effective_truth_version()
+        if source_version is None or effective is None or source_version == effective:
+            return True
+        messagebox.showwarning(
+            "TruthVersion Changed",
+            f"These results are from TruthVersion {source_version}. Refresh them before selecting targets.",
+        )
+        return False
+
+    def _inspect_selected_manifest(self) -> None:
+        selected = self._get_selected_manifests()
+        if not selected:
+            messagebox.showinfo("Select a Manifest", "Select a manifest from the table first.")
+            return
+        manifest = selected[0]
+        source_version = self._manifest_source_version([manifest])
+        if not self._review_is_current(source_version):
+            return
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> tuple[int, list[Any]]:
+            cb.on_stage(f"Reading {manifest.name}...")
+            dm = self._get_dataminer(cb, cancel, reviewed_version=source_version)
+            ms = dm.get_manifests(
+                f"^{re.escape(manifest.name)}$",
+                base_dir=self.settings.resolve_output_dir(),
+            )
+            if not ms:
+                return dm.version, []
+            return dm.version, ms[0].get_files("")
+
+        def _done(result: tuple[int, list[Any]]) -> None:
+            resolved_version, files = result
+            inspect_version = source_version if source_version is not None else resolved_version
+            self.stage_var.set(f"Contents of {manifest.name}: {len(files)} files.")
+
+            def _select_target(
+                manifest_name: str, file_name: str, raw_path_text: str
+            ) -> bool:
+                if not self._review_is_current(inspect_version):
+                    return False
+                return self._apply_exact_download_target(
+                    manifest_name,
+                    file_name,
+                    raw_cdn_path=raw_path_text,
+                    source="Inspect Manifest",
+                    source_version=inspect_version,
+                )
+
+            ManifestInspectDialog(
+                self.root,
+                manifest_name=manifest.name,
+                files=files,
+                base_dir=getattr(manifest, "_base_dir", None),
+                format_bytes=_format_bytes,
+                on_select_target=_select_target,
+                on_install_tooltips=self._install_control_tooltips,
+                colors=COLORS,
+            )
+
+        self._run_in_background(_task, on_done=_done)
+
+    def _apply_exact_download_target(
+        self,
+        manifest_name: str,
+        target_name: str,
+        *,
+        raw_cdn_path: str | None = None,
+        source: str = "manifest inspection",
+        source_version: int | None = None,
+    ) -> bool:
+        """Prepare one concrete CDN entry as exact filters without starting a download."""
+        if getattr(self, "_busy", False):
+            return False
+        try:
+            filters = build_exact_target_filters(
+                manifest_name, target_name, raw_cdn_path=raw_cdn_path
+            )
+        except ValueError as exc:
+            messagebox.showwarning("Unsupported Download Target", str(exc))
+            return False
+        if filters.cdn_path_filter == "*":
+            messagebox.showwarning(
+                "Original CDN Path Required",
+                "The original CDN path could not be verified. Select the entry again from Inspect Manifest.",
+            )
+            return False
+
+        with self._suppressing_filter_traces():
+            self._set_cdn_path_filter_value(filters.cdn_path_filter)
+            self.manifest_filter_var.set(filters.manifest_filter)
+            self.bundle_filter_var.set(filters.assetbundle_filter)
+            self.file_filter_var.set(filters.file_filter)
+            self.literal_search_var.set(False)
+            self._exact_target_requires_all_content = filters.requires_all_bundle_content
+
+        self._last_preview = None
+        self._last_preview_key = None
+        if hasattr(self, "_set_legacy_delta_scope_badge"):
+            self._set_legacy_delta_scope_badge("all")
+        self._active_capability_override = None
+        self._clear_preset_selection()
+
+        if filters.requires_all_bundle_content:
+            detail = (
+                "All supported bundle content is enabled for this run only; "
+                "the saved content profile is unchanged."
+            )
+        elif target_name.casefold().endswith(".awb"):
+            detail = "Exact audio target; its original CDN root is preserved."
+        elif target_name.casefold().endswith(".acb"):
+            detail = "Exact audio container target; its original CDN root is preserved."
+        else:
+            detail = "Exact video target; its original CDN root is preserved."
+        self.preset_desc_var.set(
+            f"[Exact target · {source}] {manifest_name} → {target_name} · "
+            f"CDN {filters.cdn_path_filter}. {detail}"
+        )
+        self._show_download_targets_tab()
+        self._dispatch_download_event(
+            DownloadTabEvent(
+                "exact_target_applied",
+                label=target_name,
+                detail=self.preset_desc_var.get(),
+            ),
+            source_version=source_version,
+        )
+        self.stage_var.set(
+            f"Exact target prepared: {target_name} ({filters.cdn_path_filter}). Run Preview Targets before downloading."
+        )
+        self._append_log(
+            "info",
+            f"Prepared exact target from {source}: {manifest_name} → {target_name}; "
+            f"CDN root {filters.cdn_path_filter}. No download was started.",
+        )
+        return True
+
+    def _send_manifest_to_download_tab(self) -> None:
+        if getattr(self, "_busy", False):
+            return
+        selected = self._get_selected_manifests()
+        if not selected:
+            messagebox.showinfo("Select a Manifest", "Select at least one manifest first.")
+            return
+        source_version = self._manifest_source_version(selected)
+        if not self._review_is_current(source_version):
+            return
+        try:
+            cdn_path_filter = manifest_cdn_path_filter(selected)
+        except ValueError as exc:
+            messagebox.showwarning("Unsupported Manifest Selection", str(exc))
+            return
+
+        pattern = "|".join(f"^{re.escape(m.name)}$" for m in selected)
+        with self._suppressing_filter_traces():
+            self._exact_target_requires_all_content = False
+            self.literal_search_var.set(False)
+            self._set_cdn_path_filter_value(cdn_path_filter)
+            self.manifest_filter_var.set(pattern)
+            self.bundle_filter_var.set("")
+            self.file_filter_var.set("")
+        self._last_preview = None
+        self._last_preview_key = None
+        if hasattr(self, "_set_legacy_delta_scope_badge"):
+            self._set_legacy_delta_scope_badge("all")
+        self._active_capability_override = None
+        self._clear_preset_selection()
+        self.preset_desc_var.set(
+            f"[Manual CDN manifest] {len(selected)} selected · CDN roots {cdn_path_filter}. "
+            "Review the actual targets in Preview."
+        )
+        self._show_download_targets_tab()
+        self._dispatch_download_event(
+            DownloadTabEvent(
+                "manifest_sent",
+                label=f"{len(selected)} selected manifest(s)",
+                detail=self.preset_desc_var.get(),
+            ),
+            source_version=source_version,
+        )
+        self._append_log(
+            "info",
+            f"Manifest filter sent to Download tab: {pattern}; CDN roots: {cdn_path_filter}",
+        )
+
+    def _download_selected_manifests(self) -> None:
+        with self._guard_version():
+            self._download_selected_manifests_guarded()
+
+    def _download_selected_manifests_guarded(self) -> None:
+        selected = self._get_selected_manifests()
+        if not selected:
+            messagebox.showinfo("Select a Manifest", "Select at least one manifest first.")
+            return
+        source_version = self._manifest_source_version(selected)
+        if not self._review_is_current(source_version):
+            return
+        pattern = "|".join(f"^{m.name}$" for m in selected)
+        names = ", ".join(m.name for m in selected[:5])
+        if len(selected) > 5:
+            names += f" (+{len(selected) - 5} more)"
+        if not messagebox.askyesno(
+            "Confirm Download",
+            f"Download the full contents of {len(selected)} selected manifests?\n({names})",
+        ):
+            return
+        run_settings = replace(self.settings)
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> DatamineSummary:
+            dm = self._get_dataminer(cb, cancel, reviewed_version=source_version)
+            return dm.datamine(
+                manifest_filter=pattern,
+                assetbundle_filter="",
+                file_filter="",
+                literal=False,
+                settings=run_settings,
+                callbacks=cb,
+                cancel_event=cancel,
+            )
+
+        self._run_in_background(_task, on_done=self._on_pipeline_finished, show_log=True, pipeline_mode=True)
+
+    # ------------------------------------------------------------------
+    # Actions: Local Offline Converter
+    # ------------------------------------------------------------------
+    def _dispatch_local_convert(self, request: LocalConvertRequest) -> None:
+        conv_settings = replace(
+            self.settings,
+            enable_convert=True,
+            download_mode=(
+                DownloadMode.REDOWNLOAD.value
+                if request.overwrite
+                else DownloadMode.SKIP.value
+            ),
+            convert_images=request.convert_images,
+            convert_storydata=request.convert_storydata,
+            convert_text=request.convert_text,
+            convert_spine=request.convert_spine,
+            convert_audio=request.convert_audio,
+            convert_video=request.convert_video,
+        )
+        targets = list(request.paths)
+        flt = request.file_filter
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> DatamineSummary:
+            return Dataminer.convert_local_files(
+                targets,
+                file_filter=flt,
+                literal=False,
+                settings=conv_settings,
+                callbacks=cb,
+                cancel_event=cancel,
+            )
+
+        self._run_in_background(_task, on_done=self._on_pipeline_finished, show_log=True, pipeline_mode=True)
+
+    # ------------------------------------------------------------------
+    # Actions: Existing bundle names
+    # ------------------------------------------------------------------
+    def _invalidate_bundle_rename_preview(self) -> None:
+        self._bundle_rename_plan = None
+        self._bundle_rename_inventory_root = None
+        self._bundle_rename_preview = None
+
+    def _open_bundle_renamer_dialog(self) -> None:
+        if getattr(self, "_closing", False) or getattr(self, "_busy", False):
+            return
+        dialog = self._bundle_renamer_dialog
+        if dialog is not None and not dialog.is_disposed:
+            dialog.win.deiconify()
+            dialog.win.lift()
+            dialog.win.focus_set()
+            return
+
+        def closed() -> None:
+            self._bundle_renamer_dialog = None
+            self._bundle_rename_generation += 1
+            self._invalidate_bundle_rename_preview()
+            if self._bundle_rename_active_job and not getattr(self, "_closing", False):
+                notice = "Bundle rename dialog closed; background task continues — click Cancel to stop."
+                self._append_log("info", f"[INFO] {notice}")
+                self.stage_var.set(notice)
+
+        # Keep linked path components visible to the backend's checked_root.
+        try:
+            output = Path(self.settings.output_dir.strip() or ".").expanduser()
+            root_dir = str(output if output.is_absolute() else APP_ROOT / output)
+        except (OSError, RuntimeError, ValueError):
+            root_dir = ""
+        self._bundle_renamer_dialog = BundleRenamerDialog(
+            self.root, root_dir=root_dir,
+            on_rename=self._run_bundle_rename_job, on_revert=self._run_bundle_rename_job,
+            on_cancel=self._request_cancel, on_invalidate=self._invalidate_bundle_rename_preview,
+            on_closed=closed,
+        )
+
+    def _run_bundle_rename_job(
+        self, request: BundleRenameDialogRequest | BundleRevertDialogRequest
+    ) -> None:
+        dlg = self._bundle_renamer_dialog
+        if (getattr(self, "_closing", False) or getattr(self, "_busy", False)
+                or dlg is None or dlg.is_disposed or self._bundle_rename_active_job):
+            return
+        undo = isinstance(request, BundleRevertDialogRequest)
+        action = "revert" if undo else "rename"
+        mode = dlg.current_mode() if undo else request.mode
+        label = f"Bundle {action}" if request.apply else f"Bundle {action} preview"
+        cached_plan = self._bundle_rename_plan if request.apply else None
+        inventory_root = self._bundle_rename_inventory_root
+        if request.apply and (
+            cached_plan is None or self._bundle_rename_preview != replace(request, apply=False)
+        ):
+            self._invalidate_bundle_rename_preview()
+            dlg.set_error("Preview this operation again before applying.")
+            return
+        self._invalidate_bundle_rename_preview()
+        self._bundle_rename_generation += 1
+        generation = self._bundle_rename_generation
+        settings = self.settings
+
+        def active() -> bool:
+            return (
+                not getattr(self, "_closing", False) and self._bundle_renamer_dialog is dlg
+                and not dlg.is_disposed and generation == self._bundle_rename_generation
+            )
+
+        def worker(_cb: DatamineCallbacks, cancel: threading.Event) -> _BundleRenameOutcome:
+            from .bundle_renamer import (
+                BundleRenameCancelled,
+                apply_bundle_renames,
+                plan_bundle_renames,
+                plan_bundle_revert,
+                preview_report,
+                revert_bundle_renames,
+            )
+
+            root = request.root_dir
+            try:
+                if not request.apply:
+                    plan = (
+                        plan_bundle_revert(root, cancel_event=cancel) if undo
+                        else plan_bundle_renames(root, mode=mode, cancel_event=cancel)
+                    )
+                    try:
+                        output = settings.resolve_output_dir()
+                    except (OSError, RuntimeError, ValueError):
+                        inventory = None
+                    else:
+                        inventory = _resolve_bundle_inventory_root(plan.root, output)
+                    return _BundleRenameOutcome("ok", plan, preview_report(plan), inventory)
+                if undo:
+                    # Unlike normalize, the revert API accepts only a batch ID. Recheck
+                    # that a previously skipped file hasn't become a new move.
+                    batch_id = cached_plan.batch_id
+                    if plan_bundle_revert(root, batch_id=batch_id, cancel_event=cancel) != cached_plan:
+                        raise ValueError("Revert preview changed. Preview the batch again.")
+                    report = revert_bundle_renames(
+                        cached_plan.root, batch_id=batch_id, inventory_root=inventory_root, cancel_event=cancel
+                    )
+                else:
+                    report = apply_bundle_renames(
+                        root, mode=mode, plan=cached_plan, inventory_root=inventory_root, cancel_event=cancel
+                    )
+                return _BundleRenameOutcome(report.outcome, None, report)
+            except BundleRenameCancelled:
+                return _BundleRenameOutcome("cancelled", None, None)
+
+        def done(outcome: _BundleRenameOutcome) -> None:
+            self._bundle_rename_active_job = False
+            report = outcome.report
+            counts = report.counts if report else {}
+            summary = f"{label} — {outcome.status}"
+            if counts:
+                summary += " · " + ", ".join(f"{count:,} {key}" for key, count in counts.items())
+            elif report:
+                summary += " · 0 files"
+            if report and report.batch_id:
+                summary += f" · Batch {report.batch_id}"
+            level = "info" if outcome.status == "ok" else "warn"
+            self.stage_var.set(summary)
+            self._append_log(level, f"[{level.upper()}] {summary}")
+            diagnostics = []
+            if report:
+                if report.error:
+                    diagnostics.append(report.error)
+                    self._append_log("error", f"[ERROR] {report.error}")
+                for warning in report.warnings:
+                    diagnostics.append(warning)
+                    self._append_log("warn", f"[WARN] {warning}")
+            if not active():
+                return
+            rows = _format_bundle_rename_rows(report) if report else []
+            total = len(report.items) if report else 0
+            if outcome.status == "cancelled":
+                dlg.set_cancelled(summary=summary, rows=rows, diagnostics=diagnostics, total_count=total)
+            elif request.apply:
+                dlg.set_execution_result(
+                    summary=summary, rows=rows, diagnostics=diagnostics, total_count=total,
+                    status="Partial. See Log." if outcome.status == "partial" else "Finished",
+                )
+            else:
+                actionable = counts.get(action, 0)
+                skipped = sum(counts.values()) - actionable - counts.get("already_canonical", 0)
+                if actionable:
+                    self._bundle_rename_plan = outcome.plan
+                    self._bundle_rename_inventory_root = outcome.inventory_root
+                    self._bundle_rename_preview = request
+                dlg.set_preview_result(
+                    action=action, root_dir=request.root_dir, mode=mode, actionable_count=actionable,
+                    skipped_count=skipped, summary=summary, rows=rows, batch_id=report.batch_id,
+                    diagnostics=diagnostics, total_count=total,
+                )
+
+        def error(exc: Exception) -> None:
+            self._bundle_rename_active_job = False
+            # The shared dispatcher already logged the exception, even for a closed dialog.
+            self.stage_var.set(f"{label} failed.")
+            if active():
+                self._invalidate_bundle_rename_preview()
+                dlg.set_error(str(exc))
+                messagebox.showerror("Error", str(exc), parent=dlg.win or self.root)
+
+        self._bundle_rename_active_job = True
+        dlg.set_running(f"{label} in progress...")
+        self.stage_var.set(f"{label} in progress...")
+        self._run_in_background(worker, on_done=done, on_error=error, show_log=False, pipeline_mode=False)
+
+    # ------------------------------------------------------------------
+    # Actions: Atlas
+    # ------------------------------------------------------------------
+    def _dispatch_atlas_inspect(self, request: AtlasInspectRequest) -> None:
+        def inspect(cancel: threading.Event) -> Any:
+            from .atlas_utility import load_atlas
+
+            return load_atlas(request.metadata_path, page=request.page_override, cancel=cancel)
+
+        self._run_atlas_job("inspect", inspect)
+
+    def _dispatch_atlas_operation(self, request: AtlasOperationRequest) -> None:
+        def run(cancel: threading.Event) -> Any:
+            from .atlas_utility import compare_atlas, rebuild_atlas, slice_atlas
+
+            if request.operation == "slice" and request.output_dir:
+                return slice_atlas(
+                    request.metadata_path, request.output_dir, page=request.page_override,
+                    restore_canvas=request.restore_canvas, cancel=cancel,
+                )
+            if request.operation == "compare" and request.target_path:
+                return compare_atlas(
+                    request.metadata_path, request.target_path, page=request.page_override,
+                    target_page=request.target_page_override, cancel=cancel,
+                )
+            if request.operation == "rebuild" and request.sprites_dir and request.output_dir:
+                return rebuild_atlas(
+                    request.metadata_path, request.sprites_dir, request.output_dir,
+                    page=request.page_override, cancel=cancel,
+                )
+            raise ValueError("Invalid or incomplete atlas operation.")
+
+        self._run_atlas_job(request.operation, run)
+

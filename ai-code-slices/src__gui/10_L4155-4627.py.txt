@@ -1,0 +1,473 @@
+    def _copy_mimi_db_handoff(self) -> None:
+        """Compute read-only Master DB handoff JSON and copy it to the clipboard for Mimi."""
+        if getattr(self, "_closing", False) or not self._require_master_db():
+            return
+        active_db = self._resolve_db_browser_path()
+        run_settings = replace(self.settings)
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> _UnitExportOutcome:
+            import hashlib
+
+            cb.on_stage("Collecting read-only Master DB handoff metadata for Mimi...")
+            if cancel.is_set():
+                return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+            try:
+                resolved_db = active_db.expanduser().resolve()
+                if not resolved_db.is_file():
+                    raise FileNotFoundError(f"Master DB file not found: {resolved_db}")
+                size_bytes = resolved_db.stat().st_size
+                provider = str(
+                    getattr(run_settings, "master_db_source", MASTER_DB_SOURCE_OFFICIAL_CDB)
+                    or MASTER_DB_SOURCE_OFFICIAL_CDB
+                )
+                try:
+                    snapshot = DatabaseUpdater.for_settings(
+                        run_settings, db_path=resolved_db
+                    )._snapshot_local_db_state()
+                except Exception:  # noqa: BLE001
+                    snapshot = {}
+                if cancel.is_set():
+                    return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+
+                sha256_hex = snapshot.get("sha256")
+                if not sha256_hex:
+                    digest = hashlib.sha256()
+                    with resolved_db.open("rb") as handle:
+                        while True:
+                            if cancel.is_set():
+                                return _UnitExportOutcome("cancelled", "mimi_handoff", None)
+                            chunk = handle.read(65_536)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                    sha256_hex = digest.hexdigest()
+
+                payload = {
+                    "schema_version": 1,
+                    "handoff_kind": "kyouka_master_db_handoff",
+                    "application_version": __version__,
+                    "provider": provider,
+                    "db_path": str(resolved_db),
+                    "size_bytes": size_bytes,
+                    "truth_version": snapshot.get("truth_version"),
+                    "sha256": sha256_hex,
+                    "adapter_schema_version": snapshot.get("adapter_schema_version"),
+                    "adapter_contract_sha256": snapshot.get("adapter_contract_sha256"),
+                    "table_count": snapshot.get("table_count"),
+                    "rsa_signature_status": snapshot.get("rsa_signature_status"),
+                    "aes_gcm_status": snapshot.get("aes_gcm_status"),
+                    "cli_update_command": [
+                        "python",
+                        "priconne_asset_extractor.py",
+                        "--update-master-db",
+                        "--json",
+                    ],
+                    "cli_unit_export_command_template": [
+                        "python",
+                        "priconne_asset_extractor.py",
+                        "--export-unit-jsonl",
+                        "<UNIT_ID>",
+                        "--output",
+                        "<OUTPUT_JSONL>",
+                        "--json",
+                    ],
+                }
+                encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+                return _UnitExportOutcome("ok", "mimi_handoff", encoded, str(resolved_db))
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                return _UnitExportOutcome("error", "mimi_handoff", str(exc))
+
+        self._run_in_background(
+            _task,
+            on_done=self._on_unit_export_done,
+            show_log=False,
+            pipeline_mode=False,
+        )
+
+    def _on_unit_export_done(self, outcome: _UnitExportOutcome) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if outcome.status == "cancelled":
+            label = (
+                "Unit JSONL export cancelled."
+                if outcome.kind == "unit_jsonl"
+                else "Master DB handoff copy cancelled."
+            )
+            self.stage_var.set(label)
+            self._append_log("info", label)
+            return
+        if outcome.status == "error":
+            message = str(outcome.value or "Operation failed.")
+            self.stage_var.set(f"Export error: {message[:72]}")
+            self._append_log("warn", f"M-02 {outcome.kind} error: {message}")
+            title = (
+                "Unit Corpus Export Failed"
+                if outcome.kind == "unit_jsonl"
+                else "Master DB Handoff Failed"
+            )
+            messagebox.showwarning(title, message, parent=self.root)
+            return
+
+        if outcome.kind == "unit_jsonl":
+            report = outcome.value
+            tables_note = (
+                f" across {len(report.tables_matched)} table(s)"
+                if report.tables_matched
+                else ""
+            )
+            self.stage_var.set(
+                f"Exported {report.entry_count:,} JSONL entries for Unit {report.unit_id}."
+            )
+            self._append_log(
+                "success",
+                f"Exported {report.entry_count:,} JSONL entries for Unit {report.unit_id}"
+                f"{tables_note} to {report.output_path}",
+            )
+            detail_lines = [
+                f"Unit ID: {report.unit_id}"
+                + (f" ({report.unit_name})" if report.unit_name else ""),
+                f"Entries written: {report.entry_count:,}",
+                f"Output: {report.output_path}",
+            ]
+            if report.warnings:
+                detail_lines.append("")
+                detail_lines.extend(report.warnings)
+            messagebox.showinfo(
+                "Unit Corpus Export Complete",
+                "\n".join(detail_lines),
+                parent=self.root,
+            )
+        elif outcome.kind == "mimi_handoff":
+            payload_json = str(outcome.value or "")
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(payload_json)
+                self.root.update_idletasks()
+            except tk.TclError as exc:
+                self._append_log("warn", f"Failed to copy Mimi handoff JSON to clipboard: {exc}")
+                messagebox.showwarning(
+                    "Clipboard Unavailable",
+                    f"Unable to access the system clipboard: {exc}",
+                    parent=self.root,
+                )
+                return
+            self.stage_var.set("Copied Master DB handoff JSON for Mimi to clipboard.")
+            self._append_log(
+                "info",
+                f"[INFO] Copied read-only Master DB handoff JSON for {outcome.meta} to clipboard.",
+            )
+            messagebox.showinfo(
+                "Master DB Handoff Copied",
+                "Read-only Master DB handoff JSON (path, version, SHA-256, provenance, and CLI commands) "
+                "has been copied to the clipboard.",
+                parent=self.root,
+            )
+
+    def _export_indexed_unity_text(self) -> None:
+        """Export Japanese strings extracted from locally indexed Unity objects."""
+        inventory_path = (
+            self.settings.resolve_output_dir() / ".kyouka_asset_inventory.sqlite3"
+        )
+        if not inventory_path.is_file():
+            messagebox.showinfo(
+                "Unity Text Inventory Not Found",
+                "No local Unity object inventory exists yet. Download or inspect a Unity AssetBundle "
+                "through the content-aware workflow or Master DB CDN search first.",
+            )
+            return
+
+        target = filedialog.asksaveasfilename(
+            title="Export Japanese Text from Indexed Unity Objects",
+            defaultextension=".json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+            initialfile="indexed_unity_japanese_text.json",
+        )
+        if not target:
+            return
+
+        output_path = Path(target)
+        temporary_path = output_path.with_name(output_path.name + ".tmp")
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> int:
+            dm = self._get_dataminer(cb, cancel)
+            inventory = dm.get_asset_inventory(self.settings)
+            count = 0
+            cb.on_stage("Exporting Japanese text from the local Unity object inventory...")
+            try:
+                with temporary_path.open("w", encoding="utf-8") as stream:
+                    stream.write("[\n")
+                    for entry in inventory.iter_japanese_text_entries(batch_size=500):
+                        if cancel.is_set():
+                            raise RuntimeError("Unity text export cancelled.")
+                        if count:
+                            stream.write(",\n")
+                        json.dump(entry, stream, ensure_ascii=False, default=str)
+                        count += 1
+                        if count % 1000 == 0:
+                            cb.on_stage(
+                                f"Writing indexed Unity translation entries: {count:,}..."
+                            )
+                    stream.write("\n]\n")
+                if cancel.is_set():
+                    raise RuntimeError("Unity text export cancelled.")
+                os.replace(temporary_path, output_path)
+                return count
+            except Exception:
+                temporary_path.unlink(missing_ok=True)
+                raise
+
+        def _done(count: int) -> None:
+            if count == 0:
+                self.stage_var.set("No Japanese text was found in the indexed Unity objects.")
+                messagebox.showinfo(
+                    "No Unity Japanese Text Found",
+                    "The local inventory has no extracted Japanese strings. Some custom "
+                    "MonoBehaviour TypeTrees may be unavailable without an external type-tree source.",
+                )
+                return
+            self._append_log(
+                "success",
+                f"Exported {count:,} indexed Unity Japanese text entries to {output_path}",
+            )
+            self.stage_var.set(f"Exported {count:,} indexed Unity text entries.")
+            messagebox.showinfo(
+                "Unity Japanese Text Export Complete",
+                f"Exported {count:,} Unity text entries to:\n{output_path}",
+            )
+
+        def _error(exc: Exception) -> None:
+            temporary_path.unlink(missing_ok=True)
+            if self._cancel_event.is_set():
+                self.stage_var.set("Unity text export cancelled.")
+                return
+            messagebox.showerror("Unity Text Export Failed", str(exc))
+
+        self._run_in_background(_task, on_done=_done, on_error=_error)
+
+    def _on_metadata_record_double_click(self, event: Any = None) -> str | None:
+        """Double-click a metadata row to inspect its DB-backed CDN relationships."""
+        if not self._require_master_db():
+            return "break"
+        if getattr(self, "_busy", False):
+            return "break"
+        if event is not None:
+            row = self.metadata_tree.identify_row(event.y)
+            if not row:
+                return None
+            self.metadata_tree.selection_set(row)
+            self._show_selected_metadata_record()
+        self._start_metadata_asset_search()
+        return "break"
+
+    def _start_metadata_unity_cross_reference(self) -> None:
+        if not self._require_master_db():
+            return
+        """Compare the selected master.db row with indexed Unity text and CDN candidates."""
+        selected = self.metadata_tree.selection()
+        if not selected:
+            messagebox.showinfo(
+                "Select a Metadata Record",
+                "Select one Master DB result first, then cross-check its text against indexed Unity objects.",
+            )
+            return
+        try:
+            result = self._metadata_results[int(selected[0])]
+        except (IndexError, ValueError) as exc:
+            messagebox.showwarning("Cannot Cross-check Metadata", str(exc))
+            return
+
+        entity_label = (
+            str(result.title or "").strip()
+            or str(result.table_name or "Metadata row")
+        )
+        self._set_metadata_detail(
+            f"{entity_label}\n\n"
+            "The cross-check compares complete Japanese strings from this DB result with serialized "
+            "Unity text in the active TruthVersion inventory. CDN filename matches remain candidates. "
+            "Combined evidence is stronger, but is not proof of semantic ownership."
+        )
+
+        def _task(cb: DatamineCallbacks, cancel: threading.Event) -> dict[str, Any]:
+            dm = self._get_dataminer(cb, cancel)
+            return dm.cross_reference_metadata_with_indexed_unity_text(
+                result,
+                settings=self.settings,
+                callbacks=cb,
+                cancel_event=cancel,
+            )
+
+        self._run_in_background(
+            _task,
+            on_done=lambda report: self._show_metadata_unity_cross_reference(report, result),
+            show_log=True,
+        )
+
+    def _show_metadata_unity_cross_reference(
+        self,
+        report: dict[str, Any],
+        metadata_result: MetadataSearchResult | None = None,
+    ) -> None:
+        """Display the evidence layers and exact source/object provenance."""
+        if report.get("cancelled"):
+            self.stage_var.set("Metadata ↔ Unity cross-reference cancelled.")
+            return
+
+        version = report.get("truth_version", "")
+
+        def _inspect_selected_bundle(
+            dialog: MetadataUnityCrossRefDialog, link: dict[str, Any]
+        ) -> None:
+            with self._guard_version():
+                if not self._review_is_current(version):
+                    return
+                if not HAS_UNITYPY:
+                    messagebox.showwarning(
+                        "UnityPy Unavailable",
+                        "UnityPy is required to inspect serialized AssetBundle contents.",
+                        parent=dialog.win,
+                    )
+                    return
+                if metadata_result is None:
+                    messagebox.showwarning(
+                        "Metadata Context Unavailable",
+                        "The original Master DB result is no longer available to refresh the cross-reference.",
+                        parent=dialog.win,
+                    )
+                    return
+                try:
+                    target = build_unity_inspection_target(link)
+                except ValueError as exc:
+                    messagebox.showwarning(
+                        "Bundle Cannot Be Inspected",
+                        str(exc),
+                        parent=dialog.win,
+                    )
+                    return
+
+                size_text = _format_bytes(target.size) if target.size else "unknown size"
+                confirmed = messagebox.askyesno(
+                    "Download & Inspect Selected Bundle",
+                    (
+                        f"Download and inspect only this Unity AssetBundle?\n\n"
+                        f"File: {target.asset_name}\n"
+                        f"Manifest: {target.manifest_name}\n"
+                        f"Path: {target.path}\n"
+                        f"TruthVersion: {version}\n"
+                        f"Estimated size: {size_text}\n\n"
+                        "The application will revalidate the current manifest path/hash, download this one "
+                        "target if needed, parse it with UnityPy, update the local inventory, and refresh "
+                        "the evidence report. No other candidate will be downloaded."
+                    ),
+                    parent=dialog.win,
+                )
+                if not confirmed:
+                    return
+                if self._busy:
+                    messagebox.showinfo(
+                        "Task in Progress",
+                        "Finish or cancel the current task before inspecting another AssetBundle.",
+                        parent=dialog.win,
+                    )
+                    return
+
+                run_settings = replace(self.settings)
+                dialog.set_inspect_enabled(False)
+                dialog.set_status(
+                    f"Inspecting {target.asset_name}; downloading only this selected AssetBundle..."
+                )
+
+                def _task(
+                    cb: DatamineCallbacks, cancel: threading.Event
+                ) -> tuple[DatamineSummary, dict[str, Any] | None]:
+                    dm = self._get_dataminer(cb, cancel)
+                    summary = dm.download_cdn_assets(
+                        [target],
+                        settings=run_settings,
+                        callbacks=cb,
+                        cancel_event=cancel,
+                    )
+                    if summary.cancelled or cancel.is_set():
+                        return summary, None
+                    if cb.on_stage is not None:
+                        cb.on_stage(
+                            "Refreshing exact Japanese text evidence after bundle inspection..."
+                        )
+                    refreshed = dm.cross_reference_metadata_with_indexed_unity_text(
+                        metadata_result,
+                        settings=run_settings,
+                        callbacks=cb,
+                        cancel_event=cancel,
+                    )
+                    if refreshed.get("cancelled"):
+                        return summary, None
+                    refreshed["inspection_summary"] = {
+                        "downloaded": summary.downloaded,
+                        "skipped": summary.skipped,
+                        "failed_downloads": summary.failed_downloads,
+                        "indexed_bundles": summary.asset_inventory_indexed_bundles,
+                        "indexed_objects": summary.asset_inventory_indexed_objects,
+                        "inventory_failures": summary.asset_inventory_failures,
+                        "errors": list(summary.errors),
+                    }
+                    return summary, refreshed
+
+                def _done(
+                    outcome: tuple[DatamineSummary, dict[str, Any] | None]
+                ) -> None:
+                    summary, refreshed = outcome
+                    self._on_pipeline_finished(summary)
+                    if refreshed is None:
+                        if dialog.is_open():
+                            dialog.set_status(
+                                "Bundle inspection cancelled; the current evidence report is unchanged."
+                            )
+                            dialog.update_inspect_button()
+                        else:
+                            self.stage_var.set("Selected bundle inspection was cancelled.")
+                        return
+                    if dialog.is_open():
+                        dialog.close()
+                        self._show_metadata_unity_cross_reference(
+                            refreshed, metadata_result
+                        )
+                    else:
+                        self.stage_var.set(
+                            "Selected AssetBundle inspection completed. Select the same Master DB record "
+                            "and rerun Cross-check DB ↔ Unity Text to view the refreshed evidence."
+                        )
+
+                def _error(exc: Exception) -> None:
+                    if dialog.is_open():
+                        dialog.set_status(
+                            f"Bundle inspection failed: {type(exc).__name__}: {exc}"
+                        )
+                        dialog.update_inspect_button()
+                        messagebox.showerror(
+                            "Selected Bundle Inspection Failed",
+                            str(exc),
+                            parent=dialog.win,
+                        )
+                    else:
+                        self.stage_var.set(
+                            f"Selected bundle inspection failed: {type(exc).__name__}: {exc}"
+                        )
+
+                self._run_in_background(
+                    _task,
+                    on_done=_done,
+                    on_error=_error,
+                    show_log=True,
+                    pipeline_mode=True,
+                )
+
+        MetadataUnityCrossRefDialog(
+            self.root,
+            report=report,
+            has_unitypy=HAS_UNITYPY,
+            can_inspect=metadata_result is not None,
+            on_inspect_bundle=_inspect_selected_bundle,
+            on_install_tooltips=self._install_control_tooltips,
+            bind_tooltip=self._bind_tooltip_provider,
+            colors=COLORS,
+        )
+

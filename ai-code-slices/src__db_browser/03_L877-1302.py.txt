@@ -1,0 +1,426 @@
+def _find_value_references_conn(
+    conn: sqlite3.Connection,
+    column_name: str,
+    value: Any,
+    *,
+    exclude_table: str | None = None,
+    max_tables: int = 64,
+    cancel_event: Event | None = None,
+) -> tuple[ValueReferenceHit, ...]:
+    target_col_fold = str(column_name or "").strip().casefold()
+    if not target_col_fold:
+        raise DbBrowserQueryError("Column name for reference search is empty.")
+    value_text = str("" if value is None else value)
+    if not value_text.strip():
+        raise DbBrowserQueryError("Value for reference search is empty.")
+
+    exclude_fold = str(exclude_table or "").strip().casefold()
+    limit = max(1, int(max_tables))
+
+    hits: list[ValueReferenceHit] = []
+    for table in _list_ordinary_tables(conn):
+        _check_cancel(cancel_event)
+        if exclude_fold and table.casefold() == exclude_fold:
+            continue
+        col_schemas = _table_columns_info(conn, table)
+        matched_col: TableColumnSchema | None = None
+        for col in col_schemas:
+            if col.name.casefold() == target_col_fold:
+                matched_col = col
+                break
+        if matched_col is None or _is_blob_type(matched_col.col_type):
+            continue
+
+        quoted_table = _quote_ident(table)
+        predicate, bindings = _exact_value_predicate(matched_col, value_text)
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM {quoted_table} WHERE {predicate}", bindings
+        ).fetchone()
+        count = int(row[0]) if row else 0
+        if count > 0:
+            hits.append(
+                ValueReferenceHit(
+                    table_name=table,
+                    column_name=matched_col.name,
+                    match_count=count,
+                )
+            )
+
+    hits.sort(key=lambda item: (-item.match_count, item.table_name))
+    return tuple(hits[:limit])
+
+
+def find_value_references(
+    db_path: Path | str,
+    column_name: str,
+    value: Any,
+    *,
+    exclude_table: str | None = None,
+    max_tables: int = 64,
+    cancel_event: Event | None = None,
+) -> tuple[ValueReferenceHit, ...]:
+    """Find other tables containing ``column_name = value`` while preserving SQLite index usage."""
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        return _find_value_references_conn(
+            conn,
+            column_name,
+            value,
+            exclude_table=exclude_table,
+            max_tables=max_tables,
+            cancel_event=cancel_event,
+        )
+
+
+def global_search_tables(
+    db_path: Path | str,
+    query: str,
+    *,
+    max_tables: int = 64,
+    cancel_event: Event | None = None,
+) -> tuple[GlobalSearchHit, ...]:
+    """Search non-empty ordinary tables for ``query`` across non-BLOB columns."""
+    clean = str(query or "").strip()
+    if not clean:
+        raise DbBrowserQueryError("Global search query is empty.")
+    limit = max(1, int(max_tables))
+    pattern = f"%{_escape_like(clean)}%"
+    parsed_int = _parse_int_strict(clean)
+
+    with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
+        hits: list[GlobalSearchHit] = []
+        for table in _list_ordinary_tables(conn):
+            _check_cancel(cancel_event)
+            quoted_table = _quote_ident(table)
+            has_row = conn.execute(f"SELECT 1 FROM {quoted_table} LIMIT 1").fetchone()
+            if has_row is None:
+                continue
+            searchable = [
+                col for col in _table_columns_info(conn, table) if not _is_blob_type(col.col_type)
+            ]
+            if not searchable:
+                continue
+
+            parts: list[str] = []
+            params: list[Any] = []
+            for col in searchable:
+                quoted_col = _quote_ident(col.name)
+                col_lower = col.name.casefold()
+                if (
+                    parsed_int is not None
+                    and _is_int_affinity(col.col_type)
+                    and (col_lower == "id" or col_lower.endswith("_id"))
+                ):
+                    parts.append(f"{quoted_col} = ?")
+                    params.append(parsed_int)
+                parts.append(f"CAST({quoted_col} AS TEXT) LIKE ? ESCAPE '!'")
+                params.append(pattern)
+
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM {quoted_table} WHERE " + " OR ".join(parts),
+                tuple(params),
+            ).fetchone()
+            count = int(row[0]) if row else 0
+            if count > 0:
+                hits.append(GlobalSearchHit(table_name=table, match_count=count))
+
+        hits.sort(key=lambda item: (-item.match_count, item.table_name))
+        return tuple(hits[:limit])
+
+
+def _validate_single_sql_statement(sql: str) -> str:
+    """Reject empty or multi-statement SQL while respecting SQLite quotes and comments."""
+    raw = str(sql or "").strip()
+    if not raw:
+        raise DbBrowserQueryError("SQL query is empty.")
+
+    length = len(raw)
+    idx = 0
+    seen_semicolon_at: int | None = None
+    has_code_before_semi = False
+
+    while idx < length:
+        ch = raw[idx]
+
+        # Skip whitespace
+        if ch.isspace():
+            idx += 1
+            continue
+
+        # Line comment: -- ...\n
+        if ch == "-" and idx + 1 < length and raw[idx + 1] == "-":
+            idx += 2
+            while idx < length and raw[idx] != "\n":
+                idx += 1
+            continue
+
+        # Block comment: /* ... */
+        if ch == "/" and idx + 1 < length and raw[idx + 1] == "*":
+            idx += 2
+            closed = False
+            while idx + 1 < length:
+                if raw[idx] == "*" and raw[idx + 1] == "/":
+                    idx += 2
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise DbBrowserQueryError("Unterminated block comment in SQL query.")
+            continue
+
+        if seen_semicolon_at is not None:
+            raise DbBrowserQueryError("Multiple SQL statements are not allowed.")
+
+        if ch == ";":
+            if not has_code_before_semi:
+                raise DbBrowserQueryError("SQL query is empty.")
+            seen_semicolon_at = idx
+            idx += 1
+            continue
+
+        has_code_before_semi = True
+
+        # Single-quoted string or double-quoted / backtick identifier
+        if ch in ("'", '"', "`"):
+            quote_char = ch
+            idx += 1
+            closed = False
+            while idx < length:
+                if raw[idx] == quote_char:
+                    if idx + 1 < length and raw[idx + 1] == quote_char:
+                        idx += 2
+                        continue
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise DbBrowserQueryError(f"Unterminated {quote_char} literal in SQL query.")
+            continue
+
+        # Bracketed identifier: [col]
+        if ch == "[":
+            idx += 1
+            closed = False
+            while idx < length:
+                if raw[idx] == "]":
+                    idx += 1
+                    closed = True
+                    break
+                idx += 1
+            if not closed:
+                raise DbBrowserQueryError("Unterminated bracket identifier in SQL query.")
+            continue
+
+        idx += 1
+
+    if not has_code_before_semi:
+        raise DbBrowserQueryError("SQL query is empty.")
+
+    if seen_semicolon_at is not None:
+        return raw[:seen_semicolon_at].strip()
+    return raw
+
+
+def execute_readonly_sql(
+    db_path: Path | str,
+    sql: str,
+    *,
+    max_rows: int = MAX_SQL_CONSOLE_ROWS,
+    max_ticks: int = DEFAULT_PROGRESS_TICK_LIMIT,
+    timeout_seconds: float | None = 30.0,
+    cancel_event: Event | None = None,
+) -> SqlQueryResult:
+    """Execute one strictly read-only SQL statement under ``set_authorizer`` + tick budget."""
+    statement = _validate_single_sql_statement(sql)
+    row_limit = max(1, min(MAX_SQL_CONSOLE_ROWS, int(max_rows)))
+
+    started = time.perf_counter()
+    try:
+        with _open_readonly_db(
+            db_path,
+            cancel_event=cancel_event,
+            max_ticks=max_ticks,
+            timeout_seconds=timeout_seconds,
+            strict_authorizer=True,
+        ) as (conn, _validated):
+            cursor = conn.execute(statement)
+            description = cursor.description
+            if not description:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return SqlQueryResult(
+                    columns=(),
+                    rows=(),
+                    row_count=0,
+                    truncated=False,
+                    elapsed_ms=elapsed_ms,
+                )
+            columns = tuple(str(col[0]) for col in description)
+            fetched = cursor.fetchmany(row_limit + 1)
+            truncated = len(fetched) > row_limit
+            trimmed = fetched[:row_limit]
+            formatted_rows = tuple(
+                tuple(_format_cell_full(cell) for cell in row) for row in trimmed
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return SqlQueryResult(
+                columns=columns,
+                rows=formatted_rows,
+                row_count=len(formatted_rows),
+                truncated=truncated,
+                elapsed_ms=elapsed_ms,
+            )
+    except (DbBrowserCancelled, DbBrowserQueryError, TimeoutError, FileNotFoundError, ValueError):
+        raise
+    except sqlite3.Error as exc:
+        raise DbBrowserQueryError(f"Read-only SQL error: {exc}") from exc
+
+
+def _fetch_in_chunks(
+    conn: sqlite3.Connection,
+    table_name: str,
+    id_column: str,
+    ids: Sequence[int],
+    select_columns: Sequence[str],
+    *,
+    cancel_event: Event | None = None,
+) -> list[tuple[Any, ...]]:
+    unique_ids = list(dict.fromkeys(ids))
+    if not unique_ids:
+        return []
+    quoted_table = _quote_ident(table_name)
+    quoted_id = _quote_ident(id_column)
+    select_sql = ", ".join(_quote_ident(col) for col in select_columns)
+    rows: list[tuple[Any, ...]] = []
+    for offset in range(0, len(unique_ids), _IN_CHUNK_SIZE):
+        _check_cancel(cancel_event)
+        chunk = unique_ids[offset : offset + _IN_CHUNK_SIZE]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows.extend(
+            conn.execute(
+                f"SELECT {select_sql} FROM {quoted_table} "
+                f"WHERE {quoted_id} IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+        )
+    return rows
+
+
+def _resolve_unit_row(
+    conn: sqlite3.Connection,
+    unit_cols: tuple[str, ...],
+    query: str,
+    *,
+    alias_catalog: Any | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    clean = str(query or "").strip()
+    if not clean:
+        raise DbBrowserQueryError("Enter a unit ID, name, or alias to load Character Map.")
+
+    warnings: list[str] = []
+    select_sql = ", ".join(_quote_ident(col) for col in unit_cols)
+    name_cols = [col for col in ("unit_name", "unit_name_jp", "kana") if col in unit_cols]
+
+    def _fetch_by_id(uid: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            f'SELECT {select_sql} FROM "unit_data" WHERE "unit_id" = ? LIMIT 1',
+            (uid,),
+        ).fetchone()
+        return dict(zip(unit_cols, row)) if row is not None else None
+
+    # 1. Exact integer unit_id
+    parsed_id = _parse_int_strict(clean)
+    if parsed_id is not None:
+        found = _fetch_by_id(parsed_id)
+        if found is not None:
+            return found, warnings
+        raise DbBrowserQueryError(f"Unit ID {parsed_id} was not found in unit_data.")
+
+    # 2. Direct case-insensitive exact then substring match on available name/kana columns
+    if name_cols:
+        exact_where = " OR ".join(
+            f"LOWER(CAST({_quote_ident(col)} AS TEXT)) = LOWER(?)" for col in name_cols
+        )
+        exact_rows = conn.execute(
+            f'SELECT {select_sql} FROM "unit_data" WHERE {exact_where} ORDER BY "unit_id" LIMIT 10',
+            tuple(clean for _ in name_cols),
+        ).fetchall()
+        if exact_rows:
+            if len(exact_rows) > 1:
+                other_ids = [str(r[unit_cols.index("unit_id")]) for r in exact_rows[1:5]]
+                warnings.append(
+                    f"Multiple exact matches for {clean!r}; showing first (other IDs: {', '.join(other_ids)})."
+                )
+            return dict(zip(unit_cols, exact_rows[0])), warnings
+
+        pattern = f"%{_escape_like(clean)}%"
+        like_where = " OR ".join(
+            f"CAST({_quote_ident(col)} AS TEXT) LIKE ? ESCAPE '!'" for col in name_cols
+        )
+        like_rows = conn.execute(
+            f'SELECT {select_sql} FROM "unit_data" WHERE {like_where} ORDER BY "unit_id" LIMIT 10',
+            tuple(pattern for _ in name_cols),
+        ).fetchall()
+        if like_rows:
+            if len(like_rows) > 1:
+                other_ids = [str(r[unit_cols.index("unit_id")]) for r in like_rows[1:5]]
+                warnings.append(
+                    f"Multiple name matches for {clean!r}; showing first (other IDs: {', '.join(other_ids)})."
+                )
+            return dict(zip(unit_cols, like_rows[0])), warnings
+
+    # 3. Optional AliasCatalog Romaji/EN alias resolution
+    if alias_catalog is not None and hasattr(alias_catalog, "resolve"):
+        try:
+            resolution = alias_catalog.resolve(clean, prefer_character=True)
+        except TypeError:
+            resolution = alias_catalog.resolve(clean)
+
+        candidate_ids: list[int] = []
+        for raw_id in getattr(resolution, "resolved_unit_ids", ()) or ():
+            uid = _positive_int(raw_id)
+            if uid is not None and uid not in candidate_ids:
+                candidate_ids.append(uid)
+        for cand in getattr(resolution, "candidates", ()) or ():
+            uid = _positive_int(getattr(cand, "unit_id", None))
+            if uid is not None and uid not in candidate_ids:
+                candidate_ids.append(uid)
+
+        matched_rows: list[dict[str, Any]] = []
+        for uid in candidate_ids:
+            row_dict = _fetch_by_id(uid)
+            if row_dict is not None:
+                matched_rows.append(row_dict)
+        if matched_rows:
+            if len(matched_rows) > 1:
+                other_ids = [str(item["unit_id"]) for item in matched_rows[1:5]]
+                warnings.append(
+                    f"Alias {clean!r} matched multiple units; showing first (other IDs: {', '.join(other_ids)})."
+                )
+            return matched_rows[0], warnings
+
+        expanded_terms = getattr(resolution, "expanded_terms", ()) or ()
+        if name_cols and expanded_terms:
+            for term in expanded_terms:
+                term_clean = str(term or "").strip()
+                if not term_clean:
+                    continue
+                pattern = f"%{_escape_like(term_clean)}%"
+                like_where = " OR ".join(
+                    f"CAST({_quote_ident(col)} AS TEXT) LIKE ? ESCAPE '!'" for col in name_cols
+                )
+                rows = conn.execute(
+                    f'SELECT {select_sql} FROM "unit_data" WHERE {like_where} ORDER BY "unit_id" LIMIT 10',
+                    tuple(pattern for _ in name_cols),
+                ).fetchall()
+                if rows:
+                    if len(rows) > 1:
+                        other_ids = [str(r[unit_cols.index("unit_id")]) for r in rows[1:5]]
+                        warnings.append(
+                            f"Alias {clean!r} expanded to {term_clean!r} with multiple matches "
+                            f"(other IDs: {', '.join(other_ids)})."
+                        )
+                    return dict(zip(unit_cols, rows[0])), warnings
+
+    raise DbBrowserQueryError(f"No matching unit found for {clean!r}.")
+
+

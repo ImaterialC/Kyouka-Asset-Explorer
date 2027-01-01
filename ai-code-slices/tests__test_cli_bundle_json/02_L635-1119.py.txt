@@ -1,0 +1,485 @@
+    def test_misora_story_and_lipsync_no_convert_json_and_bundle_list(self) -> None:
+        story_bytes = b"raw-story-bundle-5012006"
+        lipsync_bytes = b"raw-lipsync-bundle-1001"
+        story_md5 = hashlib.md5(story_bytes).hexdigest()
+        lipsync_md5 = hashlib.md5(lipsync_bytes).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "cdn_root"
+            self._seed_manifests(
+                out_dir,
+                10071920,
+                {
+                    "manifest_assetmanifest": (
+                        "storydata2_assetmanifest,aaaa,0,0,0\n"
+                        "lipsyncothers2_assetmanifest,bbbb,0,0,0\n"
+                    ),
+                    "storydata2_assetmanifest": (
+                        f"a/storydata_5012006.unity3d,{story_md5},poolstory1,0,{len(story_bytes)}\n"
+                        f"a/storydata_50120060.unity3d,{story_md5},poolstory2,0,{len(story_bytes)}\n"
+                    ),
+                    "lipsyncothers2_assetmanifest": (
+                        f"a/lipsyncothers_lipsync_love_1001.unity3d,{lipsync_md5},poollip1,0,{len(lipsync_bytes)}\n"
+                    ),
+                },
+            )
+            bundle_list = root / "targets.txt"
+            bundle_list.write_text(
+                "\nstorydata_5012006.unity3d\nlipsyncothers_lipsync_love_1001.unity3d\n",
+                encoding="utf-8",
+            )
+
+            def _fake_download(self_dl, url, dest, **kwargs):
+                dest = Path(dest)
+                if dest.parent.name == "10071920":
+                    return "skipped"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(story_bytes if "storydata_" in dest.name else lipsync_bytes)
+                return "downloaded"
+
+            out_buf = io.StringIO()
+            with (
+                patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir))),
+                patch.object(RobustDownloader, "download", new=_fake_download),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as sys_exit,
+            ):
+                cli_main(
+                    [
+                        "--version",
+                        "10071920",
+                        "--manifest",
+                        "^(?:storydata2|lipsyncothers2)_assetmanifest$",
+                        "--bundle-list",
+                        str(bundle_list),
+                        "--output",
+                        str(out_dir),
+                        "--mode",
+                        "skip",
+                        "--no-convert",
+                        "--content-profile",
+                        "all",
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(sys_exit.exception.code, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["truth_version"], "10071920")
+            self.assertEqual(payload["match_count"], 2)
+            self.assertFalse(payload["effective_settings"]["enable_convert"])
+            self.assertFalse(payload["effective_settings"]["convert_images"])
+            self.assertFalse(payload["effective_settings"]["delete_raw_after_convert"])
+            by_name = {item["name"]: item for item in payload["results"]}
+            self.assertNotIn("storydata_50120060.unity3d", by_name)
+            story_item = by_name["storydata_5012006.unity3d"]
+            self.assertEqual(story_item["bundle_path"], "a/storydata/assetbundle/storydata_5012006.unity3d")
+            self.assertEqual(story_item["conversion_status"], "disabled")
+            self.assertEqual(story_item["output_paths"], [])
+            self.assertEqual(story_item["size_bytes"], len(story_bytes))
+            self.assertEqual(story_item["content_md5"], story_md5)
+            self.assertEqual(story_item["integrity_checks"], {"size_checked": True, "md5_checked": True, "passed": True})
+            lip_item = by_name["lipsyncothers_lipsync_love_1001.unity3d"]
+            self.assertEqual(
+                lip_item["bundle_path"],
+                "a/lipsyncothers/assetbundle/lipsyncothers_lipsync_love_1001.unity3d",
+            )
+            self.assertEqual(lip_item["conversion_status"], "disabled")
+
+    def test_policy_skipped_no_matching_images_and_failure_statuses(self) -> None:
+        raw_bytes = b"bundle-bytes"
+        raw_md5 = hashlib.md5(raw_bytes).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            self._seed_manifests(
+                out_dir,
+                10071920,
+                {
+                    "manifest_assetmanifest": "unit2_assetmanifest,aaaa,0,0,0\n",
+                    "unit2_assetmanifest": (
+                        f"a/unit_cached_skip.unity3d,{raw_md5},poolskip1,0,{len(raw_bytes)}\n"
+                        f"a/unit_no_img.unity3d,{raw_md5},poolnoimg,0,{len(raw_bytes)}\n"
+                    ),
+                },
+            )
+            # Pre-index unit_cached_skip.unity3d as having 0 images so preview_targets filters it
+            idx = BundleContentIndex(out_dir / ".kyouka_bundle_index.json")
+            idx.store(
+                "poolskip1",
+                len(raw_bytes),
+                "a/unit_cached_skip.unity3d",
+                "unit_cached_skip.unity3d",
+                BundleContentSummary(text_assets=1, image_assets=0, scan_status="complete"),
+                manifest_content_md5=raw_md5,
+            )
+
+            def _fake_download(self_dl, url, dest, **kwargs):
+                dest = Path(dest)
+                if dest.parent.name == "10071920":
+                    return "skipped"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw_bytes)
+                return "downloaded"
+
+            out_buf = io.StringIO()
+            with (
+                patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir), convert_images=True, convert_text=False, convert_storydata=False)),
+                patch.object(RobustDownloader, "download", new=_fake_download),
+                patch("src.asset_bundle.AssetBundle.extract_matching", return_value=(0, 1, [])),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as sys_exit,
+            ):
+                cli_main(
+                    [
+                        "--version",
+                        "10071920",
+                        "--manifest",
+                        "^unit2_assetmanifest$",
+                        "--bundle",
+                        "^unit_no_img\\.unity3d$",
+                        "--output",
+                        str(out_dir),
+                        "--mode",
+                        "skip",
+                        "--convert",
+                        "--content-profile",
+                        "all",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(sys_exit.exception.code, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["results"][0]["conversion_status"], "no_matching_images")
+            self.assertEqual(payload["results"][0]["output_paths"], [])
+
+            # Cached policy skip with --content-profile images (bundle filtered out in preview_targets!)
+            out_buf = io.StringIO()
+            with (
+                patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir))),
+                patch("src.dataminer.HAS_UNITYPY", True),
+                patch.object(RobustDownloader, "download", new=_fake_download),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as sys_exit,
+            ):
+                cli_main(
+                    [
+                        "--version",
+                        "10071920",
+                        "--manifest",
+                        "^unit2_assetmanifest$",
+                        "--bundle",
+                        "^unit_cached_skip\\.unity3d$",
+                        "--output",
+                        str(out_dir),
+                        "--mode",
+                        "skip",
+                        "--convert",
+                        "--content-profile",
+                        "images",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(sys_exit.exception.code, 0)
+            payload_skip = json.loads(out_buf.getvalue())
+            self.assertEqual(payload_skip["status"], "ok")
+            self.assertEqual(payload_skip["match_count"], 1)
+            self.assertEqual(payload_skip["results"][0]["conversion_status"], "skipped_by_policy")
+            self.assertIsNone(payload_skip["results"][0]["bundle_path"])
+
+    def test_integrity_error_partial_batch_manifest_error_and_redaction(self) -> None:
+        raw_bytes = b"good-bundle-data"
+        raw_md5 = hashlib.md5(raw_bytes).hexdigest()
+        secret_pool = "abcdef1234567890abcdef1234567890"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            self._seed_manifests(
+                out_dir,
+                10071920,
+                {
+                    "manifest_assetmanifest": "unit2_assetmanifest,aaaa,0,0,0\n",
+                    "unit2_assetmanifest": (
+                        f"a/unit_good.unity3d,{raw_md5},poolgood1111,0,{len(raw_bytes)}\n"
+                        f"a/unit_bad.unity3d,{raw_md5},{secret_pool},0,{len(raw_bytes)}\n"
+                    ),
+                },
+            )
+
+            def _mixed_download(self_dl, url, dest, **kwargs):
+                dest = Path(dest)
+                if dest.parent.name == "10071920":
+                    return "skipped"
+                if "unit_bad" in dest.name:
+                    raise DownloadIntegrityError(
+                        f"Content MD5 mismatch at https://cdn.example.invalid/dl/pool/AssetBundles/ab/{secret_pool}"
+                    )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw_bytes)
+                return "downloaded"
+
+            out_buf = io.StringIO()
+            with (
+                patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir))),
+                patch.object(RobustDownloader, "download", new=_mixed_download),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as sys_exit,
+            ):
+                cli_main(
+                    [
+                        "--version",
+                        "10071920",
+                        "--manifest",
+                        "^unit2_assetmanifest$",
+                        "--output",
+                        str(out_dir),
+                        "--mode",
+                        "skip",
+                        "--no-convert",
+                        "--content-profile",
+                        "all",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(sys_exit.exception.code, 1)
+            raw_out = out_buf.getvalue()
+            self.assertNotIn("https://", raw_out)
+            self.assertNotIn(secret_pool, raw_out)
+            payload = json.loads(raw_out)
+            self.assertEqual(payload["status"], "partial")
+            self.assertEqual(payload["summary"]["downloaded"], 1)
+            self.assertEqual(payload["summary"]["failed_downloads"], 1)
+            bad = {r["name"]: r for r in payload["results"]}["unit_bad.unity3d"]
+            self.assertEqual(bad["download_status"], "failed")
+            self.assertIsNone(bad["bundle_path"])
+            self.assertEqual(bad["conversion_status"], "not_run")
+            self.assertEqual(bad["integrity_checks"], {"size_checked": True, "md5_checked": True, "passed": False})
+            self.assertEqual(bad["error"]["stage"], "integrity")
+            self.assertEqual(bad["error"]["cause_code"], "integrity_mismatch")
+            self.assertIs(bad["error"]["retryable"], False)
+
+        # Manifest fetch failure inside preview_targets -> status=error, complete=False, exit 1
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_err"
+            self._seed_manifests(
+                out_dir,
+                10071920,
+                {"manifest_assetmanifest": "unit2_assetmanifest,aaaa,0,0,0\n"},
+            )
+
+            def _fail_submanifest(self_dl, url, dest, **kwargs):
+                if Path(dest).name == "manifest_assetmanifest":
+                    return "skipped"
+                raise requests.ConnectionError("connection reset by peer")
+
+            out_buf = io.StringIO()
+            with (
+                patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir))),
+                patch.object(RobustDownloader, "download", new=_fail_submanifest),
+                contextlib.redirect_stdout(out_buf),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit) as sys_exit,
+            ):
+                cli_main(
+                    [
+                        "--version",
+                        "10071920",
+                        "--manifest",
+                        "^unit2_assetmanifest$",
+                        "--output",
+                        str(out_dir),
+                        "--no-convert",
+                        "--content-profile",
+                        "all",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(sys_exit.exception.code, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["status"], "error")
+            self.assertFalse(payload["complete"])
+            self.assertEqual(payload["error"]["stage"], "manifest")
+            self.assertEqual(payload["error"]["cause_code"], "transport_error")
+
+
+class CliValidationIsolationAndEntrypointTests(unittest.TestCase):
+    def test_argparse_validation_matrix_exits_2(self) -> None:
+        invalid_cases = (
+            ["--json"],
+            ["--list-bundles"],
+            ["--list-bundles", "--manifest", "unit", "--output", "."],
+            ["--list-bundles", "--manifest", "unit", "--mode", "skip"],
+            ["--list-bundles", "--manifest", "unit", "--convert"],
+            ["--list-bundles", "--manifest", "unit", "--no-convert"],
+            ["--list-bundles", "--manifest", "unit", "--content-profile", "images"],
+            ["--list-bundles", "--manifest", "unit", "--gui"],
+            ["--list-bundles", "--manifest", "unit", "--cli"],
+            ["--list-bundles", "--update-master-db", "--manifest", "unit"],
+            ["--manifest", "unit", "--convert", "--no-convert"],
+            ["--manifest", "unit", "--version", "0"],
+            ["--manifest", "unit", "--version", "-5"],
+            ["--manifest", "unit", "--content-profile", "images_only"],
+            ["--bundle-list", "names.txt"],
+            ["--manifest", "unit", "--bundle-list", "names.txt", "--bundle", "foo"],
+            ["--manifest", "unit", "--bundle-list", "names.txt", "--literal"],
+            ["--manifest", "unit", "--json", "--gui"],
+            ["--manifest", "unit", "--json", "--cli"],
+        )
+        for argv in invalid_cases:
+            with self.subTest(argv=argv):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as sys_exit:
+                    cli_main(argv)
+                self.assertEqual(sys_exit.exception.code, 2)
+
+    def test_bundle_list_validation_and_sanitizer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                load_bundle_name_list(root / "missing.txt")
+            empty = root / "empty.txt"
+            empty.write_text("   \n\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_bundle_name_list(empty)
+            huge = root / "huge.txt"
+            huge.write_bytes(b"a\n" * ((MAX_BUNDLE_LIST_BYTES // 2) + 10))
+            with self.assertRaises(ValueError):
+                load_bundle_name_list(huge)
+
+        cleaned = sanitize_cli_error_message(
+            "Error at https://cdn.example.invalid/dl/pool/AssetBundles/ab/deadbeef00112233?token=xyz",
+            redact_tokens=("deadbeef00112233",),
+        )
+        self.assertNotIn("https://", cleaned)
+        self.assertNotIn("deadbeef00112233", cleaned)
+        self.assertNotIn("token=xyz", cleaned)
+
+    def test_missing_requests_entrypoint_json_fallbacks(self) -> None:
+        cases = (
+            (["--list-bundles", "--manifest", "^unit2_assetmanifest$", "--version", "10071920", "--json"], "list_bundles", LIST_REQUIRED_KEYS),
+            (["--manifest=^storydata2_assetmanifest$", "--no-convert", "--json"], "sync_bundles", SYNC_REQUIRED_KEYS),
+        )
+        for argv, expected_cmd, expected_keys in cases:
+            with self.subTest(argv=argv):
+                out_buf = io.StringIO()
+                err_buf = io.StringIO()
+                with (
+                    patch("importlib.util.find_spec", return_value=None),
+                    contextlib.redirect_stdout(out_buf),
+                    contextlib.redirect_stderr(err_buf),
+                    self.assertRaises(SystemExit) as sys_exit,
+                ):
+                    priconne_asset_extractor._ensure_requests(argv)
+                self.assertEqual(sys_exit.exception.code, 1)
+                self.assertEqual(err_buf.getvalue(), "")
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(set(payload.keys()), expected_keys)
+                self.assertEqual(payload["command"], expected_cmd)
+                self.assertEqual(payload["status"], "error")
+                self.assertFalse(payload["complete"])
+                self.assertEqual(payload["error"]["cause_code"], "bad_request")
+
+    def test_subprocess_import_isolation_for_list_bundles_and_no_convert_sync(self) -> None:
+        snippet = """
+import hashlib, json, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+from src.cli import main
+from src.config import RuntimeSettings
+from src.downloader import RobustDownloader
+
+raw = b"story-payload"
+md5 = hashlib.md5(raw).hexdigest()
+manifests = {
+    "manifest_assetmanifest": "storydata2_assetmanifest,aaaa,0,0,0\\n",
+    "storydata2_assetmanifest": f"a/storydata_5012006.unity3d,{md5},pool1,0,{len(raw)}\\n",
+}
+
+def fake_fetch(self_dl, url, **kwargs):
+    return manifests[url.rsplit("/", 1)[-1]]
+
+def fake_download(self_dl, url, dest, **kwargs):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.name in manifests:
+        dest.write_text(manifests[dest.name], encoding="utf-8")
+    else:
+        dest.write_bytes(raw)
+    return "downloaded"
+
+with tempfile.TemporaryDirectory() as tmp:
+    out_dir = Path(tmp) / "out"
+    with patch("src.cli.RuntimeSettings.load", return_value=RuntimeSettings(output_dir=str(out_dir))):
+        with patch.object(RobustDownloader, "fetch_text", new=fake_fetch):
+            try:
+                main(["--list-bundles", "--version", "10071920", "--manifest", "^storydata2_assetmanifest$", "--json"])
+            except SystemExit as exc:
+                assert exc.code == 0, exc.code
+        with patch.object(RobustDownloader, "download", new=fake_download):
+            try:
+                main(["--version", "10071920", "--manifest", "^storydata2_assetmanifest$", "--output", str(out_dir), "--mode", "skip", "--no-convert", "--content-profile", "all", "--json"])
+            except SystemExit as exc:
+                assert exc.code == 0, exc.code
+
+forbidden = ("tkinter", "src.gui", "UnityPy", "PIL", "pystray")
+loaded = [name for name in forbidden if name in sys.modules]
+if loaded:
+    print(f"FORBIDDEN_IMPORTED={loaded}", file=sys.stderr)
+    sys.exit(99)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Subprocess failed (rc={proc.returncode}): stderr={proc.stderr!r}, stdout={proc.stdout!r}",
+        )
+        lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 2)
+        list_payload = json.loads(lines[0])
+        sync_payload = json.loads(lines[1])
+        self.assertEqual(list_payload["command"], "list_bundles")
+        self.assertEqual(sync_payload["command"], "sync_bundles")
+        self.assertEqual(sync_payload["results"][0]["conversion_status"], "disabled")
+
+    def test_zero_raw_japanese_characters_in_touched_files(self) -> None:
+        targets = (
+            REPO_ROOT / "src" / "cli_json_reports.py",
+            REPO_ROOT / "src" / "cli.py",
+            REPO_ROOT / "src" / "dataminer.py",
+            REPO_ROOT / "src" / "dataminer_workers.py",
+            REPO_ROOT / "src" / "downloader.py",
+            REPO_ROOT / "src" / "version_finder.py",
+            REPO_ROOT / "src" / "config.py",
+            REPO_ROOT / "src" / "manifests" / "abstract_manifest.py",
+            REPO_ROOT / "src" / "manifests" / "asset_manifest.py",
+            REPO_ROOT / "src" / "manifests" / "manifest.py",
+            REPO_ROOT / "src" / "manifests" / "sound_manifest.py",
+            REPO_ROOT / "src" / "manifests" / "movie_manifest.py",
+            REPO_ROOT / "src" / "files" / "bundle_file.py",
+            REPO_ROOT / "src" / "files" / "sound_file.py",
+            REPO_ROOT / "src" / "files" / "movie_file.py",
+            REPO_ROOT / "src" / "monobehaviour_extractors.py",
+            REPO_ROOT / "priconne_asset_extractor.py",
+            REPO_ROOT / "tests" / "test_cli_bundle_json.py",
+        )
+        for path in targets:
+            with self.subTest(path=path.name):
+                content = path.read_text(encoding="utf-8")
+                match = _JP_CHAR_RE.search(content)
+                self.assertIsNone(
+                    match,
+                    f"Unexpected raw Japanese character in {path.name}: {match.group(0) if match else ''!r}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

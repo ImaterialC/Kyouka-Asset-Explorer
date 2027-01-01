@@ -1,0 +1,455 @@
+def _preview_display_rows(
+    preview: DataminePreview,
+) -> list[tuple[str, str, str, str]]:
+    """Expose every resolved preview target; never sample or truncate the target list."""
+    rows: list[tuple[str, str, str, str]] = []
+    groups = (
+        ("AssetBundle (.unity3d)", preview.bundles),
+        ("Master Data (CDB/.sig)", getattr(preview, "cdb_files", [])),
+        ("Audio (.awb)", preview.sounds),
+        ("Video (.usm)", preview.movies),
+    )
+    for kind, items in groups:
+        for item in items:
+            try:
+                target_path = str(item.path)
+            except (AttributeError, OSError, TypeError, ValueError) as exc:
+                target_path = f"[path unavailable: {exc}]"
+            try:
+                size = max(0, int(getattr(item, "size", 0) or 0))
+            except (TypeError, ValueError):
+                size = 0
+            rows.append(
+                (
+                    kind,
+                    str(getattr(item, "name", "")),
+                    target_path,
+                    _format_bytes(size),
+                )
+            )
+    return rows
+
+
+def _open_folder_in_os(folder: Path) -> None:
+    target = folder.resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+def _open_file_in_os(path: Path) -> None:
+    target = path.resolve()
+    if sys.platform == "win32":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+def _preset_tree_tag(preset: Mapping[str, Any]) -> str:
+    """Return the Treeview visual tag distinguishing Special vs Common presets."""
+    profile = resolve_preset_capability(preset)
+    if profile.kind == PresetCapabilityKind.DELTA:
+        return "special_delta"
+    if profile.kind == PresetCapabilityKind.CDB:
+        return "special_cdb"
+    if str(preset.get("preset_type", "") or "").casefold() == "custom":
+        return "saved_recipe"
+    return "common_preset"
+
+
+def _delta_baseline_summary(output_dir: Path) -> str:
+    """Describe available Delta state or cached manifest baseline without mutating state."""
+    state_path = output_dir / ".kyouka_delta_state.json"
+    if state_path.is_file():
+        return f"Baseline status: saved Delta state found ({state_path.name})."
+    cached = discover_cached_manifest_versions(output_dir, 0)
+    if cached:
+        return (
+            f"Baseline status: no Delta state yet; {len(cached)} cached manifest snapshot(s) "
+            f"available (latest {cached[0]})."
+        )
+    return "Baseline status: no prior snapshot yet — first run establishes a baseline."
+
+
+@dataclass
+class _StartupProbe:
+    generation: int
+    host: version_finder.PricoHost
+    sequence: int
+    cancel: threading.Event = field(default_factory=threading.Event)
+    result: version_finder._VersionResult | None = None
+    error: str = ""
+
+    def run(self, control: queue.SimpleQueue) -> None:
+        # No Tk widgets or references to the application on this daemon.
+        try:
+            with version_finder._automatic_probe_context():
+                self.result = version_finder._discover_version(
+                    self.host, automatic=True, sequence=self.sequence, cancel_event=self.cancel
+                )
+        except version_finder.VersionDetectionCancelled:
+            pass
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"[:300]
+        finally:
+            version_finder._AUTOMATIC_SLOT.release()
+            control.put(("startup_probe", self))
+
+
+CLOSE_DRAIN_TIMEOUT_SECONDS = 15.0
+
+
+def _compute_clamped_window_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int]:
+    if screen_w <= 0 or screen_h <= 0:
+        return 1180, 820, 980, 680
+    width = max(320, screen_w - 40)
+    height = max(240, screen_h - 80)
+    return min(1180, width), min(820, height), min(980, width), min(680, height)
+
+
+def _bind_inventory_filter(
+    win: tk.Toplevel, tree: ttk.Treeview, variable: tk.StringVar, refill: Callable[[], None]
+) -> Callable[[], None]:
+    pending: str | None = None
+
+    def cancel_pending() -> None:
+        nonlocal pending
+        if pending is not None:
+            with suppress(tk.TclError):
+                win.after_cancel(pending)
+            pending = None
+
+    def refresh() -> None:
+        nonlocal pending
+        pending = None
+        try:
+            if tree.winfo_exists():
+                refill()
+        except tk.TclError:
+            return
+
+    def schedule(*_args: Any) -> None:
+        nonlocal pending
+        cancel_pending()
+        pending = win.after(120, refresh)
+
+    token = variable.trace_add("write", schedule)
+
+    def cleanup(event: tk.Event | None = None) -> None:
+        nonlocal token
+        if not token or (event is not None and event.widget is not win):
+            return
+        cancel_pending()
+        try:
+            variable.trace_remove("write", token)
+        except (tk.TclError, ValueError):
+            pass
+        token = ""
+
+    def close() -> None:
+        cleanup()
+        win.destroy()
+
+    win.bind("<Destroy>", cleanup, add="+")
+    refresh()
+    return close
+
+
+class _BundleRenameOutcome(NamedTuple):
+    status: str
+    plan: Any
+    report: Any
+    inventory_root: Path | None = None
+
+
+def _resolve_bundle_inventory_root(target_dir: Path, configured_output_dir: Path) -> Path | None:
+    try:
+        if target_dir.resolve().is_relative_to(configured_output_dir.resolve()):
+            return configured_output_dir
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _format_bundle_rename_rows(report: Any) -> list[BundleRenameRow]:
+    undo = report.command == "revert_bundle_names"
+    rows = []
+    for item in report.items[:BundleRenamerDialog.display_limit]:
+        current, target = item.source_rel, item.destination_rel
+        if undo:
+            current, target = target, current
+        rows.append((current, target, item.family, item.status, item.reason))
+    return rows
+
+
+class _AtlasOutcome(NamedTuple):
+    status: str
+    value: Any
+
+
+class _DbBrowserOutcome(NamedTuple):
+    status: str
+    kind: str
+    value: Any
+    meta: Any = None
+
+
+class _UnitExportOutcome(NamedTuple):
+    status: str
+    kind: str
+    value: Any
+    meta: Any = None
+
+
+def _atlas_display_name(name: str, index: int) -> str:
+    return name if index < 0 else f"{name} [#{index}]"
+
+
+def _format_atlas_result_rows(operation: str, details: Sequence[Mapping[str, Any]]) -> list[AtlasRow]:
+    rows = []
+    for row in details:
+        status = row["status"]
+        path = row.get("path", "")
+        name = _atlas_display_name(row.get("name", path), row.get("index", -1))
+        size = row.get("size")
+        expected = row.get("expected")
+        dimensions = f"{size[0]} x {size[1]}" if size else "-"
+        if status == "wrong_size" and size and expected:
+            dimensions = f"{size[0]}x{size[1]} (exp {expected[0]}x{expected[1]})"
+        parts = [path] if path and status != "extra" else []
+        if operation == "slice" and row.get("mode") == "restored":
+            parts.append("restored")
+        if changes := row.get("changes"):
+            parts.append("Geometry: " + ", ".join(changes))
+        if row.get("changed_pixels") is not None:
+            parts.append(f"changed_pixels={row['changed_pixels']}")
+        if row.get("bbox") is not None:
+            parts.append(f"bbox={row['bbox']}")
+        rows.append((name, row.get("page", "-"), dimensions, status, " · ".join(parts)))
+    return rows
+
+
+@dataclass(frozen=True)
+class _RunScopedPayload:
+    run_token: int
+    data: Any
+
+
+class KyoukaAssetExplorerApp:
+    """Main Tkinter desktop application for Kyouka Asset Explorer."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(f"Kyouka Asset Explorer · v{__version__}")
+        apply_window_icon(self.root)
+        width, height, min_w, min_h = _compute_clamped_window_geometry(
+            root.winfo_screenwidth(), root.winfo_screenheight()
+        )
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min_w, min_h)
+        self.root.configure(bg=COLORS["bg"])
+
+        self.settings: RuntimeSettings = RuntimeSettings.load()
+        self._user_presets = load_user_presets()
+        self._preset_entries: list[dict[str, Any]] = []
+        self._preset_status_by_index: dict[int, str] = {}
+        self._refresh_preset_entries()
+        self._dm: Dataminer | None = None
+        self._dm_lock = threading.Lock()
+        self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=5000)
+        self._ui_log_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=5000)
+        # Completion, failure, and version events are control signals; unlike
+        # progress/log updates, they must never be evicted by queue backpressure.
+        self._ui_control_queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
+        self._ui_drop_lock = threading.Lock()
+        self._dropped_ui_events = 0
+        self._dropped_log_events = 0
+        self._cancel_event = RunCancellation()
+        self._worker_thread: threading.Thread | None = None
+        self._busy: bool = False
+        self._last_preview: DataminePreview | None = None
+        self._last_preview_key: tuple[Any, ...] | None = None
+        self._exact_target_requires_all_content = False
+        self._queued_download_items: list[QueuedDownloadItem] = []
+        self._download_state = DownloadTabState()
+        self._last_queue_preview_sig = None
+        self._loaded_manifests: list[Any] = []
+        self._loaded_manifests_version: int | None = None
+        self._explorer_tab_widgets: ExplorerTabWidgets | None = None
+        self._explorer_load_token: int = 0
+        self._explorer_alias_catalog_cache: AliasCatalog | None = None
+        self._intent_resolver_cache: IntentResolver | None = None
+        self._glossary_aliases_widgets: GlossaryAliasesPanelWidgets | None = None
+        self._glossary_tab_ui: GlossaryTab | None = None
+        self._manifests_tab_ui: ManifestsTab | None = None
+        self._settings_tab_ui: SettingsTab | None = None
+        self._metadata_notebook: ttk.Notebook | None = None
+        self._metadata_tab_ui: MetadataTab | None = None
+        self._db_browser_tab_ui: DbBrowserTab | None = None
+        self._db_browser_loaded_path: tuple[str, int, int] | None = None
+        self._download_tab_ui: DownloadTab | None = None
+        self._preview_tab_ui: PreviewTab | None = None
+        self._preview_render_generation_fallback = 0
+        self._converter_notebook: ttk.Notebook | None = None
+        self._local_converter_tab: LocalConverterTab | None = None
+        self._atlas_tab: AtlasTab | None = None
+        self._bundle_renamer_dialog: BundleRenamerDialog | None = None
+        self._bundle_rename_plan: Any = None
+        self._bundle_rename_inventory_root: Path | None = None
+        self._bundle_rename_preview: BundleRenameDialogRequest | BundleRevertDialogRequest | None = None
+        self._bundle_rename_generation = 0
+        self._bundle_rename_active_job = False
+        self._support_dialog: SupportAuthorDialog | None = None
+        self._completion_dialog: DownloadCompleteDialog | None = None
+        self._pending_completion_data: tuple[DatamineSummary, float | None] | None = None
+        self._run_started_monotonic: float | None = None
+        self._in_tray: bool = False
+        self._close_when_idle: bool = False
+        self._run_token: int = 0
+        self._transfer_mailbox: TransferTelemetryMailbox | None = None
+        self._pipeline_telemetry: PipelineTelemetryState | None = None
+        self._telemetry_footer: ProgressTelemetryFooter | None = None
+        self._tray_controller = TrayController(
+            on_enqueue_action=lambda action: self._queue_ui_event(action, None),
+        )
+        self._explicit_widget_tooltips: MutableMapping[tk.Misc, Any] = weakref.WeakKeyDictionary()
+        self._settings_tab_widgets: list[tk.Misc] = []
+        self._auto_detected_codec_paths: dict[str, str] = {}
+        self._startup_truth_version = self.settings.version
+        self._version_generation = 0
+        self._automatic_probe: _StartupProbe | None = None
+        self._automatic_thread: threading.Thread | None = None
+        self._refresh_requested = False
+        self._probe_retry_after_id: str | None = None
+        self._pending_probe: _StartupProbe | None = None
+        self._version_guard_depth = 0
+        self._delta_review = None
+        self._adoption_scheduled = False
+        self._closing = False
+
+        self._build_menubar()
+        self._setup_style()
+        self._build_layout()
+        self._install_control_tooltips()
+        self._sync_settings_to_widgets()
+        self._refresh_tool_badges()
+        self._refresh_master_db_status()
+        self._refresh_failed_table()
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Map>", self._on_root_mapped, add="+")
+        self.root.bind("<Unmap>", self._on_root_unmapped, add="+")
+        self.root.bind("<Control-k>", self._on_db_browser_quick_find_shortcut, add="+")
+        self.root.bind("<Control-K>", self._on_db_browser_quick_find_shortcut, add="+")
+        self.root.after(60, self._drain_queue)
+
+        self._initialize_version_header()
+
+        if not HAS_UNITYPY:
+            self._append_log(
+                "warn",
+                "UnityPy is not installed. Raw downloads remain available, but .unity3d extraction requires: python -m pip install -r requirements.txt",
+            )
+        else:
+            self._append_log(
+                "info",
+                "Kyouka Asset Explorer is ready. Choose a download preset or browse CDN manifests.",
+            )
+
+
+    @property
+    def _preview_render_generation(self) -> int:
+        ui = self.__dict__.get("_preview_tab_ui")
+        if ui is not None:
+            return ui.render_generation
+        return self.__dict__.get("_preview_render_generation_fallback", 0)
+
+    @_preview_render_generation.setter
+    def _preview_render_generation(self, value: int) -> None:
+        ui = self.__dict__.get("_preview_tab_ui")
+        if ui is not None:
+            ui.render_generation = value
+        else:
+            self._preview_render_generation_fallback = value
+
+    def _refresh_preset_entries(self) -> None:
+        """Build one ordered list: Delta first, built-ins next, saved recipes last."""
+        self._user_presets = load_user_presets()
+        builtins = [
+            {**preset, "preset_type": "builtin"}
+            for preset in PRESETS
+        ]
+        saved = [
+            {
+                **preset,
+                "cdn": "SAVED",
+                "preset_type": "custom",
+                "desc": (
+                    f"{preset.get('desc', '')}\n"
+                    "This is a saved user recipe. It restores filters, download mode, "
+                    "content profile, and conversion choices."
+                ),
+            }
+            for preset in self._user_presets
+        ]
+        previous_entries = getattr(self, "_preset_entries", ())
+        self._preset_entries = [dict(DELTA_PRESET), *builtins, *saved]
+        if not hasattr(self, "preset_tree"):
+            return
+        apply_preset_tree_rows(
+            self.preset_tree,
+            self._preset_entries,
+            _preset_tree_tag,
+            preserve_selection=True,
+            previous_entries=previous_entries,
+            default_cdn="custom",
+            default_label="Preset",
+        )
+        self._preset_status_by_index = {}
+
+    def _ensure_tooltip_registry(self) -> MutableMapping[tk.Misc, Any]:
+        registry = getattr(self, "_explicit_widget_tooltips", None)
+        if registry is None:
+            registry = weakref.WeakKeyDictionary()
+            self._explicit_widget_tooltips = registry
+        return registry
+
+    def _bind_tooltip_provider(
+        self, widget: tk.Widget, provider: Callable[[Any], str]
+    ) -> HoverTooltip | None:
+        """Keep the provider on the widget so closures cannot pin weak registry keys."""
+        registry = self._ensure_tooltip_registry()
+        target = weakref.ref(widget)
+
+        def lookup(event: Any) -> str:
+            owner = target()
+            return owner._kyouka_text_provider(event) if owner is not None else ""
+
+        widget._kyouka_text_provider = provider
+        registry[widget] = lookup
+        existing = getattr(widget, "_kyouka_tooltip_instance", None)
+        if getattr(widget, "_kyouka_tooltip_attached", False):
+            if existing is not None:
+                existing.text_provider = provider
+            return existing
+        return HoverTooltip(widget, provider, delay_ms=90)
+
+    def _register_widget_tooltip(self, widget: tk.Misc, text: str) -> None:
+        """Register an explicit per-widget tooltip and bind HoverTooltip directly."""
+        registry = self._ensure_tooltip_registry()
+        registry[widget] = text
+        if not getattr(widget, "_kyouka_tooltip_attached", False):
+            target = weakref.ref(widget)
+
+            def lookup(_event: Any) -> str:
+                owner = target()
+                return self._tooltip_widget_text(owner) if owner is not None else ""
+
+            HoverTooltip(widget, lookup, delay_ms=90)
+

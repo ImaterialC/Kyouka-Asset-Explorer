@@ -1,0 +1,422 @@
+        def _handle_broken_convert_pool(
+            exc: BaseException,
+            failed_target: tuple[str, AssetBundle | SoundFile | MovieFile] | None = None,
+        ) -> None:
+            nonlocal convert_pool_broken, convert_broken_reason
+            if not convert_pool_broken:
+                convert_pool_broken = True
+                convert_broken_reason = f"{type(exc).__name__}: {exc}"
+
+            if failed_target is not None:
+                fk, fi = failed_target
+                _record_conversion_failure(
+                    fk,
+                    fi,
+                    f"Conversion worker failed for {fi.name}: {convert_broken_reason}",
+                )
+
+            for fut, (fk, fi) in list(convert_in_flight.items()):
+                if fut.cancel():
+                    convert_in_flight.pop(fut, None)
+                    _record_conversion_failure(
+                        fk,
+                        fi,
+                        f"Conversion worker pool crashed for {fi.name}: {convert_broken_reason}",
+                    )
+
+            while convert_queue:
+                qk, qi = convert_queue.popleft()
+                _record_conversion_failure(
+                    qk,
+                    qi,
+                    f"Conversion worker pool crashed for {qi.name}: {convert_broken_reason}",
+                )
+
+        def _process_inspection_result(
+            task: dict[str, Any],
+            result: Any,
+            error: BaseException | None,
+        ) -> None:
+            nonlocal inspect_done, content_stores_since_save
+            item: AssetBundle = task["item"]
+            before_integrity: tuple[int, str, str] = task["before_integrity"]
+            inventory_missing: bool = task["inventory_missing"]
+            was_downloaded_now: bool = task["was_downloaded_now"]
+            cached_before: BundleContentSummary | None = task["cached_before"]
+
+            if cancelled:
+                if isinstance(result, tuple) and len(result) == 2:
+                    _cs, obj_records = result
+                    del obj_records
+                return
+
+            if error is not None:
+                if isinstance(error, BrokenProcessPool):
+                    _handle_broken_inspect_pool(error, task)
+                    return
+                if effective_cancel_event.is_set() and (
+                    isinstance(error, ExternalProcessCancelledError)
+                    or "ExternalProcessCancelledError" in f"{type(error).__name__}: {error}"
+                ):
+                    return
+                inspect_done += 1
+                scan_failed_item_ids.add(id(item))
+                if content_filtering_active:
+                    summary.content_scan_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[CONTENT INDEX] Could not inspect {item.name}; "
+                        f"keeping the raw bundle rather than excluding it: "
+                        f"{type(error).__name__}: {error}",
+                    )
+                else:
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[ASSET INVENTORY] Could not inspect {item.name}: "
+                        f"{type(error).__name__}: {error}",
+                    )
+                if inventory is None or inventory_missing:
+                    summary.asset_inventory_failures += 1
+                _emit_inspect_progress(item.name)
+                _enqueue_conversion("asset_bundle", item)
+                return
+
+            content_summary, object_records = result
+            try:
+                after_integrity = _local_file_integrity(
+                    item.path,
+                    expected_size=item.size,
+                    manifest_content_md5=item.content_md5,
+                )
+                if after_integrity != before_integrity:
+                    raise RuntimeError(
+                        "Local bundle changed while content inspection was running."
+                    )
+                if inventory is not None and inventory_missing:
+                    object_count = inventory.index_bundle(
+                        truth_version=item.truth_version or self.version,
+                        manifest_name=item.manifest_name,
+                        raw_path=item.raw_path,
+                        original_name=item.original_name,
+                        pool_token=item.hash,
+                        manifest_content_md5=item.content_md5,
+                        expected_size=item.size,
+                        local_path=item.path,
+                        objects=object_records,
+                        expected_local_sha256=after_integrity[2],
+                        text_scan_status=content_summary.scan_status,
+                        text_bounds_profile="preview",
+                        typetree_fingerprint=pipeline_tt_fp,
+                    )
+                    summary.asset_inventory_indexed_bundles += 1
+                    summary.asset_inventory_indexed_objects += object_count
+                    _emit_log(
+                        callbacks,
+                        "info",
+                        f"[ASSET INVENTORY] Indexed {object_count} Unity object(s) "
+                        f"from {item.name}.",
+                    )
+                elif content_filtering_active and inventory is None:
+                    summary.asset_inventory_failures += 1
+            except Exception as integrity_exc:
+                inspect_done += 1
+                scan_failed_item_ids.add(id(item))
+                if content_filtering_active:
+                    summary.content_scan_failures += 1
+                if inventory is not None and inventory_missing:
+                    summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[CONTENT INDEX] Could not validate inspected bundle "
+                    f"{item.name}; keeping the raw file: {integrity_exc}",
+                )
+                _emit_inspect_progress(item.name)
+                _enqueue_conversion("asset_bundle", item)
+                return
+            finally:
+                del object_records
+
+            if content_index is not None:
+                content_index.store(
+                    item.hash,
+                    item.size,
+                    item.raw_path,
+                    item.name,
+                    content_summary,
+                    manifest_content_md5=item.content_md5,
+                    local_sha256=after_integrity[2],
+                    typetree_fingerprint=pipeline_tt_fp,
+                    persist=False,
+                )
+                if cached_before is None:
+                    summary.content_indexed_bundles += 1
+                content_stores_since_save += 1
+                if content_stores_since_save >= 25 and content_index.dirty:
+                    try:
+                        content_index.save()
+                        content_stores_since_save = 0
+                    except OSError as exc:
+                        summary.content_scan_failures += 1
+                        _emit_log(
+                            callbacks,
+                            "warn",
+                            f"[CONTENT INDEX] Could not save the local bundle index: {exc}",
+                        )
+
+            inspect_done += 1
+            _emit_inspect_progress(item.name)
+            _apply_profile_and_route(
+                item,
+                content_summary,
+                after_integrity=after_integrity,
+                was_downloaded_now=was_downloaded_now,
+            )
+
+        def _process_conversion_result(
+            kind: str,
+            item: AssetBundle | SoundFile | MovieFile,
+            result: Any,
+            error: BaseException | None,
+        ) -> None:
+            nonlocal convert_done, cancelled
+            if error is not None:
+                if isinstance(error, BrokenProcessPool):
+                    _handle_broken_convert_pool(error, (kind, item))
+                    return
+                if _is_external_process_cancelled(error, ()):
+                    cancelled = True
+                    summary.cancelled = True
+                    _emit_telemetry(
+                        callbacks,
+                        {
+                            "kind": "proc_settled",
+                            "target_id": item_canonical_telemetry_id(kind, item),
+                            "outcome": "cancelled",
+                            "name": item.name,
+                        },
+                    )
+                    return
+                _record_conversion_failure(
+                    kind,
+                    item,
+                    f"Conversion worker failed for {item.name}: "
+                    f"{type(error).__name__}: {error}",
+                )
+                return
+
+            result = result or {}
+            worker_errors = [
+                str(value) for value in (result.get("errors", ()) or ())
+            ]
+            if _is_external_process_cancelled(None, worker_errors):
+                cancelled = True
+                summary.cancelled = True
+                for level, message in result.get("logs", ()) or ():
+                    _emit_log(callbacks, level, message)
+                _emit_telemetry(
+                    callbacks,
+                    {
+                        "kind": "proc_settled",
+                        "target_id": item_canonical_telemetry_id(kind, item),
+                        "outcome": "cancelled",
+                        "name": item.name,
+                    },
+                )
+                return
+
+            convert_done += 1
+            summary.converted += int(result.get("converted", 0) or 0)
+            summary.skipped_convert += int(result.get("skipped", 0) or 0)
+            for level, message in result.get("logs", ()) or ():
+                _emit_log(callbacks, level, message)
+
+            if worker_errors:
+                summary.failed_converts += len(worker_errors)
+                summary.errors.extend(worker_errors)
+                for err_msg in worker_errors:
+                    _emit_log(callbacks, "error", f"  [CONV-FAIL] {err_msg}")
+                pending_failed_records.append(
+                    _failed_record_for_target(
+                        kind,
+                        item,
+                        failure_stage="conversion",
+                        error="; ".join(worker_errors),
+                        file_filter=file_filter,
+                        literal=literal,
+                        content_profile=content_profile,
+                    )
+                )
+            elif _conversion_enabled_for_kind(kind, settings):
+                pending_resolved_records.append(
+                    _failed_record_for_target(
+                        kind,
+                        item,
+                        failure_stage="conversion",
+                        error="",
+                        file_filter=file_filter,
+                        literal=literal,
+                        content_profile=content_profile,
+                    )
+                )
+            if not worker_errors:
+                if cleanup is not None:
+                    cleanup.converted(item, result)
+                _record_target(kind, item)
+
+            if sync_recorder is not None and id(item) in sync_state:
+                st = sync_state[id(item)]
+                if worker_errors:
+                    st["conversion_status"] = "failed"
+                    st["output_paths"] = ()
+                    st["error"] = classify_conversion_error_messages(
+                        worker_errors,
+                        redact_tokens=(str(getattr(item, "hash", "") or ""),),
+                    )
+                elif not _conversion_enabled_for_kind(kind, settings):
+                    st["conversion_status"] = "disabled"
+                    st["output_paths"] = ()
+                else:
+                    written_rel = [
+                        rel
+                        for p in (result.get("output_paths_written") or ())
+                        if (rel := safe_relative_posix(p, output_dir)) is not None
+                    ]
+                    existing_rel = [
+                        rel
+                        for p in (result.get("output_paths_existing") or ())
+                        if (rel := safe_relative_posix(p, output_dir)) is not None
+                    ]
+                    if written_rel or int(result.get("converted", 0) or 0) > 0:
+                        st["conversion_status"] = "written"
+                        st["output_paths"] = tuple(sorted(set(written_rel + existing_rel)))
+                    elif existing_rel:
+                        st["conversion_status"] = "skipped_existing"
+                        st["output_paths"] = tuple(sorted(set(existing_rel)))
+                    elif kind == "asset_bundle" and (
+                        content_profile == BundleContentProfile.IMAGES_ONLY.value
+                        or (
+                            settings.convert_images
+                            and not (
+                                settings.convert_text
+                                or settings.convert_storydata
+                                or settings.convert_spine
+                            )
+                        )
+                    ):
+                        st["conversion_status"] = "no_matching_images"
+                        st["output_paths"] = ()
+                    else:
+                        st["conversion_status"] = "skipped_by_policy"
+                        st["output_paths"] = ()
+
+            _emit_telemetry(
+                callbacks,
+                {
+                    "kind": "proc_settled",
+                    "target_id": item_canonical_telemetry_id(kind, item),
+                    "outcome": (
+                        "failed_convert"
+                        if worker_errors
+                        else (
+                            "converted"
+                            if int(result.get("converted", 0) or 0) > 0
+                            else "skipped_convert"
+                        )
+                    ),
+                    "name": item.name,
+                },
+            )
+            _emit_progress(
+                callbacks,
+                "convert",
+                convert_done,
+                max(convert_done, convert_scheduled_total),
+                item.name,
+                summary,
+            )
+
+        def _initiate_cancel() -> None:
+            nonlocal cancelled
+            if not cancelled:
+                cancelled = True
+                summary.cancelled = True
+                effective_cancel_event.set()
+                dl.cancel()
+                inspect_pool.signal_cancel()
+                convert_pool.signal_cancel()
+                inspect_queue.clear()
+                convert_queue.clear()
+                for fut in tuple(download_in_flight):
+                    if fut.cancel():
+                        download_in_flight.pop(fut, None)
+                for fut in tuple(inspect_in_flight):
+                    if fut.cancel():
+                        inspect_in_flight.pop(fut, None)
+                for fut in tuple(convert_in_flight):
+                    if fut.cancel():
+                        convert_in_flight.pop(fut, None)
+
+        dl: RobustDownloader | None = None
+        download_pool: ThreadPoolExecutor | None = None
+        inspect_pool: _StreamingStagePool | None = None
+        convert_pool: _StreamingStagePool | None = None
+        try:
+            dl = RobustDownloader(
+                settings,
+                cancel_event=effective_cancel_event,
+                on_log=callbacks.on_log if callbacks else None,
+                telemetry=getattr(callbacks, "transfer_mailbox", None),
+            )
+            _emit_telemetry(
+                callbacks,
+                {
+                    "kind": "batch_start",
+                    "dl_targets": [
+                        (
+                            item_canonical_telemetry_id(k, it),
+                            max(0, int(getattr(it, "size", 0) or 0)),
+                        )
+                        for k, it in targets
+                    ],
+                    "proc_ids": compute_proc_eligible(
+                        targets, settings=settings, needs_stage2=needs_stage2
+                    ),
+                    "stage2_enabled": needs_stage2,
+                },
+            )
+
+            download_pool = ThreadPoolExecutor(max_workers=download_workers)
+            inspect_pool = _StreamingStagePool(
+                _inspect_bundle_content_worker,
+                max_workers=inspect_workers,
+                cancel_event=effective_cancel_event,
+                pass_cancel_event=True,
+                unitypy_lock_mode="always",
+            )
+            convert_pool = _StreamingStagePool(
+                _convert_target_worker,
+                max_workers=convert_workers,
+                cancel_event=effective_cancel_event,
+                pass_cancel_event=True,
+                unitypy_lock_mode="asset_bundle",
+            )
+
+            _emit_stage(
+                callbacks,
+                f"Streaming Pipeline: {summary.total_targets} target(s) "
+                f"(DL={download_workers}, Inspect={inspect_workers if needs_stage2 else 0}, "
+                f"Conv={convert_workers if settings.enable_convert else 0})...",
+            )
+            _emit_log(
+                callbacks,
+                "info",
+                f"[Pipeline] Streaming {summary.total_targets} target(s) "
+                f"(mode={settings.mode.value}, dl_workers={download_workers}, "
+                f"inspect_workers={inspect_workers if needs_stage2 else 0}, "
+                f"convert_workers={convert_workers if settings.enable_convert else 0})...",
+            )
+
+            next_target_idx = 0

@@ -1,0 +1,423 @@
+"""Decoupled Master DB Browser & Character Map view.
+
+Strictly isolated under G-09: imports only stdlib, Tkinter/ttk, ``.palette``,
+and ``.tooltips``. All SQLite I/O, thread dispatch, and settings resolution are
+owned by the application layer.
+"""
+from __future__ import annotations
+
+import sys
+import tkinter as tk
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
+from .palette import COLORS
+from .tooltips import HoverTooltip
+
+PAGE_SIZE_CHOICES: tuple[int, ...] = (50, 100, 250, 500, 1000)
+DEFAULT_PAGE_SIZE = 100
+MAX_SQL_HISTORY = 20
+_BATCH_SIZE = 200
+_MAX_TREE_ROWS = 5_000
+
+
+@dataclass(frozen=True)
+class DbTableQueryRequest:
+    table_name: str
+    page: int = 0
+    page_size: int = DEFAULT_PAGE_SIZE
+    search: str = ""
+    column_filter_text: str = ""
+    sort_column: str | None = None
+    sort_desc: bool = False
+    hide_empty_cols: bool = False
+    exact_column_filter: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class DbSqlRequest:
+    sql: str
+
+
+@dataclass(frozen=True)
+class DbCharacterMapRequest:
+    query: str
+
+
+@dataclass(frozen=True)
+class DbTableExportRequest:
+    table_name: str
+    destination: str
+    search: str = ""
+    column_filter_text: str = ""
+    sort_column: str | None = None
+    sort_desc: bool = False
+    visible_columns: tuple[str, ...] | None = None
+    overwrite: bool = True
+    exact_column_filter: tuple[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class DbSqlExportRequest:
+    destination: str
+    columns: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+    overwrite: bool = True
+
+
+def _format_size(size_bytes: int) -> str:
+    if size_bytes >= 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f} MiB"
+    if size_bytes >= 1024:
+        return f"{size_bytes / 1024:.1f} KiB"
+    return f"{size_bytes} B"
+
+
+def _mono_font() -> tuple[str, int]:
+    return ("Consolas", 9) if sys.platform == "win32" else ("Monospace", 9)
+
+
+def _write_readonly_text(widget: tk.Text, content: str) -> None:
+    widget.configure(state="normal")
+    try:
+        widget.delete("1.0", "end")
+        widget.insert("1.0", content)
+    finally:
+        widget.configure(state="disabled")
+
+
+class DbBrowserTab:
+    """Own the read-only DB Browser widgets, popups, history, and A-17 cleanup."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        on_refresh_overview: Callable[[], None],
+        on_query_table: Callable[[DbTableQueryRequest], None],
+        on_load_schema: Callable[[str], None],
+        on_find_references: Callable[[str, str, str | None], None],
+        on_global_search: Callable[[str], None],
+        on_run_sql: Callable[[DbSqlRequest], None],
+        on_load_character: Callable[[DbCharacterMapRequest], None],
+        on_export_table_csv: Callable[[DbTableExportRequest], None],
+        on_export_sql_csv: Callable[[DbSqlExportRequest], None],
+        on_export_unit_jsonl: Callable[[int], None] | None = None,
+        pick_save_file: Callable[..., str] | None = None,
+        notify_info: Callable[[str, str], None] | None = None,
+        notify_error: Callable[[str, str], None] | None = None,
+        colors: Mapping[str, str] = COLORS,
+    ) -> None:
+        self._on_refresh_overview = on_refresh_overview
+        self._on_query_table = on_query_table
+        self._on_load_schema = on_load_schema
+        self._on_find_references = on_find_references
+        self._on_global_search = on_global_search
+        self._on_run_sql = on_run_sql
+        self._on_load_character = on_load_character
+        self._on_export_table_csv = on_export_table_csv
+        self._on_export_sql_csv = on_export_sql_csv
+        self._on_export_unit_jsonl = on_export_unit_jsonl
+        self._pick_save_file = pick_save_file or filedialog.asksaveasfilename
+        self._notify_info = notify_info
+        self._notify_error = notify_error
+        self._colors = colors
+
+        self._disposed = False
+        self._db_available = False
+        self._suppress_table_select = False
+        self._trace_bindings: list[tuple[tk.Variable, str]] = []
+        self._tooltips: list[HoverTooltip] = []
+        self._aux_windows: dict[str, tk.Toplevel] = {}
+        self._aux_traces: dict[str, list[tuple[tk.Variable, str]]] = {}
+        self._exact_column_filter: tuple[str, str] | None = None
+        self._suppress_col_filter_edit = False
+
+        self._table_filter_after_id: str | None = None
+        self._data_render_after_id: str | None = None
+        self._sql_render_after_id: str | None = None
+        self._data_render_gen = 0
+        self._sql_render_gen = 0
+
+        self._tables: tuple[tuple[str, int, int], ...] = ()
+        self._selected_table: str | None = None
+        self._current_page = 0
+        self._page_count = 0
+        self._total_rows = 0
+        self._sort_column: str | None = None
+        self._sort_desc = False
+        self._all_columns: tuple[str, ...] = ()
+        self._visible_columns: tuple[str, ...] = ()
+        self._full_rows: tuple[tuple[str, ...], ...] = ()
+
+        self._sql_history: list[str] = []
+        self._last_sql_columns: tuple[str, ...] = ()
+        self._last_sql_rows: tuple[tuple[str, ...], ...] = ()
+
+        self._current_unit_id: int | None = None
+        self._prev_unit_id: int | None = None
+        self._next_unit_id: int | None = None
+
+        self.frame = ttk.Frame(parent, padding=(4, 2))
+        self.frame.columnconfigure(0, weight=1)
+        self.frame.rowconfigure(1, weight=1)
+
+        self._build_top_toolbar()
+        self._build_main_panes()
+        self._attach_tooltips()
+        self._sync_controls()
+
+        self.frame.bind("<Destroy>", self._on_destroy, add="+")
+
+    @property
+    def is_disposed(self) -> bool:
+        return self._disposed
+
+    @property
+    def active_unit_id(self) -> int | None:
+        return self._current_unit_id
+
+    def _watch(self, variable: tk.Variable, callback: Callable[..., None]) -> None:
+        token = variable.trace_add("write", callback)
+        self._trace_bindings.append((variable, token))
+
+    def _add_tooltip(self, widget: tk.Widget, text: str) -> None:
+        tip = HoverTooltip(widget, lambda _event, msg=text: msg, delay_ms=90)
+        self._tooltips.append(tip)
+
+    def _build_top_toolbar(self) -> None:
+        bar = ttk.Frame(self.frame, style="Card.TFrame", padding=(4, 2))
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        bar.columnconfigure(0, weight=1)
+
+        self.db_summary_var = tk.StringVar(
+            master=self.frame,
+            value="Open DB Browser or click Refresh to inspect the active Master DB.",
+        )
+        self.db_summary_label = ttk.Label(
+            bar,
+            textvariable=self.db_summary_var,
+            style="Card.TLabel",
+            width=1,
+            anchor="w",
+        )
+        self.db_summary_label.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.btn_refresh_db = ttk.Button(
+            bar, text="Refresh", command=self._handle_refresh_click
+        )
+        self.btn_refresh_db.grid(row=0, column=1, padx=(0, 4))
+
+        self.btn_quick_find = ttk.Button(
+            bar, text="Quick Find", command=self.open_quick_find
+        )
+        self.btn_quick_find.grid(row=0, column=2, padx=(0, 6))
+
+        self.global_search_var = tk.StringVar(master=self.frame)
+        self.global_search_entry = ttk.Entry(
+            bar, textvariable=self.global_search_var, width=14
+        )
+        self.global_search_entry.grid(row=0, column=3, padx=(0, 4))
+        self.global_search_entry.bind("<Return>", lambda _event: self._submit_global_search())
+
+        self.btn_global_search = ttk.Button(
+            bar, text="Search All", command=self._submit_global_search
+        )
+        self.btn_global_search.grid(row=0, column=4)
+
+    def _build_main_panes(self) -> None:
+        self.main_paned = ttk.Panedwindow(self.frame, orient="horizontal")
+        self.main_paned.grid(row=1, column=0, sticky="nsew")
+
+        # Left pane: filterable table sidebar
+        left_pane = ttk.Frame(self.main_paned, width=190)
+        left_pane.columnconfigure(0, weight=1)
+        left_pane.rowconfigure(1, weight=1)
+
+        self.table_filter_var = tk.StringVar(master=self.frame)
+        self.table_filter_entry = ttk.Entry(
+            left_pane, textvariable=self.table_filter_var, width=18
+        )
+        self.table_filter_entry.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 3))
+        self._watch(self.table_filter_var, self._schedule_table_filter)
+
+        self.table_tree = ttk.Treeview(
+            left_pane,
+            columns=("table", "rows"),
+            show="headings",
+            selectmode="browse",
+            height=5,
+        )
+        self.table_tree.heading("table", text="Table")
+        self.table_tree.heading("rows", text="Rows")
+        self.table_tree.column("table", width=120, minwidth=95, anchor="w", stretch=True)
+        self.table_tree.column("rows", width=55, minwidth=45, anchor="e", stretch=False)
+        table_scroll = ttk.Scrollbar(
+            left_pane, orient="vertical", command=self.table_tree.yview
+        )
+        self.table_tree.configure(yscrollcommand=table_scroll.set)
+        self.table_tree.grid(row=1, column=0, sticky="nsew")
+        table_scroll.grid(row=1, column=1, sticky="ns")
+        self.table_tree.bind("<<TreeviewSelect>>", self._on_table_tree_select)
+
+        # Right pane: inner Section.TNotebook with Table / SQL Console / Character Map
+        right_pane = ttk.Frame(self.main_paned)
+        right_pane.columnconfigure(0, weight=1)
+        right_pane.rowconfigure(0, weight=1)
+
+        self.workspace_notebook = ttk.Notebook(right_pane, style="Section.TNotebook")
+        self.workspace_notebook.grid(row=0, column=0, sticky="nsew")
+
+        self.table_subtab = ttk.Frame(self.workspace_notebook, padding=(3, 2))
+        self.sql_subtab = ttk.Frame(self.workspace_notebook, padding=(3, 2))
+        self.char_subtab = ttk.Frame(self.workspace_notebook, padding=(3, 2))
+
+        self._build_table_subtab()
+        self._build_sql_subtab()
+        self._build_character_subtab()
+
+        self.workspace_notebook.add(self.table_subtab, text="Table")
+        self.workspace_notebook.add(self.sql_subtab, text="SQL Console")
+        self.workspace_notebook.add(self.char_subtab, text="Character Map")
+
+        self.main_paned.add(left_pane, weight=0)
+        self.main_paned.add(right_pane, weight=1)
+
+    def _build_table_subtab(self) -> None:
+        tab = self.table_subtab
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(2, weight=1)
+
+        # Row 0: search + column filter + Apply + hide empty
+        row0 = ttk.Frame(tab)
+        row0.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        row0.columnconfigure(1, weight=1)
+        row0.columnconfigure(3, weight=2)
+
+        ttk.Label(row0, text="Search:").grid(row=0, column=0, sticky="w", padx=(0, 3))
+        self.row_search_var = tk.StringVar(master=self.frame)
+        self.row_search_entry = ttk.Entry(row0, textvariable=self.row_search_var, width=11)
+        self.row_search_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.row_search_entry.bind("<Return>", lambda _event: self._apply_table_filters())
+
+        ttk.Label(row0, text="Col:").grid(row=0, column=2, sticky="w", padx=(0, 3))
+        self.col_filter_var = tk.StringVar(master=self.frame)
+        self._watch(self.col_filter_var, self._on_column_filter_edit)
+        self.col_filter_entry = ttk.Entry(row0, textvariable=self.col_filter_var, width=15)
+        self.col_filter_entry.grid(row=0, column=3, sticky="ew", padx=(0, 6))
+        self.col_filter_entry.bind("<Return>", lambda _event: self._apply_table_filters())
+
+        self.btn_apply_table_filter = ttk.Button(
+            row0, text="Filter", command=self._apply_table_filters
+        )
+        self.btn_apply_table_filter.grid(row=0, column=4, padx=(0, 6))
+
+        self.hide_empty_var = tk.BooleanVar(master=self.frame, value=False)
+        self.hide_empty_check = ttk.Checkbutton(
+            row0,
+            text="Hide 0/empty",
+            variable=self.hide_empty_var,
+            command=self._on_hide_empty_toggled,
+        )
+        self.hide_empty_check.grid(row=0, column=5, sticky="w")
+
+        # Row 1: page size + pagination + Schema / Follow / CSV
+        row1 = ttk.Frame(tab)
+        row1.grid(row=1, column=0, sticky="ew", pady=(0, 2))
+        row1.columnconfigure(4, weight=1)
+
+        self.page_size_var = tk.StringVar(master=self.frame, value=str(DEFAULT_PAGE_SIZE))
+        self.page_size_combo = ttk.Combobox(
+            row1,
+            textvariable=self.page_size_var,
+            values=[str(v) for v in PAGE_SIZE_CHOICES],
+            state="readonly",
+            width=5,
+        )
+        self.page_size_combo.grid(row=0, column=0, padx=(0, 4))
+        self.page_size_combo.bind(
+            "<<ComboboxSelected>>", lambda _event: self._on_page_size_changed(), add="+"
+        )
+
+        self.btn_prev_page = ttk.Button(row1, text="Prev", command=self._prev_page)
+        self.btn_prev_page.grid(row=0, column=1, padx=(0, 3))
+
+        self.page_info_var = tk.StringVar(master=self.frame, value="Select a table")
+        self.page_info_label = ttk.Label(
+            row1, textvariable=self.page_info_var, style="Muted.TLabel"
+        )
+        self.page_info_label.grid(row=0, column=2, padx=(2, 4))
+
+        self.btn_next_page = ttk.Button(row1, text="Next", command=self._next_page)
+        self.btn_next_page.grid(row=0, column=3, padx=(0, 6))
+
+        ttk.Frame(row1).grid(row=0, column=4, sticky="ew")
+
+        self.btn_schema = ttk.Button(row1, text="Schema", command=self._request_schema)
+        self.btn_schema.grid(row=0, column=5, padx=(0, 4))
+
+        self.btn_follow_value = ttk.Button(
+            row1, text="Follow", command=self._open_follow_value_picker
+        )
+        self.btn_follow_value.grid(row=0, column=6, padx=(0, 4))
+
+        self.btn_export_table_csv = ttk.Button(
+            row1, text="CSV...", command=self._export_table_csv
+        )
+        self.btn_export_table_csv.grid(row=0, column=7)
+
+        # Row 2: vertical paned table + compact row details
+        self.table_paned = ttk.Panedwindow(tab, orient="vertical")
+        self.table_paned.grid(row=2, column=0, sticky="nsew")
+
+        grid_box = ttk.Frame(self.table_paned)
+        grid_box.columnconfigure(0, weight=1)
+        grid_box.rowconfigure(0, weight=1)
+
+        self.data_tree = ttk.Treeview(
+            grid_box,
+            columns=(),
+            show="headings",
+            selectmode="browse",
+            height=4,
+        )
+        data_y = ttk.Scrollbar(grid_box, orient="vertical", command=self.data_tree.yview)
+        data_x = ttk.Scrollbar(grid_box, orient="horizontal", command=self.data_tree.xview)
+        self.data_tree.configure(yscrollcommand=data_y.set, xscrollcommand=data_x.set)
+        self.data_tree.grid(row=0, column=0, sticky="nsew")
+        data_y.grid(row=0, column=1, sticky="ns")
+        data_x.grid(row=1, column=0, sticky="ew")
+        self.data_tree.bind("<<TreeviewSelect>>", self._on_data_row_selected)
+
+        detail_box = ttk.Frame(self.table_paned)
+        detail_box.columnconfigure(0, weight=1)
+        detail_box.rowconfigure(0, weight=1)
+
+        self.row_detail_text = tk.Text(
+            detail_box,
+            height=2,
+            wrap="word",
+            bg=self._colors["input_bg"],
+            fg=self._colors["text"],
+            insertbackground=self._colors["text"],
+            relief="flat",
+            font=_mono_font(),
+            state="disabled",
+        )
+        detail_y = ttk.Scrollbar(
+            detail_box, orient="vertical", command=self.row_detail_text.yview
+        )
+        self.row_detail_text.configure(yscrollcommand=detail_y.set)
+        self.row_detail_text.grid(row=0, column=0, sticky="nsew")
+        detail_y.grid(row=0, column=1, sticky="ns")
+        _write_readonly_text(
+            self.row_detail_text,
+            "Select a table row to inspect all columns (including hidden 0/empty columns).",
+        )
+
+        self.table_paned.add(grid_box, weight=3)
+        self.table_paned.add(detail_box, weight=1)
+

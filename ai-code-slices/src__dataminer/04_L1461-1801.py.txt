@@ -1,0 +1,341 @@
+    @property
+    def cysp2skel(self) -> Cysp2Skel:
+        base_dir = self._settings.resolve_output_dir()
+        if Dataminer._cysp2skel is None or Dataminer._cysp_base_dir != base_dir:
+            Dataminer._cysp_base_dir = base_dir
+            Dataminer._cysp2skel = Cysp2Skel(
+                base_dir / "a/spine/unitanimation", self.mdb
+            )
+        return Dataminer._cysp2skel
+
+    def refresh_manifests(self) -> None:
+        """Clear in-memory manifest caches so subsequent calls re-read."""
+        self._asset_manifest.clear_cache()
+        self._sound_manifest.clear_cache()
+        self._movie_manifest.clear_cache()
+
+    def get_manifests(
+        self,
+        match: str = "",
+        *,
+        literal: bool = False,
+        downloader: RobustDownloader | None = None,
+        mode: DownloadMode | None = None,
+        base_dir: Path | None = None,
+    ) -> list[Manifest | SoundManifest | MovieManifest]:
+        resolved_base = base_dir if base_dir is not None else self._settings.resolve_output_dir()
+        self._asset_manifest.bind_downloader(downloader, mode, base_dir=resolved_base)
+        self._sound_manifest.bind_downloader(downloader, mode, base_dir=resolved_base)
+        self._movie_manifest.bind_downloader(downloader, mode, base_dir=resolved_base)
+
+        regex = compile_filter(match, literal=literal)
+        manifests: list[Manifest | SoundManifest | MovieManifest] = []
+        for asset_sub in self._asset_manifest.get_files(match, literal=literal):
+            asset_sub.bind_downloader(downloader, mode, base_dir=resolved_base)
+            manifests.append(asset_sub)
+
+        for extra in (self._sound_manifest, self._movie_manifest):
+            if regex is None or regex.search(extra.name):
+                manifests.append(extra)
+        return manifests
+
+    def list_available_manifests(
+        self,
+        *,
+        settings: RuntimeSettings | None = None,
+        force_refresh: bool = False,
+        callbacks: DatamineCallbacks | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[Manifest | SoundManifest | MovieManifest]:
+        active = settings or self._settings
+        if force_refresh:
+            self.refresh_manifests()
+        dl = RobustDownloader(
+            active,
+            cancel_event=cancel_event,
+            on_log=callbacks.on_log if callbacks else None,
+            telemetry=getattr(callbacks, "transfer_mailbox", None),
+        )
+        mode = DownloadMode.REDOWNLOAD if force_refresh else DownloadMode.SKIP
+        try:
+            return self.get_manifests(
+                "",
+                downloader=dl,
+                mode=mode,
+                base_dir=active.resolve_output_dir(),
+            )
+        finally:
+            dl.close()
+
+    @classmethod
+    def list_bundles_readonly(
+        cls,
+        *,
+        manifest_filter: str,
+        assetbundle_filter: str = "",
+        bundle_names: frozenset[str] | None = None,
+        file_filter: str = "",
+        except_filter: str = "",
+        literal: bool = False,
+        version: int | None = None,
+        settings: RuntimeSettings | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> BundleInventoryResult:
+        """List published CDN manifest entries strictly in memory with zero disk writes."""
+        try:
+            manifest_regex = compile_filter(manifest_filter, literal=literal)
+            if bundle_names is None:
+                bundle_regex = compile_filter(assetbundle_filter, literal=literal)
+            else:
+                bundle_regex = None
+            file_regex = compile_filter(file_filter, literal=literal)
+            except_terms = parse_exclude_terms(except_filter)
+        except ValueError as exc:
+            return BundleInventoryResult(
+                status="error",
+                truth_version=str(version) if version is not None else None,
+                manifest_filter=manifest_filter,
+                manifests_matched=(),
+                complete=False,
+                error=classify_exception(exc, default_stage="request"),
+            )
+
+        active = settings if settings is not None else RuntimeSettings()
+        warnings: list[str] = []
+        resolved_version: int | None = version
+        if resolved_version is None:
+            try:
+                ver_res = version_finder.get_latest_version_detailed(
+                    Config.host,
+                    on_log=on_log,
+                    cancel_event=cancel_event,
+                    persist_cache=False,
+                )
+                resolved_version = ver_res.version
+                if not ver_res.confirmed:
+                    warnings.append(
+                        f"Live TruthVersion could not be confirmed; using {ver_res.source} {ver_res.version}."
+                    )
+            except (KeyboardInterrupt, version_finder.VersionDetectionCancelled) as exc:
+                return BundleInventoryResult(
+                    status="cancelled",
+                    truth_version=None,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="cancelled"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BundleInventoryResult(
+                    status="error",
+                    truth_version=None,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="version"),
+                )
+
+        version_str = str(resolved_version)
+        dl = RobustDownloader(active, cancel_event=cancel_event, on_log=on_log)
+        try:
+            top_parse_errors: list[str] = []
+            try:
+                asset_index = AssetManifest(resolved_version, downloader=dl)
+                sub_manifests = asset_index.read_in_memory(dl, parse_errors=top_parse_errors)
+            except (KeyboardInterrupt, DownloadCancelledError) as exc:
+                return BundleInventoryResult(
+                    status="cancelled",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="cancelled"),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BundleInventoryResult(
+                    status="error",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=classify_exception(exc, default_stage="manifest"),
+                )
+
+            complete = True
+            first_error: CliJsonError | None = None
+            if top_parse_errors:
+                complete = False
+                warnings.extend(top_parse_errors[:10])
+                if len(top_parse_errors) > 10:
+                    warnings.append(
+                        f"Skipped {len(top_parse_errors) - 10} additional malformed manifest_assetmanifest row(s)."
+                    )
+                first_error = CliJsonError(
+                    stage="manifest",
+                    cause_code="unknown",
+                    retryable="unknown",
+                    message=(
+                        f"manifest_assetmanifest had {len(top_parse_errors)} malformed row(s); "
+                        "inventory may be incomplete."
+                    ),
+                )
+
+            matched_manifests: list[Manifest | SoundManifest | MovieManifest] = []
+            for sub in sub_manifests:
+                if manifest_regex is None or manifest_regex.search(sub.name):
+                    matched_manifests.append(sub)
+            for extra in (
+                SoundManifest(resolved_version, downloader=dl),
+                MovieManifest(resolved_version, downloader=dl),
+            ):
+                if manifest_regex is None or manifest_regex.search(extra.name):
+                    matched_manifests.append(extra)
+
+            if not matched_manifests:
+                return BundleInventoryResult(
+                    status="no_manifest",
+                    truth_version=version_str,
+                    manifest_filter=manifest_filter,
+                    manifests_matched=(),
+                    complete=False,
+                    warnings=tuple(warnings),
+                    error=first_error
+                    or CliJsonError(
+                        stage="manifest",
+                        cause_code="bad_request",
+                        retryable=False,
+                        message=f"No manifests matched filter '{manifest_filter}' for TruthVersion {version_str}.",
+                    ),
+                )
+
+            entries: list[BundleInventoryEntry] = []
+            matched_names = tuple(m.name for m in matched_manifests)
+            for manifest in matched_manifests:
+                if cancel_event is not None and cancel_event.is_set():
+                    return BundleInventoryResult(
+                        status="cancelled",
+                        truth_version=version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=matched_names,
+                        complete=False,
+                        entries=tuple(entries),
+                        warnings=tuple(warnings),
+                        error=CliJsonError(
+                            stage="cancelled",
+                            cause_code="cancelled",
+                            retryable=False,
+                            message="Bundle listing cancelled by user.",
+                        ),
+                    )
+                sub_parse_errors: list[str] = []
+                try:
+                    raw_items = manifest.read_in_memory(dl, parse_errors=sub_parse_errors)
+                except (KeyboardInterrupt, DownloadCancelledError) as exc:
+                    return BundleInventoryResult(
+                        status="cancelled",
+                        truth_version=version_str,
+                        manifest_filter=manifest_filter,
+                        manifests_matched=matched_names,
+                        complete=False,
+                        entries=tuple(entries),
+                        warnings=tuple(warnings),
+                        error=classify_exception(exc, default_stage="cancelled"),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    complete = False
+                    err = classify_exception(exc, default_stage="manifest")
+                    if first_error is None:
+                        first_error = err
+                    warnings.append(f"Failed to read manifest {manifest.name}: {err.message}")
+                    continue
+
+                if sub_parse_errors:
+                    complete = False
+                    warnings.extend(sub_parse_errors[:10])
+                    if len(sub_parse_errors) > 10:
+                        warnings.append(
+                            f"Skipped {len(sub_parse_errors) - 10} additional malformed row(s) in {manifest.name}."
+                        )
+                    if first_error is None:
+                        first_error = CliJsonError(
+                            stage="manifest",
+                            cause_code="unknown",
+                            retryable="unknown",
+                            message=(
+                                f"Manifest {manifest.name} had {len(sub_parse_errors)} malformed row(s); "
+                                "inventory may be incomplete."
+                            ),
+                        )
+
+                if isinstance(manifest, Manifest):
+                    if bundle_names is not None:
+                        selected = [item for item in raw_items if item.name in bundle_names]
+                    elif bundle_regex is not None:
+                        selected = [item for item in raw_items if bundle_regex.search(item.name)]
+                    else:
+                        selected = list(raw_items)
+                else:
+                    if file_regex is not None:
+                        selected = [item for item in raw_items if file_regex.search(item.name)]
+                    else:
+                        selected = list(raw_items)
+
+                included, _excluded = exclude_files_by_terms(selected, except_terms)
+                for item in included:
+                    entries.append(
+                        BundleInventoryEntry(
+                            name=str(item.name),
+                            raw_path=_manifest_raw_path(item),
+                            manifest=manifest.name,
+                            kind=_manifest_item_kind(item),
+                            size_bytes=normalize_optional_size(getattr(item, "size", None)),
+                            content_md5=normalize_optional_md5(getattr(item, "content_md5", None)),
+                        )
+                    )
+
+            name_counts: dict[str, int] = {}
+            for entry in entries:
+                name_counts[entry.name] = name_counts.get(entry.name, 0) + 1
+            dup_names = [name for name, cnt in name_counts.items() if cnt > 1]
+            for dup_name in dup_names[:10]:
+                warnings.append(
+                    f"Duplicate literal bundle name detected ({name_counts[dup_name]} entries): {dup_name}"
+                )
+            if len(dup_names) > 10:
+                warnings.append(
+                    f"{len(dup_names) - 10} additional duplicate literal bundle name(s) detected."
+                )
+
+            if complete:
+                status = "ok"
+                final_error = None
+            elif entries:
+                status = "partial"
+                final_error = first_error
+            else:
+                status = "error"
+                final_error = first_error or CliJsonError(
+                    stage="manifest",
+                    cause_code="unknown",
+                    retryable="unknown",
+                    message="Failed to build complete bundle inventory.",
+                )
+
+            return BundleInventoryResult(
+                status=status,
+                truth_version=version_str,
+                manifest_filter=manifest_filter,
+                manifests_matched=matched_names,
+                complete=complete,
+                entries=tuple(entries),
+                warnings=tuple(warnings),
+                error=final_error,
+            )
+        finally:
+            dl.close()
+

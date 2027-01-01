@@ -1,0 +1,453 @@
+from __future__ import annotations
+
+import gc
+import inspect
+import threading
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import version_finder
+from .abc.abstract_manifest_file import AbstractManifestFile
+from .asset_bundle import AssetBundle
+from .asset_inventory import (
+    INVENTORY_FILENAME,
+    AssetInventory,
+    _local_file_integrity,
+)
+from .bundle_content_index import (
+    BundleContentIndex,
+    BundleContentProfile,
+    BundleContentSummary,
+)
+from .cli_json_reports import (
+    BundleInventoryEntry,
+    BundleInventoryResult,
+    BundleSyncItemResult,
+    CliJsonError,
+    IntegrityCheckReport,
+    classify_conversion_error_messages,
+    classify_exception,
+    normalize_optional_md5,
+    normalize_optional_size,
+    safe_relative_posix,
+)
+from .config import (
+    legacy_master_candidates,
+    APP_ROOT,
+    HAS_UNITYPY,
+    MASTER_DB_SOURCE_OFFICIAL_CDB,
+    MAX_DOWNLOAD_WORKERS,
+    Config,
+    DownloadMode,
+    RuntimeSettings,
+    available_cpu_count,
+    get_master_db_path,
+    runtime_state_path,
+)
+from .cysp2skel import Cysp2Skel
+from .dataminer_workers import (
+    _IN_PROCESS_UNITYPY_LOCK,  # noqa: F401
+    _ORIG_CONVERT_TARGET_WORKER,  # noqa: F401
+    _ORIG_INSPECT_BUNDLE_CONTENT_WORKER,  # noqa: F401
+    MAX_BUNDLE_INSPECTION_WORKERS,
+    _convert_file,  # noqa: F401
+    _convert_target_worker,
+    _get_process_pool_cancel_event,  # noqa: F401
+    _initialize_process_pool_cancel_event,  # noqa: F401
+    _inspect_bundle_content_worker,
+    _is_external_process_cancelled,
+    _run_thread_convert_worker,  # noqa: F401
+    _StreamingStagePool,
+)
+from .dataminer_workers import (
+    _bundle_inspection_worker_count as _bundle_inspection_worker_count_impl,
+)
+from .dataminer_workers import (
+    _conversion_worker_count as _conversion_worker_count_impl,
+)
+from .dataminer_workers import (
+    _iter_worker_results as _iter_worker_results_impl,
+)
+from .db_updater import MASTER_DB_PATH, DatabaseUpdater, bundled_database_candidates
+from .download_handoff import (
+    is_cdb_or_sig_path,
+    queue_item_identity,
+    validate_queue_match,
+)
+from .downloader import (
+    DownloadCancelledError,
+    RobustDownloader,
+    TransferTelemetryMailbox,
+)
+from .failed_task_store import (
+    FAILED_TASKS_LOCK as _FAILED_TASKS_LOCK,
+)
+from .failed_task_store import (
+    clear_failed_records as _clear_failed_records_at_path,
+)
+from .failed_task_store import (
+    failed_record_for_target as _failed_record_for_target,
+)
+from .failed_task_store import (
+    failed_record_identity as _failed_record_identity,  # noqa: F401
+)
+from .failed_task_store import (
+    failed_tasks_process_lock as _failed_tasks_process_lock,
+)
+from .failed_task_store import (
+    load_failed_records as _load_failed_records_at_path,
+)
+from .failed_task_store import (
+    save_failed_records as _save_failed_records_at_path,
+)
+from .files import CdbFile, MovieFile, SoundFile
+from .files.file_container import (
+    compile_filter,
+    exclude_files_by_terms,
+    filter_files_by_cdn_path,
+    parse_exclude_terms,
+)
+from .local_bundle_reuse import LocalBundleReuseIndex, LocalReuseCancelled
+from .local_convert_planner import (
+    build_local_conversion_record,
+    prepare_local_conversion_plan,
+)
+from .local_convert_planner import (
+    conversion_enabled_for_kind as _conversion_enabled_for_kind,
+)
+from .local_convert_planner import (
+    discover_local_conversion_files as _discover_local_conversion_files,  # noqa: F401
+)
+from .manifests import AssetManifest, Manifest, MovieManifest, SoundManifest
+from .mdb import MDB
+from .metadata_asset_links import (
+    MetadataAssetMatch,
+    MetadataAssetQuery,
+    _format_manifest_item_path,
+    _is_cdb_or_sig_item,
+    build_exact_regex,
+    build_metadata_search_plan,
+)
+from .metadata_catalog import MetadataCatalog
+from .metadata_unity_links import (
+    build_metadata_unity_link_rows,
+    collect_metadata_japanese_texts,
+)
+from .process_control import ExternalProcessCancelledError
+from .progress_telemetry import (
+    canonical_telemetry_target_id,
+    compute_proc_eligible,
+    item_canonical_telemetry_id,
+)
+from .raw_cleanup import RawCleanup
+from .retry_planner import (
+    build_cdn_conversion_retry_jobs,
+    build_cdn_download_retry_batch,
+    build_retry_telemetry_plan,
+    plan_cdn_conversion_retry_group,
+    plan_retry_groups,
+)
+from .retry_planner import (
+    build_retry_target as _build_retry_target,  # noqa: F401
+)
+from .typetree_provider import load_typetree_provider
+
+
+MAX_METADATA_CDN_QUERIES = 64
+
+
+def _metadata_manifest_kind(manifest: object) -> str:
+    """Return the supported manifest kind, including compatible test doubles."""
+    class_name = type(manifest).__name__
+    if isinstance(manifest, SoundManifest) or class_name == "SoundManifest":
+        return "sound"
+    if isinstance(manifest, MovieManifest) or class_name == "MovieManifest":
+        return "movie"
+    if isinstance(manifest, Manifest) or class_name == "Manifest":
+        return "asset_bundle"
+    return ""
+
+
+@dataclass
+class DataminePreview:
+    matched_manifests: list[str] = field(default_factory=list)
+    bundles: list[AssetBundle] = field(default_factory=list)
+    sounds: list[SoundFile] = field(default_factory=list)
+    movies: list[MovieFile] = field(default_factory=list)
+    excluded_targets: int = 0
+    except_terms: tuple[str, ...] = ()
+    content_profile: str = BundleContentProfile.ALL.value
+    request_key: tuple[Any, ...] = ()
+    content_filtered_bundles: int = 0
+    unknown_content_bundles: int = 0
+    unknown_content_skipped: int = 0
+    indexed_local_bundles: int = 0
+    content_scan_failures: int = 0
+    asset_inventory_indexed_bundles: int = 0
+    asset_inventory_indexed_objects: int = 0
+    asset_inventory_failures: int = 0
+    # Appended to preserve positional compatibility of the pre-existing fields.
+    cdb_files: list[CdbFile] = field(default_factory=list)
+    manifest_errors: list[tuple[str, str, BaseException | None]] = field(default_factory=list)
+    cancelled: bool = False
+    policy_skipped_bundles: list[AssetBundle] = field(default_factory=list)
+    resolved_version: int | None = None
+
+    @property
+    def total_files(self) -> int:
+        return len(self.bundles) + len(self.cdb_files) + len(self.sounds) + len(self.movies)
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            sum(b.size for b in self.bundles)
+            + sum(item.size for item in self.cdb_files)
+            + sum(s.size for s in self.sounds)
+            + sum(m.size for m in self.movies)
+        )
+
+
+@dataclass
+class DatamineSummary:
+    total_targets: int = 0
+    downloaded: int = 0
+    skipped: int = 0
+    failed_downloads: int = 0
+    converted: int = 0
+    skipped_convert: int = 0
+    failed_converts: int = 0
+    cancelled: bool = False
+    errors: list[str] = field(default_factory=list)
+    excluded_targets: int = 0
+    content_filtered_bundles: int = 0
+    content_indexed_bundles: int = 0
+    content_scan_failures: int = 0
+    unknown_content_skipped: int = 0
+    asset_inventory_indexed_bundles: int = 0
+    asset_inventory_indexed_objects: int = 0
+    asset_inventory_failures: int = 0
+    cdb_post_summary: dict[str, Any] | None = None
+    satisfied_target_keys: list[tuple[str, str, str]] = field(default_factory=list)
+    excluded_target_keys: list[tuple[str, str, str]] = field(default_factory=list)
+    satisfied_queue_identities: list[tuple[str, ...]] = field(default_factory=list)
+    excluded_queue_identities: list[tuple[str, ...]] = field(default_factory=list)
+    downloaded_bytes: int = 0
+    unmeasured_downloads: int = 0
+
+
+@dataclass
+class _ResolvedTarget:
+    """One manifest object may satisfy multiple independently validated selections."""
+    delta_key: tuple[str, str, str]
+    queue_identities: list[tuple[str, ...]]
+
+
+def _manifest_raw_path(item: Any) -> str:
+    raw = getattr(item, "raw_path", None)
+    if raw is None or not str(raw).strip():
+        raw = getattr(item, "_path", "")
+    return str(raw or "").replace("\\", "/")
+
+
+def _target_identity_key(kind: str, item: Any, manifest_name: str = "") -> tuple[str, str, str]:
+    manifest_name = manifest_name or str(getattr(item, "manifest_name", "") or "")
+    if not manifest_name:
+        if kind == "sound":
+            manifest_name = "soundmanifest"
+        elif kind == "movie":
+            manifest_name = "movie2manifest"
+    raw_path = _manifest_raw_path(item)
+    cdn_path = Path(raw_path).as_posix() if raw_path else str(getattr(item, "name", "") or "")
+    return (
+        str(kind or "").casefold(),
+        manifest_name.casefold(),
+        cdn_path.replace("\\", "/").casefold(),
+    )
+
+
+@dataclass
+class DatamineCallbacks:
+    """Optional hooks for GUI / progress UIs without coupling core logic to Tkinter."""
+
+    on_log: Callable[[str, str], None] | None = None  # (level, message)
+    on_stage: Callable[[str], None] | None = None
+    on_progress: Callable[[str, int, int, str, DatamineSummary], None] | None = None
+    transfer_mailbox: TransferTelemetryMailbox | None = None
+    on_telemetry: Callable[[dict[str, Any]], None] | None = None
+
+
+def _preview_request_key(
+    manifest_filter: str,
+    assetbundle_filter: str,
+    file_filter: str,
+    except_terms: tuple[str, ...],
+    literal: bool,
+    settings: RuntimeSettings,
+    resolved_version: int,
+    cdn_path_filter: str = "*",
+    bundle_names: frozenset[str] | None = None,
+) -> tuple[Any, ...]:
+    return (
+        manifest_filter,
+        assetbundle_filter,
+        file_filter,
+        except_terms,
+        literal,
+        str(cdn_path_filter or "*").strip().casefold(),
+        settings.asset_content_profile,
+        settings.skip_unindexed_content_bundles,
+        str(getattr(settings, "typetree_path", "") or "").strip(),
+        str(settings.resolve_output_dir()),
+        settings.version,
+        resolved_version,
+        tuple(sorted(bundle_names)) if bundle_names is not None else None,
+    )
+
+
+def _manifest_item_kind(item: Any) -> str:
+    if isinstance(item, CdbFile):
+        return "cdb"
+    if isinstance(item, SoundFile):
+        return "sound"
+    if isinstance(item, MovieFile):
+        return "movie"
+    return "asset_bundle"
+
+
+def _download_integrity_outcome(
+    status: str,
+    effective_mode: DownloadMode,
+    expected_size: int,
+    content_md5: str,
+    exc: BaseException | None,
+    pool_token: str,
+) -> tuple[str, IntegrityCheckReport, CliJsonError | None]:
+    norm_md5 = normalize_optional_md5(content_md5)
+    has_size = (
+        isinstance(expected_size, int)
+        and not isinstance(expected_size, bool)
+        and expected_size > 0
+    )
+    if status == "downloaded":
+        passed: bool | None = True if (has_size or norm_md5 is not None) else None
+        return (
+            "downloaded",
+            IntegrityCheckReport(
+                size_checked=has_size,
+                md5_checked=norm_md5 is not None,
+                passed=passed,
+            ),
+            None,
+        )
+    if status == "skipped":
+        if effective_mode == DownloadMode.SKIP_ANY:
+            return ("skipped", IntegrityCheckReport(False, False, None), None)
+        if has_size or norm_md5 is not None:
+            return (
+                "reused_cache",
+                IntegrityCheckReport(
+                    size_checked=has_size,
+                    md5_checked=norm_md5 is not None,
+                    passed=True,
+                ),
+                None,
+            )
+        return ("skipped", IntegrityCheckReport(False, False, None), None)
+    if status == "cancelled":
+        err = (
+            classify_exception(exc, default_stage="cancelled", redact_tokens=(pool_token,))
+            if exc is not None
+            else CliJsonError("cancelled", "cancelled", False, "Download cancelled by user.")
+        )
+        return ("cancelled", IntegrityCheckReport(False, False, None), err)
+    if exc is not None:
+        err = classify_exception(exc, default_stage="download", redact_tokens=(pool_token,))
+        if err.cause_code == "integrity_mismatch":
+            is_md5_err = "md5" in str(exc).casefold()
+            checks = IntegrityCheckReport(
+                size_checked=has_size,
+                md5_checked=bool(norm_md5 is not None and is_md5_err),
+                passed=False,
+            )
+        else:
+            checks = IntegrityCheckReport(False, False, None)
+        return ("failed", checks, err)
+    return (
+        "failed",
+        IntegrityCheckReport(False, False, None),
+        CliJsonError("download", "unknown", "unknown", "Download failed."),
+    )
+
+
+def _bundle_identity(bundle: AssetBundle) -> str:
+    """Stable identity for distinguishing this run's new downloads from existing files."""
+    return f"{bundle.hash.casefold()}|{bundle.raw_path.casefold()}"
+
+
+def _inventory_needs_reindex(inventory_contains: bool, text_scan_current: bool) -> bool:
+    """Re-index absent bundles and existing bundles scanned by an older extractor."""
+    return not inventory_contains or not text_scan_current
+
+
+
+def _iter_worker_results(
+    worker: Callable[[Any], Any],
+    jobs: list[Any],
+    *,
+    max_workers: int,
+    cancel_event: threading.Event | None = None,
+):
+    """Yield bounded process-pool results while preserving src.dataminer monkeypatch seams."""
+    yield from _iter_worker_results_impl(
+        worker,
+        jobs,
+        max_workers=max_workers,
+        cancel_event=cancel_event,
+        cpu_count_fn=available_cpu_count,
+    )
+
+
+_DEFAULT_ITER_WORKER_RESULTS = _iter_worker_results
+
+
+def _bundle_inspection_worker_count(
+    settings: RuntimeSettings, task_count: int
+) -> int:
+    """Bound concurrent per-bundle inspection independently from download/conversion."""
+    return _bundle_inspection_worker_count_impl(
+        settings,
+        task_count,
+        conversion_worker_count_fn=_conversion_worker_count,
+        max_inspection_workers=MAX_BUNDLE_INSPECTION_WORKERS,
+    )
+
+
+def _conversion_worker_count(settings: RuntimeSettings, task_count: int) -> int:
+    return _conversion_worker_count_impl(
+        settings,
+        task_count,
+        cpu_count_fn=available_cpu_count,
+    )
+
+
+def _emit_log(
+    callbacks: DatamineCallbacks | None, level: str, message: str
+) -> None:
+    if callbacks is not None and callbacks.on_log is not None:
+        callbacks.on_log(level, message)
+    else:
+        print(message)
+
+
+def _emit_stage(callbacks: DatamineCallbacks | None, stage: str) -> None:
+    if callbacks is not None and callbacks.on_stage is not None:
+        callbacks.on_stage(stage)
+
+

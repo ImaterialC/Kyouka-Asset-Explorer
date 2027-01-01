@@ -1,0 +1,488 @@
+def _discover_unity_bundles(
+    input_path: Path,
+    limits: UnityExportLimits,
+) -> _BundleDiscoveryResult:
+    """Walk input_path safely under G-07 allowlist + magic rules."""
+    _reject_link_components(input_path)
+    if not input_path.exists():
+        return _BundleDiscoveryResult(
+            bundles=[],
+            skipped_count=0,
+            skipped_reasons={},
+            run_warnings=[],
+            fatal_error=f"Input path does not exist: {input_path}",
+            source_canonicals=set(),
+            source_dev_inos=set(),
+        )
+
+    skipped_count = 0
+    skipped_reasons: dict[str, int] = {}
+    run_warnings: list[str] = []
+    source_canonicals: set[str] = set()
+    source_dev_inos: set[tuple[int, int]] = set()
+
+    def _note_skip(reason: str) -> None:
+        nonlocal skipped_count
+        skipped_count += 1
+        skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+
+    if input_path.is_file():
+        st = input_path.lstat()
+        if _is_reparse_or_symlink(input_path) or not stat.S_ISREG(st.st_mode):
+            return _BundleDiscoveryResult(
+                bundles=[],
+                skipped_count=0,
+                skipped_reasons={},
+                run_warnings=[],
+                fatal_error=f"Input must be a regular non-symlink file: {input_path}",
+                source_canonicals=source_canonicals,
+                source_dev_inos=source_dev_inos,
+            )
+        source_canonicals.add(_canonical(input_path))
+        if st.st_ino:
+            source_dev_inos.add((st.st_dev, st.st_ino))
+        ext_reason = _check_non_unity_extension(input_path)
+        if ext_reason is not None:
+            return _BundleDiscoveryResult(
+                bundles=[],
+                skipped_count=1,
+                skipped_reasons={ext_reason: 1},
+                run_warnings=[],
+                fatal_error=f"Unsupported direct input file ({ext_reason}): {input_path.name}",
+                source_canonicals=source_canonicals,
+                source_dev_inos=source_dev_inos,
+            )
+        magic_reason = _sniff_forbidden_magic(input_path)
+        if magic_reason is not None:
+            return _BundleDiscoveryResult(
+                bundles=[],
+                skipped_count=1,
+                skipped_reasons={magic_reason: 1},
+                run_warnings=[],
+                fatal_error=f"Rejected non-Unity file header ({magic_reason}): {input_path.name}",
+                source_canonicals=source_canonicals,
+                source_dev_inos=source_dev_inos,
+            )
+        return _BundleDiscoveryResult(
+            bundles=[(input_path.resolve(), input_path.name)],
+            skipped_count=0,
+            skipped_reasons={},
+            run_warnings=[],
+            fatal_error=None,
+            source_canonicals=source_canonicals,
+            source_dev_inos=source_dev_inos,
+        )
+
+    if not input_path.is_dir():
+        return _BundleDiscoveryResult(
+            bundles=[],
+            skipped_count=0,
+            skipped_reasons={},
+            run_warnings=[],
+            fatal_error=f"Input path is neither a regular file nor a directory: {input_path}",
+            source_canonicals=source_canonicals,
+            source_dev_inos=source_dev_inos,
+        )
+
+    resolved_root = input_path.resolve()
+    bundles: list[tuple[Path, str]] = []
+    # os.walk materializes an entire directory before yielding its first entry.
+    pending_dirs = [resolved_root]
+    scanned_entries = 0
+    while pending_dirs:
+        current_dir = pending_dirs.pop()
+        files: list[Path] = []
+        subdirs: list[Path] = []
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                if scanned_entries >= limits.max_scan_entries:
+                    run_warnings.append(
+                        f"Reached max_scan_entries limit ({limits.max_scan_entries})."
+                    )
+                    pending_dirs.clear()
+                    break
+                scanned_entries += 1
+                candidate = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    if _is_reparse_or_symlink(candidate):
+                        _note_skip("symlink_directory")
+                    else:
+                        subdirs.append(candidate)
+                else:
+                    files.append(candidate)
+        if not run_warnings:
+            pending_dirs.extend(sorted(subdirs, key=lambda p: p.name, reverse=True))
+
+        for candidate in sorted(files, key=lambda p: p.name):
+            if _is_reparse_or_symlink(candidate):
+                _note_skip("symlink_file")
+                continue
+            try:
+                st = candidate.lstat()
+            except OSError:
+                _note_skip("stat_error")
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                _note_skip("non_regular_file")
+                continue
+            if st.st_ino:
+                source_dev_inos.add((st.st_dev, st.st_ino))
+            else:
+                # Paths are the only alias evidence on filesystems without inodes.
+                source_canonicals.add(_canonical(candidate))
+            ext_reason = _check_non_unity_extension(candidate)
+            if ext_reason is not None:
+                _note_skip(ext_reason)
+                continue
+            magic_reason = _sniff_forbidden_magic(candidate)
+            if magic_reason is not None:
+                _note_skip(magic_reason)
+                continue
+
+            if len(bundles) >= limits.max_files:
+                run_warnings.append(
+                    f"Reached max_files limit ({limits.max_files}); remaining bundles were not scanned."
+                )
+                return _BundleDiscoveryResult(
+                    bundles=bundles,
+                    skipped_count=skipped_count,
+                    skipped_reasons=skipped_reasons,
+                    run_warnings=run_warnings,
+                    fatal_error=None,
+                    source_canonicals=source_canonicals,
+                    source_dev_inos=source_dev_inos,
+                )
+
+            source_canonicals.add(_canonical(candidate))
+            resolved_file = candidate.resolve()
+            try:
+                rel_path = resolved_file.relative_to(resolved_root).as_posix()
+            except ValueError:
+                _note_skip("outside_input_root")
+                continue
+            bundles.append((resolved_file, rel_path))
+
+    return _BundleDiscoveryResult(
+        bundles=bundles,
+        skipped_count=skipped_count,
+        skipped_reasons=skipped_reasons,
+        run_warnings=run_warnings,
+        fatal_error=None,
+        source_canonicals=source_canonicals,
+        source_dev_inos=source_dev_inos,
+    )
+
+
+def _requested_formats(export_format: str) -> tuple[str, ...]:
+    fmt = str(export_format or "csv").strip().casefold()
+    if fmt not in VALID_EXPORT_FORMATS:
+        raise ValueError(
+            f"Unsupported export_format {export_format!r}; expected one of {sorted(VALID_EXPORT_FORMATS)}."
+        )
+    if fmt == "all":
+        return ("csv", "tsv", "json")
+    return (fmt,)
+
+
+def export_unity_bundle_texts(
+    input_path: Path | str,
+    export_dir: Path | str,
+    *,
+    export_format: str = "csv",
+    include_non_japanese: bool = False,
+    overwrite: bool = False,
+    max_objects: int = 100_000,
+    report_json_path: Path | str | None = None,
+    limits: UnityExportLimits | None = None,
+    typetree_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Extract JP text corpus from one local Unity bundle or directory tree.
+
+    Streams rows into staged ``unity_jp_text.{csv,tsv,json}`` files alongside a
+    recursively zero-JP-sanitized ``unity_jp_coverage.json`` (and optional
+    ``report_json_path``) and promotes all outputs in one rollback-capable
+    atomic transaction.
+    """
+    if limits is not None:
+        active_limits = limits
+    else:
+        if isinstance(max_objects, bool) or not isinstance(max_objects, int) or max_objects <= 0:
+            raise ValueError("max_objects must be a positive integer.")
+        active_limits = UnityExportLimits(max_objects_per_bundle=max_objects)
+    requested_fmts = _requested_formats(export_format)
+    src_path = Path(input_path).expanduser()
+    out_dir = Path(export_dir).expanduser()
+    report_target = (
+        Path(report_json_path).expanduser()
+        if report_json_path is not None and str(report_json_path).strip()
+        else None
+    )
+
+    inspected_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    provider = DISABLED_TYPETREE_PROVIDER
+    discovery_limit_hit = False
+
+    def _base_failed_report(
+        message: str,
+        *,
+        skipped: int = 0,
+        reasons: dict[str, int] | None = None,
+        discovered: int = 0,
+        failed: int = 0,
+        warnings: list[str] | None = None,
+        bundle_list: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return _sanitize_no_jp(
+            {
+                "schema_version": UNITY_EXPORT_SCHEMA_VERSION,
+                "inspected_at_utc": inspected_at,
+                "application_version": __version__,
+                "outcome": "failed",
+                "exit_code": 1,
+                "message": message,
+                "input_path": str(src_path),
+                "export_dir": str(out_dir),
+                "export_format": str(export_format),
+                "include_non_japanese": bool(include_non_japanese),
+                "overwrite": bool(overwrite),
+                "typetree_provider_mode": provider.mode,
+                "typetree_provider_status": provider.status,
+                "discovery_truncated": discovery_limit_hit,
+                "typetree_fingerprint": provider.typetree_fingerprint,
+                "discovered_unity_files": discovered,
+                "processed_bundles": 0,
+                "partial_bundles": 0,
+                "failed_bundles": failed,
+                "skipped_non_unity_files": skipped,
+                "skipped_non_unity_reasons": dict(sorted((reasons or {}).items())),
+                "total_rows": 0,
+                "total_text_bytes": 0,
+                "unique_jp_strings": 0,
+                "unique_jp_strings_at_least": False,
+                "category_counts": {
+                    "story": 0,
+                    "consttext": 0,
+                    "subtitle": 0,
+                    "lipsyncothers": 0,
+                    "uitext": 0,
+                    "text_asset": 0,
+                    "monobehaviour": 0,
+                },
+                "payload_kind_counts": {},
+                "truncated_objects": 0,
+                "truncation_reasons": [],
+                "text_decode_failures": 0,
+                "story_parse_failures": 0,
+                "story_decode_warnings": 0,
+                "unparsed_monobehaviour_count": 0,
+                "unparsed_monobehaviour_classes": {},
+                "run_limit_warnings": list(warnings or []),
+                "outputs": {},
+                "bundles": list(bundle_list or []),
+            }
+        )
+
+    try:
+        discovery = _discover_unity_bundles(src_path, active_limits)
+    except (CdbError, OSError, ValueError) as exc:
+        return _base_failed_report(str(exc))
+
+    bundles = discovery.bundles
+    skipped_count = discovery.skipped_count
+    skipped_reasons = discovery.skipped_reasons
+    run_warnings = discovery.run_warnings
+    fatal_err = discovery.fatal_error
+    discovery_limit_hit = bool(run_warnings)
+
+    if fatal_err is not None:
+        return _base_failed_report(fatal_err, skipped=skipped_count, reasons=skipped_reasons)
+
+    # Validate output directory and pairwise-distinct output paths + O(N) source collision check.
+    try:
+        _reject_link_components(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if _is_reparse_or_symlink(out_dir) or not out_dir.is_dir():
+            raise CdbError("path_safety", f"Export directory must be a non-symlink directory: {out_dir}")
+        data_targets: dict[str, Path] = {
+            fmt: out_dir / f"unity_jp_text.{fmt}" for fmt in requested_fmts
+        }
+        coverage_target = out_dir / "unity_jp_coverage.json"
+
+        output_map: dict[str, Path | None] = {
+            "coverage_json": coverage_target,
+            "report_json": report_target,
+        }
+        for fmt, target in data_targets.items():
+            output_map[f"data_{fmt}"] = target
+        _ensure_distinct_paths(output_map)
+
+        resolved_src_root = src_path.resolve() if discovery_limit_hit and src_path.is_dir() else None
+        for out_label, out_path in output_map.items():
+            if out_path is None:
+                continue
+            if _canonical(out_path) in discovery.source_canonicals:
+                raise CdbError(
+                    "path_safety",
+                    f"Path collision: {out_label} aliases an input source file ({out_path}).",
+                )
+            if os.path.lexists(out_path) and not _is_reparse_or_symlink(out_path):
+                out_st = out_path.lstat()
+                if out_st.st_ino and (out_st.st_dev, out_st.st_ino) in discovery.source_dev_inos:
+                    raise CdbError(
+                        "path_safety",
+                        f"Path collision: {out_label} aliases an input source file ({out_path}).",
+                    )
+                if resolved_src_root is not None:
+                    resolved_out = out_path.resolve(strict=False)
+                    if resolved_out.is_relative_to(resolved_src_root):
+                        raise CdbError(
+                            "path_safety",
+                            f"Path collision: {out_label} resides inside a partially-walked input directory ({out_path}).",
+                        )
+
+        for target in (*data_targets.values(), coverage_target):
+            _validate_output_target(target, overwrite=overwrite, stage="atomic_output_write")
+        if report_target is not None:
+            _reject_link_components(report_target.parent)
+            report_target.parent.mkdir(parents=True, exist_ok=True)
+            _validate_output_target(report_target, overwrite=overwrite, stage="report_write")
+    except (CdbError, OSError, ValueError) as exc:
+        return _base_failed_report(str(exc), skipped=skipped_count, reasons=skipped_reasons)
+
+    unitypy = _get_unitypy()
+    if unitypy is None:
+        return _base_failed_report(
+            "UnityPy is not installed. Install project dependencies before running --export-unity-text.",
+            skipped=skipped_count,
+            reasons=skipped_reasons,
+        )
+
+    try:
+        provider = load_typetree_provider(typetree_path, strict=False)
+    except Exception as exc:
+        err_msg = f"TypeTree provider error: {type(exc).__name__}: {exc}"[:300]
+        provider = TypeTreeProvider(
+            mode="error",
+            status="error",
+            active=False,
+            typetree_path=str(typetree_path or ""),
+            warnings=(err_msg,),
+            error=err_msg,
+        )
+    if provider.warnings:
+        for warn in provider.warnings:
+            if warn not in run_warnings:
+                run_warnings.append(warn)
+    provider_degraded = provider.mode != "none" and provider.status in {
+        "unavailable_dependency",
+        "error",
+    }
+
+    writers = _StreamingExportWriters(data_targets)
+    try:
+        writers.open()
+    except OSError as exc:
+        return _base_failed_report(
+            f"Unable to open staged output files: {exc}",
+            skipped=skipped_count,
+            reasons=skipped_reasons,
+        )
+
+    total_input_bytes = 0
+    total_rows = 0
+    total_text_bytes = 0
+    unique_digests: set[bytes] = set()
+    unique_digests_capped = False
+    category_counts = {
+        "story": 0,
+        "consttext": 0,
+        "subtitle": 0,
+        "lipsyncothers": 0,
+        "uitext": 0,
+        "text_asset": 0,
+        "monobehaviour": 0,
+    }
+    payload_kind_counts: dict[str, int] = {}
+    truncated_objects = 0
+    truncation_reasons_set: set[str] = set()
+    text_decode_failures = 0
+    story_parse_failures = 0
+    story_decode_warnings = 0
+    unparsed_monobehaviour_count = 0
+    unparsed_monobehaviour_classes: dict[str, int] = {}
+    bundle_reports: list[dict[str, Any]] = []
+    processed_bundles = 0
+    partial_bundles = 0
+    failed_bundles = 0
+    run_limit_hit = False
+
+    def _emit_row(
+        *,
+        bundle_rel_path: str,
+        serialized_file_key: str,
+        path_id: int,
+        source_table: str,
+        category_key: str,
+        record_key: str,
+        record_title: str,
+        full_field_path: str,
+        occurrence_index: int,
+        source_text: str,
+        context: dict[str, Any],
+    ) -> bool:
+        nonlocal total_rows, total_text_bytes, unique_digests_capped, run_limit_hit
+        text_bytes = len(source_text.encode("utf-8", errors="replace"))
+        if total_rows >= active_limits.max_total_rows:
+            if not run_limit_hit:
+                run_warnings.append(
+                    f"Reached max_total_rows limit ({active_limits.max_total_rows}); remaining rows were not exported."
+                )
+            run_limit_hit = True
+            return False
+        if total_text_bytes + text_bytes > active_limits.max_total_text_bytes:
+            if not run_limit_hit:
+                run_warnings.append(
+                    f"Reached max_total_text_bytes limit ({active_limits.max_total_text_bytes}); remaining rows were not exported."
+                )
+            run_limit_hit = True
+            return False
+
+        entry_id = _canonical_entry_id(
+            bundle_rel_path,
+            serialized_file_key,
+            path_id,
+            full_field_path,
+            occurrence_index,
+        )
+        source_sha256 = hashlib.sha256(
+            source_text.encode("utf-8", errors="replace")
+        ).hexdigest()
+        full_context = dict(context)
+        full_context["source_text_sha256"] = source_sha256
+        entry = {
+            "entry_id": entry_id,
+            "source_language": "ja",
+            "target_language": "en",
+            "source_table": source_table,
+            "record_key": record_key,
+            "record_title": record_title,
+            "field_path": full_field_path,
+            "source_text": source_text,
+            "translation": "",
+            "context": full_context,
+        }
+        writers.write_entry(entry)
+        total_rows += 1
+        total_text_bytes += text_bytes
+        category_counts[category_key] = category_counts.get(category_key, 0) + 1
+        if contains_japanese_text(source_text):
+            digest16 = hashlib.sha256(
+                source_text.encode("utf-8", errors="replace")
+            ).digest()[:16]
+            if digest16 not in unique_digests:
+                if len(unique_digests) < active_limits.max_unique_digests:
+                    unique_digests.add(digest16)
+                else:
+                    unique_digests_capped = True
+        return True
+

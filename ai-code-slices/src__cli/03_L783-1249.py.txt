@@ -1,0 +1,467 @@
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__} - GUI & CLI",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--app-version",
+        action="version",
+        version=f"PriconneRe:TL — Kyouka Asset Explorer v{__version__}",
+        help="Show the application version and exit",
+    )
+    parser.add_argument("--gui", action="store_true", help="Launch the desktop GUI (default)")
+    parser.add_argument("--cli", action="store_true", help="Launch the interactive terminal menu")
+    config_group = parser.add_mutually_exclusive_group()
+    config_group.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Use default settings without reading kyouka_config.json or CWD config files",
+    )
+    config_group.add_argument(
+        "--config",
+        metavar="PATH",
+        default=None,
+        help="Load settings from an explicit JSON configuration file",
+    )
+    parser.add_argument("--manifest", help="Filter manifest names")
+    parser.add_argument("--bundle", default="", help="Filter asset bundles")
+    parser.add_argument(
+        "--bundle-list",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Path to a UTF-8 newline-separated file of exact literal bundle names to match "
+            "(mutually exclusive with --bundle and --literal)"
+        ),
+    )
+    parser.add_argument(
+        "--list-bundles",
+        action="store_true",
+        help="List matching published CDN manifest entries read-only without downloading files or writing to disk",
+    )
+    parser.add_argument("--file", default="", help="Filter files inside bundles, audio, or video")
+    parser.add_argument(
+        "--content-profile",
+        choices=BundleContentProfile.choices(),
+        help=(
+            "Select AssetBundle contents: all, text_story, story, text, images, or spine. "
+            "Unknown bundles are downloaded once and indexed unless strict cache-only mode is enabled."
+        ),
+    )
+    parser.add_argument(
+        "--skip-unindexed-content-bundles",
+        action="store_true",
+        help="Strict cache-only mode: skip AssetBundles with no cached content index (may miss new text).",
+    )
+    parser.add_argument(
+        "--except",
+        dest="except_filter",
+        default="",
+        help="Skip downloadable filenames containing any comma-separated keyword (case-insensitive)",
+    )
+    parser.add_argument(
+        "--literal",
+        action="store_true",
+        help="Use literal search instead of regular expressions",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=[m.value for m in DownloadMode],
+        help="Existing file handling mode: skip, skip_any, or redownload",
+    )
+    parser.add_argument(
+        "--convert",
+        action="store_true",
+        help="Enable conversion for this CLI run",
+    )
+    parser.add_argument(
+        "--no-convert",
+        action="store_true",
+        help="Disable conversion (raw downloads only)",
+    )
+    parser.add_argument("--workers", type=int, help="Number of parallel download workers")
+    parser.add_argument(
+        "--convert-workers",
+        type=int,
+        help="Number of parallel parsing/conversion worker processes (1-8)",
+    )
+    parser.add_argument("--version", type=int, help="Override TruthVersion manually")
+    parser.add_argument("--output", help="Download folder, new atlas output directory, or JSONL destination")
+    unit_export = parser.add_argument_group("Per-Unit Master DB corpus export")
+    unit_export.add_argument(
+        "--export-unit-jsonl",
+        type=int,
+        default=None,
+        metavar="UNIT_ID",
+        help="Stream all Japanese Master DB entries linked to one Unit ID into --output JSONL",
+    )
+    unit_export.add_argument(
+        "--db",
+        default=None,
+        metavar="PATH",
+        help="Explicit read-only Master DB SQLite path for --export-unit-jsonl (defaults to active DB)",
+    )
+    unit_export.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow atomic overwrite of an existing --output file for --export-unit-jsonl",
+    )
+    names = parser.add_argument_group("Canonical bundle name utility")
+    operations = names.add_mutually_exclusive_group()
+    operations.add_argument("--normalize-bundle-names", metavar="DIR",
+                            help="Preview adding canonical prefixes to local .unity3d files")
+    operations.add_argument("--revert-bundle-names", metavar="DIR",
+                            help="Preview undoing the latest rename batch")
+    names.add_argument("--bundle-family", choices=VALID_RENAME_MODES,
+                       help="Normalize a family recursively or detect both under DIR/a (default auto)")
+    names.add_argument("--batch-id", metavar="ID", help="Choose a rename batch to revert")
+    names.add_argument("--apply", action="store_true", help="Apply the rename or revert to disk")
+    atlas = parser.add_argument_group("Offline PNG atlas utility")
+    actions = atlas.add_mutually_exclusive_group()
+    actions.add_argument("--atlas-slice", metavar="META", help="Slice upright PNGs into --output")
+    actions.add_argument("--atlas-compare", metavar="META", help="Compare with --atlas-target")
+    actions.add_argument("--atlas-rebuild", metavar="META", help="Rebuild PNG pages into --output")
+    atlas.add_argument("--atlas-page", metavar="PNG", help="Override a single input page")
+    atlas.add_argument("--atlas-target", metavar="META_OR_FOLDER", help="Atlas or tight sprite folder")
+    atlas.add_argument("--atlas-target-page", metavar="PNG", help="Override a single target page")
+    atlas.add_argument("--atlas-sprites", metavar="DIR", help="Partial tight replacements for Rebuild")
+    atlas.add_argument("--restore-canvas", action="store_true", help="Restore margins for Slice inspection")
+    parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Retry failed files recorded in failed_tasks.json",
+    )
+    parser.add_argument(
+        "--explain",
+        help="Explain an asset name, codename, Story ID, or Unit ID using the glossary, then exit",
+    )
+    parser.add_argument(
+        "--resolve-alias",
+        metavar="QUERY",
+        help=(
+            "Resolve a character, costume variant, Romaji, or feature alias using the "
+            "read-only alias catalog, print structured JSON, then exit"
+        ),
+    )
+    parser.add_argument(
+        "--alias-db",
+        metavar="PATH",
+        help="Optional read-only master.db or decoded 0003.cdb SQLite path for --resolve-alias",
+    )
+    parser.add_argument(
+        "--validate-sample",
+        metavar="PATH",
+        help="Run the read-only Parser Validation Lab on one local sample file",
+    )
+    parser.add_argument(
+        "--inspect-cdb",
+        "--extract-cdb",
+        dest="inspect_cdb",
+        metavar="PATH",
+        help="Run the read-only Coneshell V3 CDB inspector on one local .cdb/.sig sample",
+    )
+    parser.add_argument(
+        "--export-cdb-text",
+        metavar="PATH",
+        help="Read-only standalone non-Story text extraction from a V3 .cdb or decoded obfuscated .sqlite",
+    )
+    parser.add_argument(
+        "--export-unity-text",
+        metavar="PATH",
+        help="Read-only standalone streaming JP text corpus export from a local .unity3d/.asset file or directory",
+    )
+    parser.add_argument(
+        "--unity-overwrite",
+        action="store_true",
+        help="Allow atomic overwrite of existing --export-unity-text output files",
+    )
+    parser.add_argument(
+        "--include-non-japanese",
+        action="store_true",
+        help="Include non-Japanese decoded strings in --export-unity-text outputs",
+    )
+    parser.add_argument(
+        "--typetree-path",
+        metavar="PATH",
+        help=(
+            "Optional read-only TypeTree JSON file/folder or DummyDll folder/file "
+            "for stripped MonoBehaviour inspection/extraction"
+        ),
+    )
+    parser.add_argument(
+        "--export-dir",
+        metavar="PATH",
+        help="Destination directory for --export-cdb-text or --export-unity-text outputs and coverage JSON",
+    )
+    parser.add_argument(
+        "--export-format",
+        choices=("csv", "tsv", "json", "all"),
+        default=None,
+        help="Output format for --export-cdb-text or --export-unity-text (default: csv)",
+    )
+    parser.add_argument(
+        "--export-categories",
+        metavar="LIST",
+        help=(
+            "Comma-separated subset of homescreen,guildhouse,skill,monster,item,equipment,"
+            "ex_equipment,furniture,caravan,profile_ui,talent_knight,abyss_deep or 'all' (default: all 12)"
+        ),
+    )
+    parser.add_argument(
+        "--export-scope",
+        choices=("tier1", "tier1_plus_residual", "full_jp"),
+        default=None,
+        help=(
+            "Extraction scope for --export-cdb-text: 'tier1' (default, 12 curated categories), "
+            "'tier1_plus_residual' (Tier 1 + all remaining JP text), or 'full_jp' (anchor-free all JP text)"
+        ),
+    )
+    parser.add_argument(
+        "--expected-size",
+        type=int,
+        help="Optional manifest byte size for --validate-sample / --inspect-cdb",
+    )
+    parser.add_argument(
+        "--expected-md5",
+        help="Optional 32-character manifest content MD5 (not the CDN pool token)",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        help="Optional 64-character expected input SHA-256 for --validate-sample / --inspect-cdb",
+    )
+    parser.add_argument(
+        "--expected-output-sha256",
+        help="Optional 64-character expected decoded SQLite SHA-256 for V3 CDB inspection",
+    )
+    parser.add_argument(
+        "--cdb-cert",
+        metavar="PATH",
+        help="Optional 472-byte VFS certificate for V3 CDB RSA verification",
+    )
+    parser.add_argument(
+        "--cdb-tally",
+        metavar="PATH",
+        help="Optional 524-byte tally for V3 CDB RSA verification (first 472 bytes used)",
+    )
+    parser.add_argument(
+        "--cdb-skip-signature",
+        action="store_true",
+        help="Explicitly skip V3 CDB RSA verification (outcome is partial; exit code 2)",
+    )
+    parser.add_argument(
+        "--cdb-output",
+        metavar="PATH",
+        help="Optional destination path to atomically promote validated V3 SQLite output",
+    )
+    parser.add_argument(
+        "--cdb-overwrite",
+        action="store_true",
+        help="Allow atomic overwrite of an existing --cdb-output regular file",
+    )
+    parser.add_argument(
+        "--report-json",
+        "--report",
+        dest="report_json",
+        metavar="PATH",
+        help="Optional JSON report destination for --validate-sample / --inspect-cdb / --export-cdb-text / --export-unity-text",
+    )
+    parser.add_argument(
+        "--max-objects",
+        type=int,
+        default=100_000,
+        help="Maximum Unity objects to inspect (default: 100000; capped at 1000000)",
+    )
+    parser.add_argument(
+        "--max-text-samples",
+        type=int,
+        default=20,
+        help="Maximum Japanese text samples to include in the JSON report (default: 20; capped at 100)",
+    )
+    parser.add_argument(
+        "--update-master-db",
+        action="store_true",
+        help="Check CDN/provider freshness and update the active Master DB headlessly, then exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit one UTF-8 JSON object for bundle naming, atlas, --export-unit-jsonl, --update-master-db, --list-bundles, or --manifest",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force Master DB re-fetch or local rebuild even if already current (requires --update-master-db)",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Check Master DB freshness without downloading or modifying local files (requires --update-master-db)",
+    )
+    parser.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Max seconds to wait for the Master DB update lock (default: 30; requires --update-master-db)",
+    )
+    return parser
+
+
+def _summary_exit_code(summary: DatamineSummary) -> int:
+    """Return a failing process status for failed or cancelled datamine work."""
+    if summary.cancelled:
+        return 130
+    if summary.failed_downloads or summary.failed_converts:
+        return 1
+    return 0
+
+
+def _run_update_master_db(args: argparse.Namespace, settings: RuntimeSettings) -> int:
+    import contextlib
+    import json
+    from pathlib import Path
+
+    from .cli_json_reports import sanitize_cli_error_message
+    from .config import MASTER_DB_SOURCE_OFFICIAL_CDB, get_master_db_path
+    from .db_updater import (
+        DatabaseUpdateCancelledError,
+        DatabaseUpdateError,
+        DatabaseUpdater,
+        MasterDbUpdateResult,
+        bundled_database_candidates,
+    )
+
+    emit_json = bool(getattr(args, "json", False))
+    force = bool(getattr(args, "force", False))
+    check_only = bool(getattr(args, "check_only", False))
+    raw_timeout = getattr(args, "lock_timeout", None)
+    lock_timeout = 30.0 if raw_timeout is None else float(raw_timeout)
+
+    _configure_console_streams(force_utf8=emit_json)
+
+    def _on_log(level: str, message: str) -> None:
+        print(f"[{str(level).upper()}] {message}", file=sys.stderr)
+
+    active_source = str(
+        getattr(settings, "master_db_source", MASTER_DB_SOURCE_OFFICIAL_CDB)
+        or MASTER_DB_SOURCE_OFFICIAL_CDB
+    )
+    active_db = get_master_db_path(settings).expanduser().resolve()
+
+    legacy_candidates: tuple[Path, ...] = ()
+    if not check_only and active_source != MASTER_DB_SOURCE_OFFICIAL_CDB:
+        legacy_candidates = (
+            settings.resolve_output_dir() / "master.db",
+            *bundled_database_candidates(),
+        )
+
+    updater: DatabaseUpdater | None = None
+    result: MasterDbUpdateResult
+    exit_code = 0
+
+    def _fallback_snapshot() -> dict[str, object]:
+        if updater is not None:
+            try:
+                return updater._snapshot_local_db_state()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return {
+            "truth_version": None,
+            "sha256": None,
+            "adapter_schema_version": None,
+            "adapter_contract_sha256": None,
+            "table_count": None,
+            "rsa_signature_status": None,
+            "aes_gcm_status": None,
+        }
+
+    redirect_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if emit_json
+        else contextlib.nullcontext()
+    )
+    with redirect_ctx:
+        try:
+            updater = DatabaseUpdater.for_settings(settings, db_path=active_db)
+            result = updater.ensure_latest_detailed(
+                on_log=_on_log,
+                legacy_candidates=legacy_candidates,
+                force=force,
+                check_only=check_only,
+                lock_timeout=lock_timeout,
+            )
+            exit_code = 0
+        except (KeyboardInterrupt, DatabaseUpdateCancelledError) as exc:
+            snap = _fallback_snapshot()
+            raw_err = str(exc).strip() or "Master DB update cancelled."
+            err_text = sanitize_cli_error_message(raw_err, max_len=500)
+            result = MasterDbUpdateResult(
+                status="cancelled",
+                updated=False,
+                provider=updater.provider if updater is not None else active_source,
+                db_path=updater.db_path if updater is not None else active_db,
+                previous_truth_version=snap["truth_version"],
+                truth_version=snap["truth_version"],
+                previous_sha256=snap["sha256"],
+                sha256=snap["sha256"],
+                adapter_schema_version=snap["adapter_schema_version"],
+                adapter_contract_sha256=snap["adapter_contract_sha256"],
+                table_count=snap["table_count"],
+                rsa_signature_status=snap["rsa_signature_status"],
+                aes_gcm_status=snap["aes_gcm_status"],
+                warnings=(),
+                error=err_text,
+            )
+            exit_code = 130
+        except Exception as exc:  # noqa: BLE001
+            snap = _fallback_snapshot()
+            raw_err = (
+                str(exc)
+                if isinstance(exc, DatabaseUpdateError)
+                else f"{type(exc).__name__}: {exc}"
+            )
+            err_text = sanitize_cli_error_message(raw_err, max_len=500)
+            result = MasterDbUpdateResult(
+                status="error",
+                updated=False,
+                provider=updater.provider if updater is not None else active_source,
+                db_path=updater.db_path if updater is not None else active_db,
+                previous_truth_version=snap["truth_version"],
+                truth_version=snap["truth_version"],
+                previous_sha256=snap["sha256"],
+                sha256=snap["sha256"],
+                adapter_schema_version=snap["adapter_schema_version"],
+                adapter_contract_sha256=snap["adapter_contract_sha256"],
+                table_count=snap["table_count"],
+                rsa_signature_status=snap["rsa_signature_status"],
+                aes_gcm_status=snap["aes_gcm_status"],
+                warnings=(),
+                error=err_text,
+            )
+            exit_code = 1
+
+    if emit_json:
+        payload = result.to_json_dict(application_version=__version__)
+        if payload.get("error"):
+            payload["error"] = sanitize_cli_error_message(
+                str(payload["error"]), max_len=500
+            )
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"Master DB status  : {result.status} (updated={result.updated})")
+        print(f"Provider          : {result.provider}")
+        print(f"DB path           : {result.db_path}")
+        print(
+            f"TruthVersion      : {result.previous_truth_version or 'none'} -> "
+            f"{result.truth_version or 'none'}"
+        )
+        if result.table_count is not None:
+            print(f"Tables            : {result.table_count}")
+        for warning in result.warnings:
+            print(f"[WARNING] {warning}")
+        if result.error:
+            print(f"[ERROR] {result.error}")
+
+    return exit_code
+
+

@@ -1,0 +1,449 @@
+    def _build_sql_subtab(self) -> None:
+        tab = self.sql_subtab
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(2, weight=1)
+
+        editor_box = ttk.Frame(tab)
+        editor_box.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        editor_box.columnconfigure(0, weight=1)
+
+        self.sql_text = tk.Text(
+            editor_box,
+            height=3,
+            wrap="word",
+            bg=self._colors["input_bg"],
+            fg=self._colors["text"],
+            insertbackground=self._colors["text"],
+            relief="flat",
+            font=_mono_font(),
+        )
+        sql_edit_y = ttk.Scrollbar(editor_box, orient="vertical", command=self.sql_text.yview)
+        self.sql_text.configure(yscrollcommand=sql_edit_y.set)
+        self.sql_text.grid(row=0, column=0, sticky="ew")
+        sql_edit_y.grid(row=0, column=1, sticky="ns")
+        self.sql_text.insert("1.0", "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name LIMIT 25;")
+        self.sql_text.bind("<Control-Return>", self._on_sql_ctrl_return)
+
+        sql_bar = ttk.Frame(tab)
+        sql_bar.grid(row=1, column=0, sticky="ew", pady=(0, 3))
+        sql_bar.columnconfigure(3, weight=1)
+
+        self.btn_run_sql = ttk.Button(
+            sql_bar, text="Run SQL", style="Primary.TButton", command=self._submit_sql
+        )
+        self.btn_run_sql.grid(row=0, column=0, padx=(0, 4))
+
+        self.sql_history_var = tk.StringVar(master=self.frame, value="")
+        self.sql_history_combo = ttk.Combobox(
+            sql_bar,
+            textvariable=self.sql_history_var,
+            state="readonly",
+            values=(),
+            width=20,
+        )
+        self.sql_history_combo.grid(row=0, column=1, padx=(0, 4))
+        self.sql_history_combo.bind(
+            "<<ComboboxSelected>>", self._on_sql_history_selected, add="+"
+        )
+
+        self.btn_export_sql_csv = ttk.Button(
+            sql_bar, text="CSV...", command=self._export_sql_csv
+        )
+        self.btn_export_sql_csv.grid(row=0, column=2, padx=(0, 6))
+
+        self.sql_status_var = tk.StringVar(
+            master=self.frame,
+            value="Read-only SQL console (Ctrl+Enter to execute).",
+        )
+        self.sql_status_label = ttk.Label(
+            sql_bar,
+            textvariable=self.sql_status_var,
+            style="Muted.TLabel",
+            width=1,
+            anchor="w",
+        )
+        self.sql_status_label.grid(row=0, column=3, sticky="ew")
+
+        result_box = ttk.Frame(tab)
+        result_box.grid(row=2, column=0, sticky="nsew")
+        result_box.columnconfigure(0, weight=1)
+        result_box.rowconfigure(0, weight=1)
+
+        self.sql_tree = ttk.Treeview(
+            result_box,
+            columns=(),
+            show="headings",
+            selectmode="browse",
+            height=4,
+        )
+        sql_y = ttk.Scrollbar(result_box, orient="vertical", command=self.sql_tree.yview)
+        sql_x = ttk.Scrollbar(result_box, orient="horizontal", command=self.sql_tree.xview)
+        self.sql_tree.configure(yscrollcommand=sql_y.set, xscrollcommand=sql_x.set)
+        self.sql_tree.grid(row=0, column=0, sticky="nsew")
+        sql_y.grid(row=0, column=1, sticky="ns")
+        sql_x.grid(row=1, column=0, sticky="ew")
+
+    def _build_character_subtab(self) -> None:
+        tab = self.char_subtab
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(tab)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        top.columnconfigure(1, weight=1)
+
+        ttk.Label(top, text="Unit:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        self.char_query_var = tk.StringVar(master=self.frame)
+        self.char_query_entry = ttk.Entry(top, textvariable=self.char_query_var, width=16)
+        self.char_query_entry.grid(row=0, column=1, sticky="ew", padx=(0, 4))
+        self.char_query_entry.bind("<Return>", lambda _event: self._submit_character_lookup())
+
+        self.btn_load_char = ttk.Button(
+            top, text="Load", style="Primary.TButton", command=self._submit_character_lookup
+        )
+        self.btn_load_char.grid(row=0, column=2, padx=(0, 4))
+
+        self.btn_prev_char = ttk.Button(
+            top, text="\u2039", width=3, command=self._load_prev_character
+        )
+        self.btn_prev_char.grid(row=0, column=3, padx=(0, 2))
+
+        self.btn_next_char = ttk.Button(
+            top, text="\u203a", width=3, command=self._load_next_character
+        )
+        self.btn_next_char.grid(row=0, column=4, padx=(0, 6))
+
+        self.btn_export_unit_jsonl = ttk.Button(
+            top, text="Export JSONL...", command=self._export_unit_jsonl
+        )
+        self.btn_export_unit_jsonl.grid(row=0, column=5)
+
+        self.char_paned = ttk.Panedwindow(tab, orient="horizontal")
+        self.char_paned.grid(row=1, column=0, sticky="nsew")
+
+        left_box = ttk.Frame(self.char_paned)
+        left_box.columnconfigure(0, weight=1)
+        left_box.rowconfigure(0, weight=1)
+        self.char_detail_text = tk.Text(
+            left_box,
+            height=5,
+            wrap="word",
+            bg=self._colors["input_bg"],
+            fg=self._colors["text"],
+            insertbackground=self._colors["text"],
+            relief="flat",
+            font=_mono_font(),
+            state="disabled",
+        )
+        char_y = ttk.Scrollbar(
+            left_box, orient="vertical", command=self.char_detail_text.yview
+        )
+        self.char_detail_text.configure(yscrollcommand=char_y.set)
+        self.char_detail_text.grid(row=0, column=0, sticky="nsew")
+        char_y.grid(row=0, column=1, sticky="ns")
+        _write_readonly_text(
+            self.char_detail_text,
+            "Enter a unit ID, name, or alias and click Load to inspect Basic Info, "
+            "Profile, Skills, Stories, Comments, Room Comments, and Unique Equipment.",
+        )
+
+        right_box = ttk.Frame(self.char_paned, width=180)
+        right_box.columnconfigure(0, weight=1)
+        right_box.rowconfigure(1, weight=1)
+        ttk.Label(right_box, text="Related Tables (double-click)", style="Muted.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 2)
+        )
+        self.related_tables_tree = ttk.Treeview(
+            right_box,
+            columns=("table", "count"),
+            show="headings",
+            selectmode="browse",
+            height=5,
+        )
+        self.related_tables_tree.heading("table", text="Table")
+        self.related_tables_tree.heading("count", text="Rows")
+        self.related_tables_tree.column("table", width=115, minwidth=80, anchor="w", stretch=True)
+        self.related_tables_tree.column("count", width=48, minwidth=40, anchor="e", stretch=False)
+        rel_y = ttk.Scrollbar(
+            right_box, orient="vertical", command=self.related_tables_tree.yview
+        )
+        self.related_tables_tree.configure(yscrollcommand=rel_y.set)
+        self.related_tables_tree.grid(row=1, column=0, sticky="nsew")
+        rel_y.grid(row=1, column=1, sticky="ns")
+        self.related_tables_tree.bind("<Double-1>", self._on_related_table_double_click)
+
+        self.char_paned.add(left_box, weight=3)
+        self.char_paned.add(right_box, weight=1)
+
+    def _attach_tooltips(self) -> None:
+        self._add_tooltip(
+            self.btn_refresh_db,
+            "Reload the table list and row counts from the active read-only Master DB.",
+        )
+        self._add_tooltip(
+            self.btn_quick_find,
+            "Open Quick Find (Ctrl+K) to jump directly to any database table.",
+        )
+        self._add_tooltip(
+            self.btn_global_search,
+            "Search all non-empty tables for matching text or numeric IDs.",
+        )
+        self._add_tooltip(
+            self.table_filter_entry,
+            "Filter the sidebar table list by table name (pure in-memory filter).",
+        )
+        self._add_tooltip(
+            self.col_filter_entry,
+            "Column filters separated by ';', e.g. unit_id=103601; rarity>=3; comment!=null.",
+        )
+        self._add_tooltip(
+            self.btn_apply_table_filter,
+            "Apply the row search and column filters to the selected table.",
+        )
+        self._add_tooltip(
+            self.hide_empty_check,
+            "Hide columns whose cells on the current page are all empty or 0. "
+            "Full row details remain visible below.",
+        )
+        self._add_tooltip(
+            self.btn_schema,
+            "Inspect columns, primary keys, indexes, and CREATE TABLE SQL for the selected table.",
+        )
+        self._add_tooltip(
+            self.btn_follow_value,
+            "Find other tables containing the same column value from the selected row.",
+        )
+        self._add_tooltip(
+            self.btn_export_table_csv,
+            "Stream all filtered rows across all pages to a formula-safe UTF-8 BOM CSV file.",
+        )
+        self._add_tooltip(
+            self.btn_run_sql,
+            "Execute one strictly read-only SELECT/PRAGMA statement (Ctrl+Enter).",
+        )
+        self._add_tooltip(
+            self.btn_export_sql_csv,
+            "Export the current SQL Console result rows to a formula-safe UTF-8 BOM CSV file.",
+        )
+        self._add_tooltip(
+            self.btn_load_char,
+            "Load all schema-available data for a unit by ID, name, or alias.",
+        )
+        self._add_tooltip(
+            self.btn_prev_char,
+            "Load the previous unit in unit_data.",
+        )
+        self._add_tooltip(
+            self.btn_next_char,
+            "Load the next unit in unit_data.",
+        )
+        self._add_tooltip(
+            self.btn_export_unit_jsonl,
+            "Export this unit's aggregated records to JSONL when available.",
+        )
+
+    def _sync_controls(self) -> None:
+        if self._disposed:
+            return
+        avail = self._db_available
+        has_table = avail and bool(self._selected_table)
+        has_rows = has_table and bool(self._full_rows)
+        has_sql_rows = avail and bool(self._last_sql_columns)
+
+        normal_if_avail = "normal" if avail else "disabled"
+        readonly_if_avail = "readonly" if avail else "disabled"
+
+        for widget in (
+            self.btn_refresh_db,
+            self.btn_quick_find,
+            self.global_search_entry,
+            self.btn_global_search,
+            self.table_filter_entry,
+            self.row_search_entry,
+            self.col_filter_entry,
+            self.hide_empty_check,
+            self.btn_run_sql,
+            self.char_query_entry,
+            self.btn_load_char,
+        ):
+            try:
+                widget.configure(state=normal_if_avail)
+            except tk.TclError:
+                pass
+
+        for combo in (self.page_size_combo, self.sql_history_combo):
+            try:
+                combo.configure(state=readonly_if_avail)
+            except tk.TclError:
+                pass
+
+        try:
+            self.sql_text.configure(state=normal_if_avail)
+        except tk.TclError:
+            pass
+
+        self._set_button_state(self.btn_apply_table_filter, has_table)
+        self._set_button_state(self.btn_schema, has_table)
+        self._set_button_state(self.btn_follow_value, has_rows)
+        self._set_button_state(self.btn_export_table_csv, has_table)
+        self._set_button_state(
+            self.btn_prev_page, has_table and self._page_count > 0 and self._current_page > 0
+        )
+        self._set_button_state(
+            self.btn_next_page,
+            has_table and self._page_count > 0 and (self._current_page + 1) < self._page_count,
+        )
+        self._set_button_state(self.btn_export_sql_csv, has_sql_rows)
+        self._set_button_state(self.btn_prev_char, avail and self._prev_unit_id is not None)
+        self._set_button_state(self.btn_next_char, avail and self._next_unit_id is not None)
+        self._set_button_state(
+            self.btn_export_unit_jsonl,
+            avail and self._current_unit_id is not None and self._on_export_unit_jsonl is not None,
+        )
+
+    @staticmethod
+    def _set_button_state(button: ttk.Button, enabled: bool) -> None:
+        try:
+            button.configure(state="normal" if enabled else "disabled")
+        except tk.TclError:
+            pass
+
+    def _notify_user_info(self, title: str, message: str) -> None:
+        if self._notify_info is not None:
+            self._notify_info(title, message)
+            return
+        try:
+            messagebox.showinfo(title, message, parent=self.frame.winfo_toplevel())
+        except tk.TclError:
+            pass
+
+    def _notify_user_error(self, title: str, message: str) -> None:
+        if self._notify_error is not None:
+            self._notify_error(title, message)
+            return
+        try:
+            messagebox.showerror(title, message, parent=self.frame.winfo_toplevel())
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Public state updates from application layer
+    # ------------------------------------------------------------------
+    def set_db_available(self, available: bool) -> None:
+        if self._disposed:
+            return
+        self._db_available = bool(available)
+        if not self._db_available:
+            self.close_aux_windows()
+            self._tables = ()
+            self._selected_table = None
+            self._current_page = 0
+            self._page_count = 0
+            self._total_rows = 0
+            self._sort_column = None
+            self._sort_desc = False
+            self._all_columns = ()
+            self._visible_columns = ()
+            self._full_rows = ()
+            self._last_sql_columns = ()
+            self._last_sql_rows = ()
+            self._current_unit_id = None
+            self._prev_unit_id = None
+            self._next_unit_id = None
+            self._populate_table_sidebar()
+            self._clear_tree(self.data_tree, cancel_kind="data")
+            self._clear_tree(self.sql_tree, cancel_kind="sql")
+            self._clear_tree(self.related_tables_tree, cancel_kind=None)
+            self.db_summary_var.set(
+                "Master DB is not installed. Click the Master DB header indicator to install a validated copy."
+            )
+            self.page_info_var.set("Master DB missing")
+            _write_readonly_text(
+                self.row_detail_text,
+                "Master DB is not installed.",
+            )
+            _write_readonly_text(
+                self.char_detail_text,
+                "Master DB is not installed.",
+            )
+        else:
+            if not self._tables:
+                self.db_summary_var.set("Master DB ready — click Refresh or select DB Browser to load tables.")
+        self._sync_controls()
+
+    def set_overview(self, overview: Any) -> None:
+        if self._disposed:
+            return
+        tables = tuple(
+            (str(t.name), int(t.row_count), int(t.column_count))
+            for t in getattr(overview, "tables", ())
+        )
+        self._tables = tables
+        db_name = getattr(getattr(overview, "db_path", None), "name", "") or str(
+            getattr(overview, "db_path", "master.db")
+        )
+        size_text = _format_size(int(getattr(overview, "size_bytes", 0)))
+        table_count = int(getattr(overview, "table_count", len(tables)))
+        total_rows = int(getattr(overview, "total_rows", 0))
+        empty_tables = int(getattr(overview, "empty_tables", 0))
+        self.db_summary_var.set(
+            f"{db_name} ({size_text}) · {table_count:,} tables ({empty_tables:,} empty) · {total_rows:,} rows"
+        )
+        if self._selected_table and not any(name == self._selected_table for name, _, _ in tables):
+            self._selected_table = None
+        self._populate_table_sidebar()
+        self._sync_controls()
+
+    def set_table_page(self, result: Any) -> None:
+        if self._disposed:
+            return
+        self._selected_table = str(result.table_name)
+        self._all_columns = tuple(str(c) for c in result.columns)
+        self._visible_columns = tuple(str(c) for c in result.visible_columns)
+        self._full_rows = tuple(tuple(str(v) for v in row) for row in result.full_rows)
+        self._current_page = int(result.page)
+        self._page_count = int(result.page_count)
+        self._total_rows = int(result.total_rows)
+        hidden = int(getattr(result, "hidden_empty_columns", 0))
+
+        if self._total_rows == 0:
+            self.page_info_var.set(f"{self._selected_table}: 0 rows")
+        else:
+            suffix = f" ({hidden} hidden)" if hidden > 0 else ""
+            self.page_info_var.set(
+                f"Page {self._current_page + 1}/{self._page_count} · {self._total_rows:,} rows{suffix}"
+            )
+
+        self._select_sidebar_table_silently(self._selected_table)
+        self._render_data_grid(self._visible_columns, tuple(result.rows))
+        if self._full_rows:
+            self._display_row_detail(0)
+        else:
+            _write_readonly_text(self.row_detail_text, f"{self._selected_table}: no matching rows.")
+        self._sync_controls()
+
+    def set_sql_result(self, result: Any, *, executed_sql: str = "") -> None:
+        if self._disposed:
+            return
+        columns = tuple(str(c) for c in result.columns)
+        rows = tuple(tuple(str(v) for v in row) for row in result.rows)
+        row_count = int(result.row_count)
+        truncated = bool(result.truncated)
+        elapsed_ms = float(result.elapsed_ms)
+
+        self._last_sql_columns = columns
+        self._last_sql_rows = rows
+        if executed_sql.strip():
+            self._record_sql_history(executed_sql.strip())
+
+        trunc_note = " (truncated)" if truncated else ""
+        self.sql_status_var.set(f"{row_count:,} rows{trunc_note} in {elapsed_ms:.1f} ms")
+        self._render_sql_grid(columns, rows)
+        self._sync_controls()
+
+    def set_sql_error(self, message: str) -> None:
+        if self._disposed:
+            return
+        self.sql_status_var.set(f"Error: {message}")
+        self._sync_controls()
+

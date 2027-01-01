@@ -1,0 +1,545 @@
+    def cross_reference_metadata_with_indexed_unity_text(
+        self,
+        result: Any,
+        *,
+        settings: RuntimeSettings | None = None,
+        callbacks: DatamineCallbacks | None = None,
+        cancel_event: threading.Event | None = None,
+        max_metadata_texts: int = 150,
+        max_exact_text_matches: int = 5000,
+        max_object_identifier_matches: int = 2500,
+        max_cdn_candidates: int = 500,
+    ) -> dict[str, Any]:
+        """Cross-reference one master.db result with CDN candidates and indexed Unity evidence.
+
+        Japanese text is matched by exact equality. Typed DB identifiers are
+        separately searched as complete tokens in Unity object names/containers.
+        CDN manifest matches remain filename candidates. None of these signals,
+        alone or combined, proves semantic ownership.
+        """
+        active = settings or self._settings
+        try:
+            plan = build_metadata_search_plan(result)
+            entity_label = plan.entity_label
+            explanation = plan.explanation
+            typed_queries = plan.typed_queries
+        except ValueError as exc:
+            # A text-only DB row can still be compared with locally indexed Unity
+            # strings even when it has no usable identifier for CDN filename search.
+            plan = None
+            entity_label = (
+                str(getattr(result, "title", "") or "").strip()
+                or str(getattr(result, "table_name", "") or "Metadata row")
+            )
+            explanation = (
+                "No supported DB identifier was available for CDN filename lookup. "
+                "The selected row's Japanese strings can still be compared with the "
+                "local Unity text inventory. " + str(exc)
+            )
+            typed_queries = ()
+        reference_limit = max(1, min(999, int(max_metadata_texts)))
+        collected_references = collect_metadata_japanese_texts(
+            result,
+            limit=reference_limit + 1,
+        )
+        references = collected_references[:reference_limit]
+        references_truncated = len(collected_references) > reference_limit
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "entity_label": entity_label,
+                "explanation": explanation,
+                "cancelled": True,
+                "links": [],
+            }
+
+        cdn_matches: list[MetadataAssetMatch] = []
+        cdn_error = ""
+        try:
+            if typed_queries:
+                if callbacks is not None:
+                    _emit_stage(callbacks, "Searching CDN manifests for DB-linked resource candidates...")
+                cdn_matches = self.find_cdn_asset_queries(
+                    typed_queries,
+                    limit=max_cdn_candidates,
+                    settings=active,
+                    callbacks=callbacks,
+                    cancel_event=cancel_event,
+                )
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                return {
+                    "entity_label": entity_label,
+                    "explanation": explanation,
+                    "cancelled": True,
+                    "links": [],
+                }
+            cdn_error = f"{type(exc).__name__}: {exc}"
+            _emit_log(
+                callbacks,
+                "warn",
+                "[DB-UNITY] CDN manifest lookup failed; continuing with local Unity evidence: "
+                + cdn_error,
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            return {
+                "entity_label": entity_label,
+                "explanation": explanation,
+                "cancelled": True,
+                "links": [],
+            }
+
+        inventory_path = active.resolve_output_dir() / INVENTORY_FILENAME
+        inventory_available = inventory_path.is_file()
+        indexed_text_matches: list[dict[str, object]] = []
+        indexed_object_identifier_matches: list[dict[str, object]] = []
+        inventory_error = ""
+        active_version = max(
+            0,
+            int(getattr(self, "_version", active.version or 0) or 0),
+        )
+        object_queries = tuple(
+            query
+            for query in typed_queries
+            if "asset_bundle" in tuple(query.manifest_kinds)
+        )
+        if inventory_available and (references or object_queries):
+            try:
+                if callbacks is not None:
+                    _emit_stage(
+                        callbacks,
+                        "Comparing exact Japanese strings against the local Unity text inventory...",
+                    )
+                inventory = AssetInventory(inventory_path)
+                if references:
+                    indexed_text_matches = inventory.find_exact_japanese_texts(
+                        (item.source_text for item in references),
+                        truth_version=active_version,
+                        limit=max_exact_text_matches,
+                    )
+                if object_queries:
+                    if callbacks is not None:
+                        _emit_stage(
+                            callbacks,
+                            "Searching typed DB identifiers in indexed Unity object names and containers...",
+                        )
+                    indexed_object_identifier_matches = inventory.find_object_identifier_matches(
+                        object_queries,
+                        truth_version=active_version,
+                        limit=max_object_identifier_matches,
+                    )
+            except Exception as exc:
+                inventory_error = f"{type(exc).__name__}: {exc}"
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    "[DB-UNITY] Local Unity text inventory search failed: " + inventory_error,
+                )
+
+        links = build_metadata_unity_link_rows(
+            references,
+            indexed_text_matches,
+            cdn_matches,
+            indexed_object_identifier_matches,
+        )
+        return {
+            "entity_label": entity_label,
+            "explanation": explanation,
+            "truth_version": active_version,
+            "inventory_available": inventory_available,
+            "inventory_error": inventory_error,
+            "cdn_error": cdn_error,
+            "metadata_text_reference_count": len(references),
+            "metadata_text_reference_limit": reference_limit,
+            "metadata_text_references_truncated": references_truncated,
+            "exact_text_match_count": len(indexed_text_matches),
+            "object_identifier_match_count": len(indexed_object_identifier_matches),
+            "cdn_candidate_count": len(cdn_matches),
+            "cdn_lookup_skipped": not bool(typed_queries),
+            "link_count": len(links),
+            "metadata_text_references": [
+                {
+                    "source_table": item.source_table,
+                    "record_key": item.record_key,
+                    "field_path": item.field_path,
+                    "source_text": item.source_text,
+                    "record_title": item.record_title,
+                }
+                for item in references
+            ],
+            "links": links,
+            "evidence_policy": (
+                "Identifier-only filename matches are candidates. Exact Japanese text matches "
+                "mean the same string exists in a serialized Unity field. A combined link specifically means "
+                "the CDN candidate and exact Japanese text match the same TruthVersion, manifest, CDN-relative path, "
+                "and equal non-empty CDN pool token; when manifest content MD5 values are present, they must also agree. Typed object identifiers are separately reported as complete-token "
+                "evidence from object_name/container fields only. Numeric namespaces can collide, so an identifier "
+                "token does not establish semantic ownership."
+            ),
+        }
+
+    def find_indexed_unity_objects(
+        self,
+        queries: list[str] | tuple[str, ...],
+        *,
+        limit: int = 250,
+        settings: RuntimeSettings | None = None,
+    ) -> list[dict[str, object]] | None:
+        """Search the local Unity object inventory for DB-derived identifier candidates.
+
+        Returns None when no inventory has been generated yet, and an empty list
+        when an existing inventory contains no matching names/paths. These are
+        literal substring hits, not proof of a semantic DB-to-object relationship.
+        """
+        active = settings or self._settings
+        inventory_path = active.resolve_output_dir() / INVENTORY_FILENAME
+        if not inventory_path.is_file():
+            return None
+
+        search_queries = tuple(dict.fromkeys(
+            str(value).strip() for value in queries if str(value).strip()
+        ))
+        if not search_queries:
+            return []
+
+        active_limit = max(1, min(1000, int(limit)))
+        per_query_limit = max(1, active_limit // len(search_queries))
+        inventory = AssetInventory(inventory_path)
+        found: dict[tuple[str, str, str, str, int, str], dict[str, object]] = {}
+
+        for query in search_queries:
+            for row in inventory.search_objects(query, limit=per_query_limit):
+                identity = (
+                    str(row.get("truth_version", "")),
+                    str(row.get("manifest_name", "")),
+                    str(row.get("raw_path", "")),
+                    str(row.get("pool_token", row.get("content_hash", ""))),
+                    int(row.get("path_id", 0) or 0),
+                    str(row.get("object_type", "")),
+                )
+                existing = found.get(identity)
+                if existing is None:
+                    candidate = dict(row)
+                    candidate["matched_queries"] = [query]
+                    found[identity] = candidate
+                else:
+                    matched = existing.get("matched_queries")
+                    if isinstance(matched, list) and query not in matched:
+                        matched.append(query)
+                if len(found) >= active_limit:
+                    break
+            if len(found) >= active_limit:
+                break
+
+        return sorted(
+            found.values(),
+            key=lambda row: (
+                str(row.get("original_name", "")).casefold(),
+                str(row.get("raw_path", "")).casefold(),
+                int(row.get("path_id", 0) or 0),
+            ),
+        )
+
+    def download_cdn_assets(
+        self,
+        matches: list[MetadataAssetMatch],
+        *,
+        settings: RuntimeSettings | None = None,
+        callbacks: DatamineCallbacks | None = None,
+        cancel_event: threading.Event | None = None,
+        content_profile: str | BundleContentProfile | None = None,
+        honor_skip_unindexed: bool = False,
+    ) -> DatamineSummary:
+        """Download exact manifest entries and preserve the requested bundle profile.
+
+        Resolve each item by manifest, exposed filename, local and raw paths,
+        size, pool token and optional content MD5. Filename-only filters can select
+        multiple AssetBundles when their displayed names collide across folders.
+        """
+        if not matches:
+            raise ValueError('Select at least one CDN asset match to download.')
+        for match in matches:
+            validate_queue_match(match)
+
+        if isinstance(content_profile, BundleContentProfile):
+            requested_content_profile = content_profile.value
+        elif content_profile is None:
+            # Metadata CDN downloads historically include every selected bundle.
+            requested_content_profile = BundleContentProfile.ALL.value
+        else:
+            requested_content_profile = str(content_profile).strip()
+        if requested_content_profile not in BundleContentProfile.choices():
+            raise ValueError(
+                f"Unknown AssetBundle content profile: {requested_content_profile!r}"
+            )
+
+        active = settings or self._settings
+        manifest_filter = build_exact_regex(match.manifest_name for match in matches)
+        downloader = RobustDownloader(
+            active,
+            cancel_event=cancel_event,
+            on_log=callbacks.on_log if callbacks else None,
+            telemetry=getattr(callbacks, "transfer_mailbox", None),
+        )
+        try:
+            manifests = self.get_manifests(
+                manifest_filter,
+                downloader=downloader,
+                mode=DownloadMode.SKIP,
+                base_dir=active.resolve_output_dir(),
+            )
+            manifest_by_name = {str(item.name): item for item in manifests}
+            if cancel_event is not None and cancel_event.is_set():
+                return DatamineSummary(cancelled=True)
+
+            bundles: list[AssetBundle] = []
+            sounds: list[SoundFile] = []
+            movies: list[MovieFile] = []
+            seen: set[tuple[str, ...]] = set()
+            identity_by_item_id: dict[int, _ResolvedTarget] = {}
+
+            expected_classes = {
+                "asset_bundle": "AssetBundle",
+                "sound": "SoundFile",
+                "movie": "MovieFile",
+            }
+
+            def _emit_unmatched_failed(unmatched: MetadataAssetMatch) -> None:
+                rel_path = str(
+                    getattr(unmatched, "raw_path", "")
+                    or unmatched.path
+                    or unmatched.asset_name
+                )
+                _emit_telemetry(
+                    callbacks,
+                    {
+                        "kind": "dl_settled",
+                        "target_id": canonical_telemetry_target_id(
+                            unmatched.kind,
+                            rel_path,
+                            unmatched.hash,
+                            unmatched.manifest_name,
+                        ),
+                        "kind_name": unmatched.kind,
+                        "status": "failed",
+                        "expected_size": max(0, int(unmatched.size or 0)),
+                        "name": unmatched.asset_name,
+                    },
+                )
+
+            for match in matches:
+                if cancel_event is not None and cancel_event.is_set():
+                    return DatamineSummary(cancelled=True)
+                manifest = manifest_by_name.get(match.manifest_name)
+                if manifest is None:
+                    _emit_unmatched_failed(match)
+                    raise ValueError(
+                        f"Manifest '{match.manifest_name}' is no longer available. "
+                        "Refresh CDN Explorer or Metadata search for the active TruthVersion and retry."
+                    )
+                if type(manifest).__name__ != {
+                    "asset_bundle": "Manifest",
+                    "sound": "SoundManifest",
+                    "movie": "MovieManifest",
+                }.get(match.kind):
+                    _emit_unmatched_failed(match)
+                    raise ValueError(
+                        f"Manifest type changed for '{match.manifest_name}'. "
+                        "Refresh CDN Explorer or Metadata search for the active TruthVersion and retry."
+                    )
+
+                expected_raw = (getattr(match, "raw_path", "") or "").replace("\\", "/")
+                expected_md5 = (getattr(match, "content_md5", "") or "").strip().casefold()
+                candidates = []
+                for item in manifest.get_files(""):
+                    if str(getattr(item, "name", "")) != match.asset_name:
+                        continue
+                    item_size = max(0, int(getattr(item, "size", 0) or 0))
+                    if match.size and item_size != match.size:
+                        continue
+                    item_hash = str(getattr(item, "hash", "") or "")
+                    if match.hash and item_hash != match.hash:
+                        continue
+                    if expected_raw and _manifest_raw_path(item) != expected_raw:
+                        continue
+                    # Media rows have no content digest. Never substitute the pool token.
+                    item_md5 = str(getattr(item, "content_md5", "") or "").strip().casefold()
+                    if expected_md5 and item_md5 != expected_md5:
+                        continue
+
+                    item_path_obj = Path(getattr(item, "path", ""))
+                    base_dir = getattr(manifest, "_base_dir", None)
+                    try:
+                        relative_path = (
+                            item_path_obj.relative_to(Path(base_dir)).as_posix()
+                            if base_dir is not None
+                            else item_path_obj.as_posix()
+                        )
+                    except ValueError:
+                        relative_path = item_path_obj.as_posix()
+                    expected_path = str(match.path or "").replace("\\", "/")
+                    actual_path = (
+                        item_path_obj.as_posix()
+                        if Path(match.path or "").is_absolute()
+                        else relative_path
+                    )
+                    if expected_path and expected_path != actual_path:
+                        continue
+                    candidates.append(item)
+
+                if len(candidates) != 1:
+                    _emit_unmatched_failed(match)
+                    reason = "not found" if not candidates else "ambiguous"
+                    raise ValueError(
+                        f"Selected CDN entry '{match.asset_name}' in "
+                        f"'{match.manifest_name}' is {reason} in the current manifest. "
+                        "No files were queued. Refresh CDN Explorer or Metadata search for the active TruthVersion and retry."
+                    )
+
+                item = candidates[0]
+                if isinstance(item, CdbFile) or is_cdb_or_sig_path(
+                    getattr(item, "raw_path", ""), item.name, str(item.path)
+                ):
+                    _emit_unmatched_failed(match)
+                    raise ValueError("CDB and signature files require the Master Data (CDB) panel.")
+                expected_class = expected_classes.get(match.kind)
+                if type(item).__name__ != expected_class:
+                    _emit_unmatched_failed(match)
+                    raise ValueError(
+                        f"Selected CDN entry '{match.asset_name}' has an unexpected "
+                        "manifest item type. No files were queued."
+                    )
+
+                identity = queue_item_identity(match)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+
+                resolved = identity_by_item_id.get(id(item))
+                if resolved is not None:
+                    resolved.queue_identities.append(identity)
+                    continue
+                identity_by_item_id[id(item)] = _ResolvedTarget(
+                    _target_identity_key(match.kind, item, match.manifest_name), [identity],
+                )
+
+                if match.kind == "asset_bundle":
+                    bundles.append(item)
+                elif match.kind == "sound":
+                    sounds.append(item)
+                elif match.kind == "movie":
+                    movies.append(item)
+                else:
+                    raise ValueError(f"Unknown metadata CDN match kind: {match.kind}")
+
+        finally:
+            downloader.close()
+
+        if cancel_event is not None and cancel_event.is_set():
+            return DatamineSummary(cancelled=True)
+
+        run_settings = replace(
+            active,
+            asset_content_profile=requested_content_profile,
+        )
+        prefiltered_bundles = 0
+        unknown_content_skipped = 0
+        pre_excluded_keys: list[tuple[str, str, str]] = []
+        pre_excluded_identities: list[tuple[str, ...]] = []
+        if bundles:
+            if not honor_skip_unindexed:
+                # Explicit CDN targets keep the caller's chosen content profile.
+                # The default remains ALL for Metadata searches, whose selected
+                # bundle identity is already the user's explicit content choice.
+                run_settings.skip_unindexed_content_bundles = False
+            elif (
+                run_settings.skip_unindexed_content_bundles
+                and requested_content_profile != BundleContentProfile.ALL.value
+            ):
+                index_path = run_settings.resolve_output_dir() / ".kyouka_bundle_index.json"
+                content_index = BundleContentIndex(index_path)
+                prefilter_tt_provider = load_typetree_provider(
+                    getattr(run_settings, "typetree_path", ""),
+                    strict=False,
+                )
+                for warn in prefilter_tt_provider.warnings:
+                    _emit_log(callbacks, "warn", f"[TYPETREE] {warn}")
+                prefilter_tt_fp = prefilter_tt_provider.typetree_fingerprint
+                kept_bundles: list[AssetBundle] = []
+                for bundle in bundles:
+                    local_sha256 = ""
+                    if bundle.path.is_file():
+                        try:
+                            local_sha256 = _local_file_integrity(
+                                bundle.path,
+                                expected_size=bundle.size,
+                                manifest_content_md5=bundle.content_md5,
+                            )[2]
+                        except (OSError, RuntimeError, ValueError):
+                            local_sha256 = ""
+                    cached = content_index.lookup(
+                        bundle.hash,
+                        bundle.size,
+                        bundle.raw_path,
+                        manifest_content_md5=bundle.content_md5,
+                        local_sha256=local_sha256,
+                        typetree_fingerprint=prefilter_tt_fp,
+                    )
+                    if cached is None or not cached.matches(requested_content_profile):
+                        if cached is None:
+                            unknown_content_skipped += 1
+                        else:
+                            prefiltered_bundles += 1
+                        resolved = identity_by_item_id[id(bundle)]
+                        pre_excluded_keys.append(resolved.delta_key)
+                        pre_excluded_identities.extend(resolved.queue_identities)
+                        _emit_telemetry(
+                            callbacks,
+                            {
+                                "kind": "prefilter_settled",
+                                "target_id": item_canonical_telemetry_id(
+                                    "asset_bundle", bundle
+                                ),
+                            },
+                        )
+                    else:
+                        kept_bundles.append(bundle)
+                bundles = kept_bundles
+                if not bundles and not sounds and not movies:
+                    return DatamineSummary(
+                        total_targets=len(pre_excluded_keys),
+                        content_filtered_bundles=prefiltered_bundles,
+                        unknown_content_skipped=unknown_content_skipped,
+                        excluded_target_keys=pre_excluded_keys,
+                        excluded_queue_identities=pre_excluded_identities,
+                    )
+
+        _emit_log(
+            callbacks,
+            "info",
+            f"[EXACT CDN QUEUE] Downloading {len(bundles)} selected AssetBundle(s), "
+            f"{len(sounds)} audio file(s), and {len(movies)} video file(s) "
+            f"from {len({match.manifest_name for match in matches})} manifest(s).",
+        )
+        workers = 1 if Config.disable_multiprocessing else max(1, run_settings.max_workers)
+        summary = self._run_pipeline(
+            bundles=bundles,
+            sounds=sounds,
+            movies=movies,
+            file_filter="",
+            literal=False,
+            settings=run_settings,
+            workers=workers,
+            content_profile=requested_content_profile,
+            prefiltered_bundles=prefiltered_bundles,
+            unknown_content_skipped=unknown_content_skipped,
+            index_asset_inventory=bool(bundles),
+            target_identities=identity_by_item_id,
+            callbacks=callbacks,
+            cancel_event=cancel_event,
+        )
+        if pre_excluded_keys:
+            summary.total_targets += len(pre_excluded_keys)
+            summary.excluded_target_keys = pre_excluded_keys + list(summary.excluded_target_keys)
+            summary.excluded_queue_identities[:0] = pre_excluded_identities
+        return summary
+

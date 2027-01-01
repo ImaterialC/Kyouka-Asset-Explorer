@@ -1,0 +1,431 @@
+def sprite_paths(atlas: Atlas) -> dict[_Key, str]:
+    """Map the complete logical key set to stable, portable relative PNG paths."""
+    paths = {}
+    groups = {}
+    for region in atlas.regions:
+        suffix = f"__idx{region.index}" if region.index >= 0 else ""
+        stem = _relative(region.name)
+        if stem.lower().endswith(".png"):
+            stem = stem[:-4]
+        name = stem + suffix + ".png"
+        paths[region.key] = name
+        groups.setdefault(name.casefold(), []).append(region.key)
+    for keys in groups.values():
+        if len(keys) > 1:
+            for key in keys:
+                digest = hashlib.sha256(f"{key[0]}\0{key[1]}".encode()).hexdigest()[:12]
+                paths[key] = f"{paths[key][:-4]}__{digest}.png"
+    _unique_paths([_MANIFEST, *paths.values()])
+    return paths
+
+
+def _folder(root: Path, cancel: Event | None) -> dict[Path, Path]:
+    if not root.is_dir():
+        raise ValueError(f"Expected a sprite directory: {root}")
+    files = {}
+    seen = set()
+    pending = [root]
+    count = 0
+    while pending:
+        directory = pending.pop()
+        if _link(directory):
+            raise ValueError(f"Linked sprite directory: {directory}")
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                _check(cancel)
+                count += 1
+                if count > _MAX_ENTRIES:
+                    raise ValueError("Sprite folder exceeds 16384 entries")
+                path = Path(entry.path)
+                name = path.relative_to(root).as_posix()
+                if _link(path) or "\\" in name:
+                    raise ValueError(f"Unsafe sprite folder entry: {name!r}")
+                if entry.is_dir(follow_symlinks=False):
+                    _relative(name)
+                    pending.append(path)
+                elif name.casefold() == _MANIFEST:
+                    _file(path, (".json",))
+                    if _json(_read(path)).get("mode") != "tight":
+                        raise ValueError("Use a tight Slice folder, restored canvases are for inspection only")
+                elif name.lower().endswith(".png"):
+                    _file(path, (".png",))
+                    if name.casefold() in seen:
+                        raise ValueError(f"Ambiguous PNG name: {name!r}")
+                    seen.add(name.casefold())
+                    # Native relative paths account for Windows directory case folding.
+                    files[Path(name)] = _child(root, name)
+    return files
+
+
+@contextmanager
+def _outputs(value: _Path, names: list[str], cancel: Event | None):
+    """Preflight names, create exclusively, and roll back only our own entries."""
+    root = _local(value)
+    if root.exists():
+        raise FileExistsError(f"Output directory must be new: {root}")
+    _unique_paths(names)
+    folders = set()
+    for name in names:
+        _check(cancel)
+        target = _child(root, name)
+        folders.update(p for p in target.relative_to(root).parents if p != Path("."))
+    if len(folders) + len(names) > _MAX_ENTRIES:
+        raise ValueError("Too many output entries")
+    created = []
+    missing = []
+    parent = root
+    while not parent.exists():
+        validate_output_path_component(parent.name)
+        missing.append(parent)
+        parent = parent.parent
+    if not parent.is_dir():
+        raise NotADirectoryError(parent)
+    for ancestor in (parent, *parent.parents):
+        if ((ancestor / "UnityPlayer.dll").is_file()
+                or (ancestor / "GameAssembly.dll").is_file()
+                or ancestor.name.casefold() in {"princessconnectredive_data", "priconner_data"}):
+            raise ValueError(f"Refusing atlas output in a game installation: {ancestor}")
+
+    @contextmanager
+    def open_new(name):
+        _check(cancel)
+        path = _child(root, name)
+        with path.open("xb") as stream:
+            created.append((path, path.lstat()))
+            yield stream
+
+    try:
+        for folder in reversed(missing):
+            _check(cancel)
+            folder.mkdir()
+            created.append((folder, None))
+        for relative in sorted(folders, key=lambda p: (len(p.parts), str(p))):
+            _check(cancel)
+            folder = _child(root, relative.as_posix())
+            folder.mkdir()
+            created.append((folder, None))
+        yield open_new
+        _check(cancel)
+    except BaseException as exc:
+        leftovers = []
+        for path, original in reversed(created):
+            try:
+                if original is None:
+                    path.rmdir()
+                elif os.path.samestat(original, path.lstat()):
+                    path.unlink()
+                else:
+                    raise OSError("Output was replaced during the operation")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                if len(leftovers) < 5:
+                    leftovers.append(str(path))
+        if leftovers:
+            message = f"Cleanup incomplete: {', '.join(leftovers)}. {str(exc)[:512]}"
+            if isinstance(exc, AtlasCancelled):
+                raise AtlasCancelled(message) from exc
+            raise OSError(message) from exc
+        raise
+
+
+@contextmanager
+def _png(path: Path, expected=None):
+    """Check IHDR again on the open handle before decoding a single static PNG."""
+    from PIL import Image
+
+    _file(path, (".png",))
+    with path.open("rb") as stream:
+        size = _header(stream)
+        if expected is not None and size != expected:
+            raise ValueError(f"{path} has size {size}, expected {expected}")
+        stream.seek(0)
+        with closing(Image.open(stream, formats=["PNG"])) as source:
+            if source.size != size or source.is_animated:
+                raise ValueError(f"Expected a static PNG: {path}")
+            image = source.convert("RGBA")
+    try:
+        yield image
+    finally:
+        image.close()
+
+
+def _transpose(image, degrees: int):
+    from PIL import Image
+
+    return image.transpose({
+        90: Image.Transpose.ROTATE_90,
+        180: Image.Transpose.ROTATE_180,
+        270: Image.Transpose.ROTATE_270,
+    }[degrees])
+
+
+@contextmanager
+def _upright(image, region: AtlasRegion):
+    crop = image.crop(region.box)
+    try:
+        if region.rotation:
+            rotated = _transpose(crop, 360 - region.rotation)
+            crop.close()
+            crop = rotated
+        yield crop
+    finally:
+        crop.close()
+
+
+def _diff(left, right) -> tuple[int, _Quad | None]:
+    """Use the channel union so hidden RGB and alpha both contribute once."""
+    from PIL import ImageChops
+
+    delta = ImageChops.difference(left, right)
+    try:
+        mask = delta.getchannel(0)
+        try:
+            for channel in (1, 2, 3):
+                band = delta.getchannel(channel)
+                try:
+                    combined = ImageChops.lighter(mask, band)
+                finally:
+                    band.close()
+                mask.close()
+                mask = combined
+            return mask.width * mask.height - mask.histogram()[0], mask.getbbox()
+        finally:
+            mask.close()
+    finally:
+        delta.close()
+
+
+def _result(operation: str, counts: dict[str, int], *atlases: Atlas) -> AtlasResult:
+    result = AtlasResult(operation, counts)
+    for atlas in atlases:
+        for page in atlas.pages:
+            if page.pma:
+                result.diagnostics.append(f"{page.name}: premultiplied alpha, preserve stored RGBA in edits")
+    return result
+
+
+def _row(region: AtlasRegion, status: str, **values) -> dict:
+    return dict(name=region.name, index=region.index, page=region.page, status=status, **values)
+
+
+def _pages(atlas: Atlas, cancel: Event | None) -> Iterator[tuple[AtlasPage, list[AtlasRegion]]]:
+    grouped = {page.name: [] for page in atlas.pages}
+    for region in atlas.regions:
+        grouped[region.page].append(region)
+    for page in atlas.pages:
+        _check(cancel)
+        yield page, grouped[page.name]
+
+
+def slice_atlas(metadata: _Path, output: _Path, *, page: _Path | None = None,
+                restore_canvas: bool = False, cancel: Event | None = None) -> AtlasResult:
+    """Write upright sprite PNGs and a mapping into a fresh directory."""
+    atlas = load_atlas(metadata, page=page, cancel=cancel)
+    paths = sprite_paths(atlas)
+    mode = "restored" if restore_canvas else "tight"
+    if restore_canvas and sum(_area(*r.canvas[2:]) for r in atlas.regions) > _MAX_TOTAL:
+        raise ValueError("Restored sprite pixel budget exceeded")
+    manifest = {
+        "mode": mode,
+        "sprites": [{"name": name, "index": index, "path": path} for (name, index), path in paths.items()],
+    }
+    encoded = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
+    if len(encoded) > _MAX_METADATA:
+        raise ValueError("Slice manifest exceeds metadata budget")
+    result = _result("slice", {"pages": len(atlas.pages), "sliced": len(paths)}, atlas)
+    with _outputs(output, [*paths.values(), _MANIFEST], cancel) as open_new:
+        for source, regions in _pages(atlas, cancel):
+            with _png(source.path, (source.width, source.height)) as image:
+                for region in regions:
+                    _check(cancel)
+                    name = paths[region.key]
+                    with _upright(image, region) as sprite, open_new(name) as stream:
+                        if restore_canvas:
+                            from PIL import Image
+
+                            x, y, w, h = region.canvas
+                            canvas = Image.new("RGBA", (w, h))
+                            try:
+                                canvas.paste(sprite, (x, y))
+                                canvas.save(stream, format="PNG")
+                            finally:
+                                canvas.close()
+                        else:
+                            w, h = sprite.size
+                            sprite.save(stream, format="PNG")
+                    result.details.append(_row(region, "sliced", path=name, mode=mode, size=(w, h)))
+        with open_new(_MANIFEST) as stream:
+            stream.write(encoded)
+    return result
+
+
+def _compare_pair(result: AtlasResult, before: AtlasRegion, after: AtlasRegion, left, right) -> None:
+    def geometry(region):
+        return {
+            "page": region.page,
+            "position": (region.x, region.y),
+            "size": (region.width, region.height),
+            "rotation": region.rotation,
+            "trim": region.trim,
+            "border": region.border,
+            "padding": region.padding,
+        }
+
+    old, new = geometry(before), geometry(after)
+    changes = {k: (v, new[k]) for k, v in old.items() if v != new[k]}
+    pixels = bbox = None
+    if "size" not in changes:
+        with _upright(left, before) as a, _upright(right, after) as b:
+            pixels, bbox = _diff(a, b)
+    status = "modified" if changes or pixels else "unchanged"
+    result.counts[status] += 1
+    result.counts["geometry_changed"] += bool(changes)
+    result.counts["pixels_changed"] += bool(pixels)
+    result.details.append(_row(before, status, changes=changes, changed_pixels=pixels, bbox=bbox))
+
+
+def _compare_atlases(base: Atlas, target: Atlas, cancel: Event | None) -> AtlasResult:
+    result = _result("compare", {"added": 0, "removed": 0, "modified": 0, "unchanged": 0,
+                                  "geometry_changed": 0, "pixels_changed": 0}, base, target)
+    other = {r.key: r for r in target.regions}
+    pages = {p.name: p for p in target.pages}
+    # Group matches by page pair to avoid retaining decoded pages or reopening per sprite.
+    visited = set()
+    for source, regions in _pages(base, cancel):
+        with _png(source.path, (source.width, source.height)) as left:
+            groups = {}
+            for r in regions:
+                _check(cancel)
+                match = other.pop(r.key, None)
+                if match is None:
+                    result.details.append(_row(r, "removed"))
+                    result.counts["removed"] += 1
+                else:
+                    groups.setdefault(match.page, []).append((r, match))
+            for name, group in groups.items():
+                _check(cancel)
+                page = pages[name]
+                with _png(page.path, (page.width, page.height)) as right:
+                    visited.add(name)
+                    for before, after in group:
+                        _check(cancel)
+                        _compare_pair(result, before, after, left, right)
+    for page in target.pages:
+        if page.name not in visited:
+            _check(cancel)
+            with _png(page.path, (page.width, page.height)):
+                visited.add(page.name)
+    for r in other.values():
+        _check(cancel)
+        result.details.append(_row(r, "added"))
+        result.counts["added"] += 1
+    return result
+
+
+def _compare_folder(atlas: Atlas, root: Path, cancel: Event | None, *, rebuild: bool = False):
+    paths = sprite_paths(atlas)
+    files = _folder(root, cancel)
+    extras = sorted(name.as_posix() for name in files.keys() - {Path(p) for p in paths.values()})
+    if rebuild and (extras or not files):
+        if extras:
+            raise ValueError(f"Unknown replacement PNG: {extras[0]!r}")
+        raise ValueError("Supply at least one matching tight PNG")
+    result = _result("compare", {"modified": 0, "unchanged": 0, "wrong_size": 0, "missing": 0,
+                                  "extra": len(extras)}, atlas)
+    changed = {}
+    for source, regions in _pages(atlas, cancel):
+        with _png(source.path, (source.width, source.height)) as image:
+            for region in regions:
+                _check(cancel)
+                name = paths[region.key]
+                path = files.get(Path(name))
+                expected = region.width, region.height
+                size = pixels = bbox = None
+                if path is None:
+                    status = "missing"
+                else:
+                    with path.open("rb") as stream:
+                        size = _header(stream)
+                    if size != expected:
+                        if rebuild:
+                            raise ValueError(f"{name} has size {size}, expected tight size {expected}")
+                        status = "wrong_size"
+                    else:
+                        with _png(path, expected) as sprite, _upright(image, region) as original:
+                            pixels, bbox = _diff(original, sprite)
+                        status = "modified" if pixels else "unchanged"
+                        if pixels:
+                            changed[region.key] = path
+                result.counts[status] += 1
+                result.details.append(_row(region, status, path=name, size=size, expected=expected,
+                                           changed_pixels=pixels, bbox=bbox))
+    result.details.extend({"status": "extra", "path": name} for name in extras)
+    return result, changed
+
+
+def compare_atlas(metadata: _Path, target: _Path, *, page: _Path | None = None,
+                  target_page: _Path | None = None, cancel: Event | None = None) -> AtlasResult:
+    """Compare logical regions across atlases or check a partial tight folder."""
+    atlas = load_atlas(metadata, page=page, cancel=cancel)
+    path = _local(target)
+    if path.is_dir():
+        if target_page is not None:
+            raise ValueError("A sprite folder cannot have a page override")
+        result, _ = _compare_folder(atlas, path, cancel)
+    else:
+        result = _compare_atlases(atlas, load_atlas(path, page=target_page, cancel=cancel), cancel)
+    _check(cancel)
+    return result
+
+
+def _check_overlaps(atlas: Atlas, changed: dict[_Key, Path], cancel: Event | None) -> None:
+    for page, regions in _pages(atlas, cancel):
+        if not any(r.key in changed for r in regions):
+            continue
+        boxes = sorted((r.x, r.box[2], r.y, r.box[3], r.key) for r in regions)
+        for i, (_, right, top, bottom, key) in enumerate(boxes):
+            _check(cancel)
+            edited = key in changed
+            for j in range(i + 1, len(boxes)):
+                x, _, y, end, other = boxes[j]
+                if x >= right:
+                    break
+                if y < bottom and top < end and (edited or other in changed):
+                    raise ValueError(f"Overlapping regions on {page.name}: {key!r} and {other!r}")
+
+
+def rebuild_atlas(metadata: _Path, sprites: _Path, output: _Path, *, page: _Path | None = None,
+                  cancel: Event | None = None) -> AtlasResult:
+    """Preflight every replacement, then patch changed rectangles on fresh page copies."""
+    atlas = load_atlas(metadata, page=page, cancel=cancel)
+    comparison, changed = _compare_folder(atlas, _local(sprites), cancel, rebuild=True)
+    _check_overlaps(atlas, changed, cancel)
+    counts = comparison.counts
+    result = _result("rebuild", {"pages": len(atlas.pages), "replaced": len(changed),
+                                  "supplied_unchanged": counts["unchanged"], "omitted": counts["missing"]}, atlas)
+    statuses = {"modified": "replaced", "unchanged": "supplied_unchanged", "missing": "omitted"}
+    result.details = comparison.details
+    for row in result.details:
+        row["status"] = statuses[row["status"]]
+    with _outputs(output, [p.name for p in atlas.pages], cancel) as open_new:
+        for source, regions in _pages(atlas, cancel):
+            with _png(source.path, (source.width, source.height)) as image:
+                for region in regions:
+                    _check(cancel)
+                    if region.key not in changed:
+                        continue
+                    with _png(changed[region.key], (region.width, region.height)) as sprite:
+                        # No mask: replace even translucent pixels and RGB under zero alpha.
+                        if region.rotation:
+                            stored = _transpose(sprite, region.rotation)
+                            try:
+                                image.paste(stored, (region.x, region.y))
+                            finally:
+                                stored.close()
+                        else:
+                            image.paste(sprite, (region.x, region.y))
+                with open_new(source.name) as stream:
+                    image.save(stream, format="PNG")
+    return result
+

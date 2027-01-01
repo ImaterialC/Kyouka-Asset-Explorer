@@ -1,0 +1,453 @@
+    def set_character_map(self, result: Any) -> None:
+        if self._disposed:
+            return
+        self._current_unit_id = int(result.unit_id)
+        self._prev_unit_id = getattr(result, "prev_unit_id", None)
+        self._next_unit_id = getattr(result, "next_unit_id", None)
+
+        lines: list[str] = []
+        header = f"Unit {result.unit_id} — {result.unit_name}"
+        if result.unit_name_jp and result.unit_name_jp != result.unit_name:
+            header += f" ({result.unit_name_jp})"
+        lines.append(header)
+        lines.append("=" * min(72, max(24, len(header))))
+
+        warnings = getattr(result, "warnings", ()) or ()
+        if warnings:
+            lines.append("")
+            for warning in warnings:
+                lines.append(f"[Note] {warning}")
+
+        for section in getattr(result, "sections", ()) or ():
+            lines.append("")
+            lines.append(f"[{section.title}]  ({section.source_table} · {len(section.rows)} row(s))")
+            cols = tuple(section.columns)
+            for idx, row in enumerate(section.rows, start=1):
+                if len(section.rows) > 1:
+                    lines.append(f"  -- Record #{idx} --")
+                for col, val in zip(cols, row):
+                    if val != "":
+                        lines.append(f"  {col}: {val}")
+
+        _write_readonly_text(self.char_detail_text, "\n".join(lines))
+
+        self._clear_tree(self.related_tables_tree, cancel_kind=None)
+        for hit in getattr(result, "related_tables", ()) or ():
+            self.related_tables_tree.insert(
+                "",
+                "end",
+                values=(str(hit.table_name), f"{int(hit.match_count):,}"),
+            )
+        self.workspace_notebook.select(self.char_subtab)
+        self._sync_controls()
+
+    def set_status_error(self, message: str) -> None:
+        if self._disposed:
+            return
+        self.page_info_var.set(f"Error: {message[:80]}")
+        self._sync_controls()
+
+    # ------------------------------------------------------------------
+    # Sidebar filtering & table selection
+    # ------------------------------------------------------------------
+    def _schedule_table_filter(self, *_: str) -> None:
+        if self._disposed:
+            return
+        if self._table_filter_after_id is not None:
+            try:
+                self.frame.after_cancel(self._table_filter_after_id)
+            except tk.TclError:
+                pass
+            self._table_filter_after_id = None
+        self._table_filter_after_id = self.frame.after(100, self._populate_table_sidebar)
+
+    def _populate_table_sidebar(self) -> None:
+        self._table_filter_after_id = None
+        if self._disposed:
+            return
+        needle = self.table_filter_var.get().strip().casefold()
+        self._suppress_table_select = True
+        try:
+            existing = self.table_tree.get_children()
+            if existing:
+                self.table_tree.delete(*existing)
+            matched_selected = False
+            for name, row_count, _col_count in self._tables:
+                if needle and needle not in name.casefold():
+                    continue
+                self.table_tree.insert("", "end", iid=name, values=(name, f"{row_count:,}"))
+                if name == self._selected_table:
+                    matched_selected = True
+            if matched_selected and self._selected_table:
+                self.table_tree.selection_set(self._selected_table)
+                self.table_tree.focus(self._selected_table)
+        finally:
+            self._suppress_table_select = False
+
+    def _select_sidebar_table_silently(self, table_name: str) -> None:
+        self._suppress_table_select = True
+        try:
+            if self.table_tree.exists(table_name):
+                self.table_tree.selection_set(table_name)
+                self.table_tree.focus(table_name)
+                self.table_tree.see(table_name)
+        except tk.TclError:
+            pass
+        finally:
+            self._suppress_table_select = False
+
+    def _on_table_tree_select(self, _event: Any = None) -> None:
+        if self._disposed or self._suppress_table_select or not self._db_available:
+            return
+        selected = self.table_tree.selection()
+        if not selected:
+            return
+        table_name = str(selected[0])
+        if table_name == self._selected_table and self._all_columns:
+            return
+        self._open_table(table_name, reset_filters=True)
+
+    def _on_column_filter_edit(self, *_args: Any) -> None:
+        if not self._suppress_col_filter_edit:
+            self._exact_column_filter = None
+
+    def _open_table(
+        self,
+        table_name: str,
+        *,
+        reset_filters: bool = False,
+        search: str | None = None,
+        column_filter: str | None = None,
+        exact_column_filter: tuple[str, str] | None = None,
+    ) -> None:
+        if self._disposed or not self._db_available:
+            return
+        self._selected_table = table_name
+        self._current_page = 0
+        self._sort_column = None
+        self._sort_desc = False
+        if reset_filters:
+            self.row_search_var.set("")
+            self.col_filter_var.set("")
+        if search is not None:
+            self.row_search_var.set(search)
+        if column_filter is not None:
+            self.col_filter_var.set(column_filter)
+        if exact_column_filter is not None:
+            self._exact_column_filter = exact_column_filter
+            column, value = exact_column_filter
+            self._suppress_col_filter_edit = True
+            try:
+                self.col_filter_var.set(f"{column}={value!r}")
+            finally:
+                self._suppress_col_filter_edit = False
+        self.workspace_notebook.select(self.table_subtab)
+        self._select_sidebar_table_silently(table_name)
+        self._dispatch_table_query(page=0)
+
+    def _current_page_size(self) -> int:
+        try:
+            value = int(self.page_size_var.get())
+        except (TypeError, ValueError):
+            value = DEFAULT_PAGE_SIZE
+        return max(1, min(1000, value))
+
+    def _dispatch_table_query(self, *, page: int | None = None) -> None:
+        if self._disposed or not self._db_available or not self._selected_table:
+            return
+        target_page = self._current_page if page is None else max(0, int(page))
+        request = DbTableQueryRequest(
+            table_name=self._selected_table,
+            page=target_page,
+            page_size=self._current_page_size(),
+            search=self.row_search_var.get().strip(),
+            column_filter_text=(
+                "" if self._exact_column_filter is not None else self.col_filter_var.get().strip()
+            ),
+            exact_column_filter=self._exact_column_filter,
+            sort_column=self._sort_column,
+            sort_desc=self._sort_desc,
+            hide_empty_cols=bool(self.hide_empty_var.get()),
+        )
+        self._on_query_table(request)
+
+    def _apply_table_filters(self) -> None:
+        self._dispatch_table_query(page=0)
+
+    def _on_hide_empty_toggled(self) -> None:
+        if self._selected_table:
+            self._dispatch_table_query(page=self._current_page)
+
+    def _on_page_size_changed(self) -> None:
+        if self._selected_table:
+            self._dispatch_table_query(page=0)
+
+    def _prev_page(self) -> None:
+        if self._current_page > 0:
+            self._dispatch_table_query(page=self._current_page - 1)
+
+    def _next_page(self) -> None:
+        if self._page_count > 0 and (self._current_page + 1) < self._page_count:
+            self._dispatch_table_query(page=self._current_page + 1)
+
+    def _toggle_sort(self, column_name: str) -> None:
+        if self._disposed or not self._db_available or not self._selected_table:
+            return
+        if self._sort_column == column_name:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_column = column_name
+            self._sort_desc = False
+        self._dispatch_table_query(page=0)
+
+    def _on_data_row_selected(self, _event: Any = None) -> None:
+        if self._disposed:
+            return
+        selected = self.data_tree.selection()
+        if not selected:
+            return
+        try:
+            idx = int(selected[0])
+        except (TypeError, ValueError):
+            return
+        self._display_row_detail(idx)
+
+    def _display_row_detail(self, index: int) -> None:
+        if index < 0 or index >= len(self._full_rows):
+            return
+        row = self._full_rows[index]
+        lines = [f"{col}: {val}" for col, val in zip(self._all_columns, row)]
+        _write_readonly_text(self.row_detail_text, "\n".join(lines))
+
+    # ------------------------------------------------------------------
+    # Batched Treeview rendering
+    # ------------------------------------------------------------------
+    def _clear_tree(self, tree: ttk.Treeview, *, cancel_kind: str | None) -> None:
+        if cancel_kind == "data":
+            self._cancel_data_render()
+        elif cancel_kind == "sql":
+            self._cancel_sql_render()
+        try:
+            existing = tree.get_children()
+            if existing:
+                tree.delete(*existing)
+        except tk.TclError:
+            pass
+
+    def _cancel_data_render(self) -> None:
+        self._data_render_gen += 1
+        if self._data_render_after_id is not None:
+            try:
+                self.frame.after_cancel(self._data_render_after_id)
+            except tk.TclError:
+                pass
+            self._data_render_after_id = None
+
+    def _cancel_sql_render(self) -> None:
+        self._sql_render_gen += 1
+        if self._sql_render_after_id is not None:
+            try:
+                self.frame.after_cancel(self._sql_render_after_id)
+            except tk.TclError:
+                pass
+            self._sql_render_after_id = None
+
+    def _render_data_grid(
+        self,
+        columns: tuple[str, ...],
+        rows: tuple[tuple[str, ...], ...],
+    ) -> None:
+        self._clear_tree(self.data_tree, cancel_kind="data")
+        col_ids = tuple(f"c{i}" for i in range(len(columns)))
+        self.data_tree.configure(columns=col_ids)
+        for cid, col_name in zip(col_ids, columns):
+            arrow = ""
+            if col_name == self._sort_column:
+                arrow = " \u25bc" if self._sort_desc else " \u25b2"
+            self.data_tree.heading(
+                cid,
+                text=f"{col_name}{arrow}",
+                command=lambda name=col_name: self._toggle_sort(name),
+            )
+            width = max(70, min(220, len(col_name) * 9 + 24))
+            self.data_tree.column(cid, width=width, minwidth=50, anchor="w", stretch=False)
+
+        generation = self._data_render_gen
+        bounded = rows[:_MAX_TREE_ROWS]
+
+        def _insert_batch(offset: int = 0) -> None:
+            if self._disposed or generation != self._data_render_gen:
+                return
+            self._data_render_after_id = None
+            end = min(offset + _BATCH_SIZE, len(bounded))
+            for idx in range(offset, end):
+                self.data_tree.insert("", "end", iid=str(idx), values=bounded[idx])
+            if end < len(bounded):
+                self._data_render_after_id = self.frame.after(1, _insert_batch, end)
+            elif bounded and not self.data_tree.selection():
+                try:
+                    self.data_tree.selection_set("0")
+                    self.data_tree.focus("0")
+                except tk.TclError:
+                    pass
+
+        _insert_batch(0)
+
+    def _render_sql_grid(
+        self,
+        columns: tuple[str, ...],
+        rows: tuple[tuple[str, ...], ...],
+    ) -> None:
+        self._clear_tree(self.sql_tree, cancel_kind="sql")
+        col_ids = tuple(f"s{i}" for i in range(len(columns)))
+        self.sql_tree.configure(columns=col_ids)
+        for cid, col_name in zip(col_ids, columns):
+            self.sql_tree.heading(cid, text=col_name)
+            width = max(70, min(240, len(col_name) * 9 + 24))
+            self.sql_tree.column(cid, width=width, minwidth=50, anchor="w", stretch=False)
+
+        generation = self._sql_render_gen
+        bounded = rows[:_MAX_TREE_ROWS]
+
+        def _insert_batch(offset: int = 0) -> None:
+            if self._disposed or generation != self._sql_render_gen:
+                return
+            self._sql_render_after_id = None
+            end = min(offset + _BATCH_SIZE, len(bounded))
+            for idx in range(offset, end):
+                self.sql_tree.insert("", "end", values=bounded[idx])
+            if end < len(bounded):
+                self._sql_render_after_id = self.frame.after(1, _insert_batch, end)
+
+        _insert_batch(0)
+
+    # ------------------------------------------------------------------
+    # SQL Console & Character Map actions
+    # ------------------------------------------------------------------
+    def _handle_refresh_click(self) -> None:
+        if self._disposed or not self._db_available:
+            return
+        self.close_aux_windows()
+        self._on_refresh_overview()
+
+    def _on_sql_ctrl_return(self, _event: Any = None) -> str:
+        self._submit_sql()
+        return "break"
+
+    def _submit_sql(self) -> None:
+        if self._disposed or not self._db_available:
+            return
+        sql = self.sql_text.get("1.0", "end").strip()
+        if not sql:
+            self.sql_status_var.set("Enter a read-only SQL query.")
+            return
+        self.close_aux_windows()
+        self._on_run_sql(DbSqlRequest(sql=sql))
+
+    def _record_sql_history(self, sql: str) -> None:
+        compact = " ".join(sql.split())
+        if not compact:
+            return
+        self._sql_history = [item for item in self._sql_history if item != sql]
+        self._sql_history.insert(0, sql)
+        del self._sql_history[MAX_SQL_HISTORY:]
+        labels = [
+            (line[:60] + "\u2026") if len(line) > 60 else line
+            for line in (" ".join(item.split()) for item in self._sql_history)
+        ]
+        self.sql_history_combo.configure(values=labels)
+        if labels:
+            self.sql_history_var.set(labels[0])
+
+    def _on_sql_history_selected(self, _event: Any = None) -> None:
+        if self._disposed:
+            return
+        idx = self.sql_history_combo.current()
+        if 0 <= idx < len(self._sql_history):
+            self.sql_text.delete("1.0", "end")
+            self.sql_text.insert("1.0", self._sql_history[idx])
+
+    def _submit_character_lookup(self) -> None:
+        if self._disposed or not self._db_available:
+            return
+        query = self.char_query_var.get().strip()
+        if not query:
+            self._notify_user_info("Character Map", "Enter a unit ID, name, or alias first.")
+            return
+        self.close_aux_windows()
+        self._on_load_character(DbCharacterMapRequest(query=query))
+
+    def _load_prev_character(self) -> None:
+        if self._disposed or not self._db_available or self._prev_unit_id is None:
+            return
+        self.char_query_var.set(str(self._prev_unit_id))
+        self.close_aux_windows()
+        self._on_load_character(DbCharacterMapRequest(query=str(self._prev_unit_id)))
+
+    def _load_next_character(self) -> None:
+        if self._disposed or not self._db_available or self._next_unit_id is None:
+            return
+        self.char_query_var.set(str(self._next_unit_id))
+        self.close_aux_windows()
+        self._on_load_character(DbCharacterMapRequest(query=str(self._next_unit_id)))
+
+    def _export_unit_jsonl(self) -> None:
+        if (
+            self._disposed
+            or not self._db_available
+            or self._current_unit_id is None
+            or self._on_export_unit_jsonl is None
+        ):
+            return
+        self.close_aux_windows()
+        self._on_export_unit_jsonl(self._current_unit_id)
+
+    def _on_related_table_double_click(self, _event: Any = None) -> str | None:
+        if self._disposed or not self._db_available or self._current_unit_id is None:
+            return None
+        selected = self.related_tables_tree.selection()
+        if not selected:
+            return None
+        values = self.related_tables_tree.item(selected[0], "values")
+        if not values:
+            return None
+        table_name = str(values[0])
+        self._open_table(
+            table_name,
+            reset_filters=True,
+            column_filter=f"unit_id={self._current_unit_id}",
+        )
+        return "break"
+
+    # ------------------------------------------------------------------
+    # CSV exports
+    # ------------------------------------------------------------------
+    def _export_table_csv(self) -> None:
+        if self._disposed or not self._db_available or not self._selected_table:
+            return
+        self.close_aux_windows()
+        dest = self._pick_save_file(
+            parent=self.frame.winfo_toplevel(),
+            title=f"Export {self._selected_table} to CSV",
+            defaultextension=".csv",
+            initialfile=f"{self._selected_table}.csv",
+            filetypes=(("CSV Files", "*.csv"), ("All Files", "*.*")),
+        )
+        if not dest:
+            return
+        self._on_export_table_csv(
+            DbTableExportRequest(
+                table_name=self._selected_table,
+                destination=str(dest),
+                search=self.row_search_var.get().strip(),
+                column_filter_text=(
+                    "" if self._exact_column_filter is not None else self.col_filter_var.get().strip()
+                ),
+                exact_column_filter=self._exact_column_filter,
+                sort_column=self._sort_column,
+                sort_desc=self._sort_desc,
+                visible_columns=None,
+                overwrite=True,
+            )
+        )
+

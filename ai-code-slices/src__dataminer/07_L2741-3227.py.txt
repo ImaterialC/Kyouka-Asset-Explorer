@@ -1,0 +1,487 @@
+    def download_spine_dependencies(
+        self,
+        unit_id: int,
+        *,
+        settings: RuntimeSettings | None = None,
+        callbacks: DatamineCallbacks | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> DatamineSummary:
+        """
+        One-click helper that downloads & extracts all required Spine .cysp bundles
+        (000000 base, common class motions, and unit variants) for a given 6-digit unit_id.
+        """
+        base = settings or self._settings
+        spine_settings = replace(
+            base,
+            enable_convert=True,
+            convert_text=False,
+            convert_spine=True,
+            convert_images=False,
+            convert_storydata=False,
+            convert_audio=False,
+            convert_video=False,
+            asset_content_profile=BundleContentProfile.SPINE_ONLY.value,
+            skip_unindexed_content_bundles=False,
+        )
+        prefix = str(unit_id // 100)
+        bundle_regex = rf"(?:000000|common|{prefix}[0-9]{{2}})"
+        _emit_log(
+            callbacks,
+            "info",
+            f"Downloading Spine .cysp dependencies for Unit {unit_id} (pattern: {bundle_regex})...",
+        )
+        return self.datamine(
+            manifest_filter="spine",
+            assetbundle_filter=bundle_regex,
+            file_filter="cysp",
+            literal=False,
+            settings=spine_settings,
+            callbacks=callbacks,
+            cancel_event=cancel_event,
+        )
+
+    def _index_asset_inventory_only(
+        self,
+        ready_targets: list[tuple[str, AssetBundle | SoundFile | MovieFile]],
+        newly_downloaded_bundles: set[str],
+        *,
+        settings: RuntimeSettings,
+        callbacks: DatamineCallbacks | None,
+        cancel_event: threading.Event | None,
+        summary: DatamineSummary,
+    ) -> None:
+        """Index explicitly selected metadata bundles without applying content filters."""
+        bundles = [
+            item
+            for kind, item in ready_targets
+            if kind == "asset_bundle" and isinstance(item, AssetBundle)
+        ]
+        if not bundles:
+            return
+
+        try:
+            inventory = AssetInventory(
+                settings.resolve_output_dir() / INVENTORY_FILENAME
+            )
+        except Exception as exc:
+            summary.asset_inventory_failures += len(bundles)
+            _emit_log(
+                callbacks,
+                "warn",
+                "[ASSET INVENTORY] Could not open the local object inventory; "
+                f"selected metadata bundles remain downloaded but unindexed: {type(exc).__name__}: {exc}",
+            )
+            return
+
+        scan_targets: list[AssetBundle] = []
+        scan_integrity_by_identity: dict[str, tuple[int, str, str]] = {}
+        meta_tt_path = str(getattr(settings, "typetree_path", "") or "").strip()
+        meta_tt_provider = load_typetree_provider(meta_tt_path, strict=False)
+        for warn in meta_tt_provider.warnings:
+            _emit_log(callbacks, "warn", f"[TYPETREE] {warn}")
+        meta_tt_fp = meta_tt_provider.typetree_fingerprint
+        for bundle in bundles:
+            local_integrity = None
+            if bundle.path.is_file():
+                try:
+                    local_integrity = _local_file_integrity(
+                        bundle.path,
+                        expected_size=bundle.size,
+                        manifest_content_md5=bundle.content_md5,
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    local_integrity = None
+            local_sha256 = local_integrity[2] if local_integrity is not None else ""
+            identity = _bundle_identity(bundle)
+            if (
+                local_integrity is not None
+                and local_integrity[0] > 0
+                and local_integrity[2]
+            ):
+                scan_integrity_by_identity[identity] = local_integrity
+            try:
+                already_indexed = inventory.contains_bundle(
+                    truth_version=bundle.truth_version or getattr(self, "_version", 0),
+                    manifest_name=bundle.manifest_name,
+                    raw_path=bundle.raw_path,
+                    pool_token=bundle.hash,
+                    manifest_content_md5=bundle.content_md5,
+                    local_sha256=local_sha256,
+                    expected_size=bundle.size,
+                )
+            except Exception as exc:
+                summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[ASSET INVENTORY] Could not check {bundle.name}: {type(exc).__name__}: {exc}",
+                )
+                continue
+            text_scan_current = False
+            if already_indexed:
+                try:
+                    text_scan_current = inventory.has_current_text_scan(
+                        truth_version=bundle.truth_version or getattr(self, "_version", 0),
+                        manifest_name=bundle.manifest_name,
+                        raw_path=bundle.raw_path,
+                        pool_token=bundle.hash,
+                        manifest_content_md5=bundle.content_md5,
+                        local_sha256=local_sha256,
+                        expected_size=bundle.size,
+                        typetree_fingerprint=meta_tt_fp,
+                    )
+                except Exception as exc:
+                    summary.asset_inventory_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[ASSET INVENTORY] Could not check text scan version for "
+                        f"{bundle.name}: {type(exc).__name__}: {exc}",
+                    )
+                    continue
+            if already_indexed and text_scan_current:
+                continue
+
+            # A selected bundle is eligible only when its exact local bytes
+            # have a stable, verified digest. Newly downloaded status alone is
+            # not proof that the file still exists or remained unchanged.
+            local_is_current = (
+                identity in scan_integrity_by_identity
+                and scan_integrity_by_identity[identity][0] > 0
+            )
+
+            if local_is_current:
+                scan_targets.append(bundle)
+            else:
+                summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[ASSET INVENTORY] Cannot safely inspect {bundle.name}: the local file is "
+                    "missing or its size differs from the selected manifest entry. "
+                    "The download result is retained; use Redownload to refresh it.",
+                )
+
+        if not scan_targets:
+            return
+
+        scan_workers = _bundle_inspection_worker_count(settings, len(scan_targets))
+        _emit_stage(
+            callbacks,
+            f"Indexing {len(scan_targets)} selected metadata bundle(s) "
+            f"({scan_workers} process worker(s))...",
+        )
+        scan_jobs = [
+            (
+                str(bundle.path),
+                str(bundle.base_dir),
+                bundle.raw_path,
+                bundle.hash,
+                bundle.size,
+                bundle.manifest_name,
+                bundle.truth_version or getattr(self, "_version", 0),
+                meta_tt_path,
+            )
+            for bundle in scan_targets
+        ]
+
+        completed = 0
+        for index, result, error in _iter_worker_results(
+            _inspect_bundle_content_worker,
+            scan_jobs,
+            max_workers=scan_workers,
+            cancel_event=cancel_event,
+        ):
+            completed += 1
+            bundle = scan_targets[index]
+            if cancel_event is not None and cancel_event.is_set():
+                summary.cancelled = True
+                _emit_stage(callbacks, "Metadata bundle indexing cancelled by user.")
+                return
+            if error is not None:
+                summary.asset_inventory_failures += 1
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"[ASSET INVENTORY] Could not inspect {bundle.name}: "
+                    f"{type(error).__name__}: {error}",
+                )
+            else:
+                _content_summary, object_records = result
+                try:
+                    before_integrity = scan_integrity_by_identity.get(
+                        _bundle_identity(bundle)
+                    )
+                    after_integrity = _local_file_integrity(
+                        bundle.path,
+                        expected_size=bundle.size,
+                        manifest_content_md5=bundle.content_md5,
+                    )
+                    if before_integrity is None or after_integrity != before_integrity:
+                        raise RuntimeError(
+                            "Local bundle changed while metadata inventory inspection was running."
+                        )
+                    object_count = inventory.index_bundle(
+                        truth_version=bundle.truth_version or getattr(self, "_version", 0),
+                        manifest_name=bundle.manifest_name,
+                        raw_path=bundle.raw_path,
+                        original_name=bundle.original_name,
+                        pool_token=bundle.hash,
+                        manifest_content_md5=bundle.content_md5,
+                        expected_size=bundle.size,
+                        local_path=bundle.path,
+                        objects=object_records,
+                        expected_local_sha256=before_integrity[2],
+                        text_scan_status=_content_summary.scan_status,
+                        text_bounds_profile="preview",
+                        typetree_fingerprint=meta_tt_fp,
+                    )
+                    summary.asset_inventory_indexed_bundles += 1
+                    summary.asset_inventory_indexed_objects += object_count
+                    _emit_log(
+                        callbacks,
+                        "info",
+                        f"[ASSET INVENTORY] Indexed {object_count} Unity object(s) "
+                        f"from metadata-selected bundle {bundle.name}.",
+                    )
+                except Exception as exc:
+                    summary.asset_inventory_failures += 1
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"[ASSET INVENTORY] Could not save {bundle.name}: "
+                        f"{type(exc).__name__}: {exc}",
+                    )
+            _emit_progress(
+                callbacks,
+                "asset_inventory",
+                completed,
+                len(scan_targets),
+                bundle.name,
+                summary,
+            )
+
+    def _run_pipeline(
+        self,
+        *,
+        bundles: list[AssetBundle],
+        sounds: list[SoundFile],
+        movies: list[MovieFile],
+        file_filter: str,
+        literal: bool,
+        settings: RuntimeSettings,
+        workers: int,
+        cdb_files: list[CdbFile] | None = None,
+        excluded_targets: int = 0,
+        content_profile: str = BundleContentProfile.ALL.value,
+        prefiltered_bundles: int = 0,
+        unknown_content_skipped: int = 0,
+        content_scan_failures: int = 0,
+        indexed_local_bundles: int = 0,
+        index_asset_inventory: bool = False,
+        target_identities: Mapping[int, _ResolvedTarget] | None = None,
+        callbacks: DatamineCallbacks | None = None,
+        delete_raw_after_convert: bool = False,
+        cancel_event: threading.Event | None = None,
+        policy_skipped_bundles: list[AssetBundle] | None = None,
+        sync_recorder: list[BundleSyncItemResult] | None = None,
+    ) -> DatamineSummary:
+        cdb_files = list(cdb_files or ())
+        policy_skipped = list(policy_skipped_bundles or ())
+        output_dir = settings.resolve_output_dir()
+        destinations: dict[Path, tuple[Any, ...]] = {}
+
+        def unique_destination(kind: str, item: Any) -> bool:
+            path = Path(item.path).resolve()
+            provenance = (
+                kind, getattr(item, "raw_path", None), getattr(item, "hash", None),
+                getattr(item, "content_md5", None), getattr(item, "size", None),
+            )
+            if path not in destinations:
+                destinations[path] = provenance
+                return True
+            if target_identities or destinations[path] != provenance:
+                raise ValueError(
+                    f"Multiple CDN entries resolve to '{path}'. "
+                    "Select one entry per output path and retry."
+                )
+            return False
+
+        original_count = len(bundles) + len(cdb_files) + len(sounds) + len(movies)
+        bundles = [b for b in bundles if unique_destination("asset_bundle", b)]
+        cdb_files = [c for c in cdb_files if unique_destination("cdb", c)]
+        sounds = [s for s in sounds if unique_destination("sound", s)]
+        movies = [m for m in movies if unique_destination("movie", m)]
+        duplicates = original_count - len(destinations)
+        destinations.clear()
+        if duplicates:
+            _emit_log(callbacks, "info", f"Skipped {duplicates} identical duplicate manifest row(s).")
+        summary = DatamineSummary(
+            total_targets=len(bundles) + len(cdb_files) + len(sounds) + len(movies),
+            excluded_targets=excluded_targets,
+            content_filtered_bundles=prefiltered_bundles,
+            unknown_content_skipped=unknown_content_skipped,
+            content_scan_failures=content_scan_failures,
+            content_indexed_bundles=indexed_local_bundles,
+        )
+        if summary.total_targets == 0:
+            if sync_recorder is not None and policy_skipped:
+                for skipped_bundle in policy_skipped:
+                    b_path = (
+                        safe_relative_posix(skipped_bundle.path, output_dir)
+                        if Path(skipped_bundle.path).is_file()
+                        else None
+                    )
+                    sync_recorder.append(
+                        BundleSyncItemResult(
+                            name=str(skipped_bundle.name),
+                            raw_path=_manifest_raw_path(skipped_bundle),
+                            manifest=str(getattr(skipped_bundle, "manifest_name", "") or ""),
+                            kind="asset_bundle",
+                            size_bytes=normalize_optional_size(getattr(skipped_bundle, "size", None)),
+                            content_md5=normalize_optional_md5(getattr(skipped_bundle, "content_md5", None)),
+                            bundle_path=b_path,
+                            download_status="skipped",
+                            integrity_checks=IntegrityCheckReport(False, False, None),
+                            conversion_status="skipped_by_policy",
+                            output_paths=(),
+                            error=None,
+                        )
+                    )
+            _emit_log(callbacks, "warn", "No files matched the selected filter.")
+            return summary
+
+        targets: list[tuple[str, AssetBundle | CdbFile | SoundFile | MovieFile]] = (
+            [("asset_bundle", b) for b in bundles]
+            + [("cdb", item) for item in cdb_files]
+            + [("sound", s) for s in sounds]
+            + [("movie", m) for m in movies]
+        )
+        sync_order: list[tuple[str, Any]] = []
+        sync_state: dict[int, dict[str, Any]] = {}
+        download_meta_lock = threading.Lock()
+        download_meta: dict[int, tuple[DownloadMode, BaseException | None]] = {}
+        if sync_recorder is not None:
+            for skipped_bundle in policy_skipped:
+                sync_order.append(("asset_bundle", skipped_bundle))
+                sync_state[id(skipped_bundle)] = {
+                    "download_status": "skipped",
+                    "integrity_checks": IntegrityCheckReport(False, False, None),
+                    "conversion_status": "skipped_by_policy",
+                    "output_paths": (),
+                    "error": None,
+                }
+            for t_kind, t_item in targets:
+                sync_order.append((t_kind, t_item))
+                sync_state[id(t_item)] = {
+                    "download_status": "cancelled",
+                    "integrity_checks": IntegrityCheckReport(False, False, None),
+                    "conversion_status": "not_run",
+                    "output_paths": (),
+                    "error": None,
+                }
+
+        def _finalize_sync_recorder() -> None:
+            if sync_recorder is None:
+                return
+            for t_kind, t_item in sync_order:
+                st = sync_state[id(t_item)]
+                dl_status = str(st["download_status"])
+                b_path: str | None = None
+                if dl_status in {"downloaded", "reused_cache", "skipped"}:
+                    item_local = Path(t_item.path)
+                    if item_local.is_file():
+                        b_path = safe_relative_posix(item_local, output_dir)
+                manifest_name = str(getattr(t_item, "manifest_name", "") or "")
+                if not manifest_name:
+                    if t_kind == "sound":
+                        manifest_name = "soundmanifest"
+                    elif t_kind == "movie":
+                        manifest_name = "movie2manifest"
+                sync_recorder.append(
+                    BundleSyncItemResult(
+                        name=str(t_item.name),
+                        raw_path=_manifest_raw_path(t_item),
+                        manifest=manifest_name,
+                        kind=t_kind,
+                        size_bytes=normalize_optional_size(getattr(t_item, "size", None)),
+                        content_md5=normalize_optional_md5(getattr(t_item, "content_md5", None)),
+                        bundle_path=b_path,
+                        download_status=dl_status,
+                        integrity_checks=st["integrity_checks"],
+                        conversion_status=str(st["conversion_status"]),
+                        output_paths=tuple(st["output_paths"]),
+                        error=st["error"],
+                    )
+                )
+        effective_cancel_event = (
+            cancel_event if cancel_event is not None else threading.Event()
+        )
+        reuse_index = None
+        if settings.mode == DownloadMode.SKIP:
+            # resolve_output_dir() resolves links. Do not scan through a configured alias.
+            raw_dir = settings.output_dir if isinstance(settings.output_dir, str) else "."
+            configured = Path(raw_dir.strip() or ".").expanduser()
+            if APP_ROOT / configured == output_dir:
+                reuse_index = LocalBundleReuseIndex(output_dir, cancel_event=effective_cancel_event)
+        download_workers = max(1, min(MAX_DOWNLOAD_WORKERS, int(workers)))
+        bundle_task_count = max(1, len(bundles))
+        inspect_workers = _bundle_inspection_worker_count(settings, bundle_task_count)
+        convert_task_count = max(1, len(bundles) + len(sounds) + len(movies))
+        convert_workers = _conversion_worker_count(settings, convert_task_count)
+
+        content_filtering_active = content_profile != BundleContentProfile.ALL.value
+
+        content_index: BundleContentIndex | None = (
+            BundleContentIndex(output_dir / ".kyouka_bundle_index.json")
+            if content_filtering_active and bundles
+            else None
+        )
+        inventory: AssetInventory | None = None
+        if bundles and (content_filtering_active or index_asset_inventory):
+            try:
+                inventory = AssetInventory(output_dir / INVENTORY_FILENAME)
+            except Exception as inventory_exc:
+                inventory_open_error = (
+                    f"{type(inventory_exc).__name__}: {inventory_exc}"
+                )
+                if not content_filtering_active and index_asset_inventory:
+                    summary.asset_inventory_failures += len(bundles)
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        "[ASSET INVENTORY] Could not open the local object inventory; "
+                        f"selected metadata bundles remain downloaded but unindexed: "
+                        f"{inventory_open_error}",
+                    )
+                else:
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        "[ASSET INVENTORY] Could not open the local object inventory; "
+                        f"content filtering will continue without it: {inventory_open_error}",
+                    )
+
+        needs_stage2 = bool(
+            bundles and (content_filtering_active or (index_asset_inventory and inventory is not None))
+        )
+        pipeline_tt_fp = ""
+        if needs_stage2:
+            pipeline_tt_path = str(getattr(settings, "typetree_path", "") or "").strip()
+            pipeline_tt_provider = load_typetree_provider(pipeline_tt_path, strict=False)
+            for warn in pipeline_tt_provider.warnings:
+                _emit_log(callbacks, "warn", f"[TYPETREE] {warn}")
+            pipeline_tt_fp = pipeline_tt_provider.typetree_fingerprint
+
+        cleanup = None
+        if (
+            delete_raw_after_convert is True and settings.enable_convert
+            and not cdb_files and target_identities is None
+            and not content_scan_failures
+            and (not content_filtering_active or inventory is not None)
+        ):
+            cleanup = RawCleanup(output_dir, targets)
+
+        download_inflight_cap = max(download_workers, download_workers * 2)
+        inspect_inflight_cap = max(2, inspect_workers * 2)
+        inspect_queue_cap = max(4, inspect_workers * 2)
