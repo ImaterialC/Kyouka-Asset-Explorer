@@ -20,7 +20,6 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-
 _VALID_MASTER_DB_PROVIDERS = frozenset({"official_cdb", "robo_ninon", "custom"})
 
 

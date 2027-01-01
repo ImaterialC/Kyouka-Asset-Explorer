@@ -463,7 +463,7 @@ def _execute(
             batch_id = batch["batch_id"]
             items = _revert_rows(root, batch, event)
         else:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)  # noqa: UP017
             batch = {
                 "batch_id": now.strftime("%Y%m%dT%H%M%SZ_") + uuid4().hex[:12],
                 "created_at_utc": now.isoformat(), "mode": mode, "entries": [],

@@ -7783,7 +7783,7 @@ class KyoukaAssetExplorerApp:
                         break
                     try:
                         self._handle_ui_event(kind, payload)
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - isolate one invalid UI event
                         with suppress(Exception):
                             self._append_log(
                                 "error", f"[GUI] Failed to apply {kind!r} UI event: "

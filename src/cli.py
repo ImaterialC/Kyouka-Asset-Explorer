@@ -2289,9 +2289,10 @@ def main(argv: list[str] | None = None) -> None:
                 parser.error(f"Unexpected or repeated unit corpus export option: {flag}")
             seen.add(flag)
         sys.exit(_run_export_unit_jsonl(parser, parser.parse_args(argv)))
-    if any(item.startswith(("--atlas-", "--restore-canvas")) for item in argv):
-        if "--app-version" in argv:
-            parser.error("Atlas operations cannot be combined with --app-version")
+    if "--app-version" in argv and any(
+        item.startswith(("--atlas-", "--restore-canvas")) for item in argv
+    ):
+        parser.error("Atlas operations cannot be combined with --app-version")
     args = parser.parse_args(argv)
     if (args.normalize_bundle_names is not None or args.revert_bundle_names is not None
             or args.bundle_family is not None or args.batch_id is not None or args.apply):

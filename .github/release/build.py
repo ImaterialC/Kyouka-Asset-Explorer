@@ -24,7 +24,7 @@ def smoke_test(tag: str) -> None:
         def probe(*args: str, expected_code: int = 0) -> str:
             result = subprocess.run(
                 [str(EXE.resolve()), *args], cwd=other, env=dict(os.environ, PYTHONUTF8="1"),
-                capture_output=True, encoding="utf8", timeout=120,
+                capture_output=True, encoding="utf8", timeout=120, check=False,
             )
             if result.returncode != expected_code:
                 raise RuntimeError(f"{args} exited with {result.returncode}: {result.stderr[-500:]}")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import threading
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -25,7 +25,7 @@ from .process_control import ExternalProcessCancelledError
 from .story_deserializer import extract_story_command_texts
 from .typetree_provider import load_typetree_provider
 from .unity_text import (
-    CORPUS_EXTRACTION_BOUNDS,
+    CORPUS_EXTRACTION_BOUNDS,  # noqa: F401 - retained module export
     PREVIEW_EXTRACTION_BOUNDS,
     TextExtractionBounds,
     decode_text_asset_payload,

@@ -6,7 +6,11 @@ from pathlib import Path
 from ..config import ManifestType
 from ..downloader import RobustDownloader
 from ..files import MovieFile
-from .abstract_manifest import AbstractManifest, canonical_media_storage_path, parse_manifest_row
+from .abstract_manifest import (
+    AbstractManifest,
+    canonical_media_storage_path,
+    parse_manifest_row,
+)
 
 
 class MovieManifest(AbstractManifest[MovieFile]):

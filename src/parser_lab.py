@@ -518,7 +518,7 @@ def _inspect_unity_bundle(
                             raise RuntimeError(
                                 "UnityPy could not peek the TextAsset name within the payload budget."
                             )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - unknown TextAsset shape must mark scan incomplete
                         # We cannot prove this remaining TextAsset is non-Story, so
                         # the Story scan must be reported as incomplete.
                         story_scan_incomplete = True

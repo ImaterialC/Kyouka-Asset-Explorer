@@ -1097,9 +1097,7 @@ def _leaf_matches_what(
     if facet == "voice":
         if root_key != "sound" or group_key != "voice":
             return False
-        if rarity_hint == 6 and raw_lower.startswith(("v/vo_adv_", "v/t/vo_adv_")):
-            return False
-        return True
+        return not (rarity_hint == 6 and raw_lower.startswith(("v/vo_adv_", "v/t/vo_adv_")))
     if facet == "event":
         if root_key == "asset_bundles":
             if group_key in ("event", "hatsune", "shiori"):
@@ -1181,9 +1179,7 @@ def _leaf_matches_who_patterns(
             uid = m_nc.group(1)
             if uid in patterns.art_variant_ids:
                 return True
-            if patterns.rarity_hint != 6 and uid in patterns.active_unit_id_strs:
-                return True
-            return False
+            return patterns.rarity_hint != 6 and uid in patterns.active_unit_id_strs
         return False
 
     return False
@@ -2536,7 +2532,7 @@ class CdnExplorerTree:
         if duck_catalog is not None:
             try:
                 resolution = duck_catalog.resolve(cleaned)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - resolver failure falls back to literal search
                 _LOGGER.warning("Explorer alias lookup failed for query %r: %s", cleaned, exc)
                 resolver_warning = (
                     f"Alias lookup failed ({type(exc).__name__}); using literal filter."
@@ -2552,7 +2548,7 @@ class CdnExplorerTree:
                 )
                 if resolution is None:
                     resolution = intent.alias_resolution
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - resolver failure falls back to literal search
                 _LOGGER.warning("Explorer IntentResolver failed for query %r: %s", cleaned, exc)
                 resolver_warning = (
                     f"Intent resolver failed ({type(exc).__name__}); using literal filter."

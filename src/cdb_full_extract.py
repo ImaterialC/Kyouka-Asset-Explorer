@@ -1385,20 +1385,23 @@ def _iter_table_export_rows(
                 key = _format_pk_tokens(table.pk_cols, row[: len(table.pk_cols)])
                 yield key, tuple(row[i] for i in jp_indices)
 
+        def _consume_group(token: str, record_key: Any, group_iter: Any):
+            first = next(group_iter)
+            second = next(group_iter, None)
+            if second is None:
+                yield token, record_key, first[1]
+                return
+            members = itertools.chain((first, second), group_iter)
+            encoded = (_bounded_encoded_row(values) for _, values in members)
+            with closing(_sorted_encoded_rows(encoded)) as sorted_rows:
+                for occurrence, payload in enumerate(sorted_rows, start=1):
+                    yield f"{token}#occ{occurrence}", record_key, _decode_canonical_row(payload)
+
         # For fixed columns the token determines record_key (integer tuple or
         # canonical JSON array). Neither belongs in the JP byte sort key.
         with closing(cur):
             for (token, record_key), group in itertools.groupby(keyed_rows(), key=lambda item: item[0]):
-                first = next(group)
-                second = next(group, None)
-                if second is None:
-                    yield token, record_key, first[1]
-                    continue
-                members = itertools.chain((first, second), group)
-                encoded = (_bounded_encoded_row(values) for _, values in members)
-                with closing(_sorted_encoded_rows(encoded)) as sorted_rows:
-                    for occurrence, payload in enumerate(sorted_rows, start=1):
-                        yield f"{token}#occ{occurrence}", record_key, _decode_canonical_row(payload)
+                yield from _consume_group(token, record_key, group)
         return
 
     rowid_alias = _resolve_rowid_alias(table.all_cols)
@@ -1861,9 +1864,9 @@ __all__ = [
     "FULL_EXPORT_STEM",
     "MAX_CELL_CACHE_BYTES",
     "MAX_EXTERNAL_MERGE_FAN_IN",
-    "MAX_SINGLE_ENCODED_ROW_BYTES",
     "MAX_IN_MEMORY_SORT_BYTES",
     "MAX_IN_MEMORY_SORT_ROWS",
+    "MAX_SINGLE_ENCODED_ROW_BYTES",
     "MAX_TOTAL_COLUMN_PERMUTATIONS",
     "MAX_TRACKED_UNIQUE_STRINGS",
     "RESIDUAL_EXPORT_STEM",

@@ -283,7 +283,7 @@ def send(text, before_send):
                     raise RuntimeError("Uncertain Discord response")
                 if status == 429:
                     delay = _retry_after(response)
-        except Exception:
+        except Exception:  # noqa: BLE001 - conceal remote details at the delivery boundary
             raise RuntimeError("Delivery uncertain. Check Discord before resuming.") from None
         if status != 429:
             # Never echo remote text, even when Discord reflects a token or URL.

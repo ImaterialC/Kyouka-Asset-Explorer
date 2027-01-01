@@ -512,15 +512,18 @@ class BundleFile(Extractable):
                         except OSError:
                             return False
 
-                    if fallback_path.exists() and not overwrite:
-                        if not matches_original(fallback_path):
-                            digest = hashlib.sha256(self.script).hexdigest()[:10]
-                            disambig_raw = enforce_windows_path_ceiling(
-                                target_path.parent,
-                                f"{target_path.stem}_{self._path_id}_{digest}.raw",
-                                source_identity=raw_source_identity,
-                            )
-                            fallback_path = target_path.with_name(disambig_raw)
+                    if (
+                        fallback_path.exists()
+                        and not overwrite
+                        and not matches_original(fallback_path)
+                    ):
+                        digest = hashlib.sha256(self.script).hexdigest()[:10]
+                        disambig_raw = enforce_windows_path_ceiling(
+                            target_path.parent,
+                            f"{target_path.stem}_{self._path_id}_{digest}.raw",
+                            source_identity=raw_source_identity,
+                        )
+                        fallback_path = target_path.with_name(disambig_raw)
 
                     if not fallback_path.exists() or overwrite:
                         fallback_tmp = fallback_path.with_name(

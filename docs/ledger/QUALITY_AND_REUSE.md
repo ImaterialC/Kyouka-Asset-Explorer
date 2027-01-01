@@ -4,7 +4,8 @@
 
 - Treat current source and tests as authoritative; a ledger description is a map, not proof.
 - Run focused tests for the touched subsystem before broader validation.
-- Run the repository's full test suite and compile/import checks when practical.
+- Run `py -3.12 -m tests.run_tier --tier 2 -v` for parser and CLI contracts, then `py -3.12 -m unittest discover -s tests -v` for full unittest discovery. Set `KYOUKA_STORY_SAMPLE_DIR=__nonexistent__` to keep optional external Story samples unavailable during hermetic verification.
+- Run the workflow's compile and import checks on the exact candidate tree.
 - Validate the exact candidate commit on the supported CI platforms before merge.
 - Do not describe synthetic fixtures as proof of compatibility with real game files.
 - Preserve failure, cancellation, bounded-resource, and cross-platform cases in regression coverage.
@@ -17,18 +18,62 @@ The repository's quality workflow is defined in `.github/workflows/quality.yml`.
 
 | Subsystem | Primary tests |
 | :--- | :--- |
-| CDN version and manifest parsing | `tests/test_version_finder.py`, `tests/test_manifest_integrity.py`, manifest-specific tests |
-| Downloading and retry recovery | `tests/test_downloader.py`, `tests/test_download_reliability.py`, `tests/test_manifest_integrity.py` |
-| Delta and saved presets | `tests/test_delta_update.py`, `tests/test_preset_store.py` |
-| Master DB update and metadata | `tests/test_db_updater.py`, metadata/catalog tests |
-| Unity inspection and extraction | `tests/test_bundle_content_filter.py`, Unity text/parser tests |
-| Local Unity inventory and evidence | `tests/test_asset_inventory.py`, `tests/test_metadata_asset_links.py`, `tests/test_metadata_unity_links.py` |
-| Story / CYSP conversion | `tests/test_story_deserializer.py`, `tests/test_cysp2skel.py` |
-| GUI task delivery and settings | `tests/test_gui_settings_and_presets.py`, GUI event/control tests |
-| Output path safety | `tests/test_path_safety.py` |
-| Translation export | `tests/test_translation_export_formats.py` |
+| CDN version and manifest parsing | `tests/test_version_finder.py`, `tests/test_manifest_integrity.py`, `tests/test_exclude_filter.py` |
+| Downloading and retry recovery | `tests/test_downloader.py`, `tests/test_download_reliability.py`, `tests/test_dataminer_planners.py`, `tests/test_download_handoff.py` |
+| Delta and saved presets | `tests/test_delta_update.py`, `tests/test_preset_store.py`, `tests/test_config_migration.py` |
+| Master DB update and metadata | `tests/test_db_updater.py`, `tests/test_cdb_master_adapter.py`, `tests/test_cdb_full_extract.py`, `tests/test_metadata_catalog.py`, `tests/test_db_browser.py` |
+| Unity inspection and extraction | `tests/test_unity_text_export.py`, `tests/test_local_bundle_reuse.py`, `tests/test_atlas_utility.py`, `tests/test_bundle_renamer.py` |
+| Local Unity inventory and evidence | `tests/test_asset_inventory.py`, `tests/test_metadata_catalog.py` |
+| Story / CYSP / CDB parsing | `tests/test_story_deserializer.py`, `tests/test_cysp2skel.py`, `tests/test_coneshell_v3.py` |
+| Public API, CLI, and marathon regressions | `tests/test_cli_exit_codes.py`, `tests/test_cli_update_master_db.py`, `tests/test_cli_bundle_json.py`, `tests/test_marathon_public_api_cli.py`, `tests/test_marathon_data_contracts.py`, `tests/test_marathon_regression.py` |
+| Output path, SQLite URI, and process safety | `tests/test_path_safety.py`, `tests/test_runtime_state_paths.py`, `tests/test_sqlite_uri.py`, `tests/test_process_control.py`, `tests/test_worker_policy.py` |
+| Translation and unit JSONL export | `tests/test_unit_jsonl_export.py`, `tests/test_cdb_full_extract.py`, `tests/test_unity_text_export.py` |
+| Release publication and CI tier runner | `tests/test_release_publication.py`, `tests/run_tier.py` |
 
-Use the source tree to confirm exact test filenames before running a targeted command. This table is a routing aid, not an exhaustive enumeration.
+## Current unittest inventory
+
+The following is the complete active `tests/test_*.py` inventory for the 1.1.7 candidate. `tests/run_tier.py` is the tier selector and is not itself a test module. Tier 2 also discovers unregistered test modules automatically.
+
+```text
+tests/test_asset_inventory.py
+tests/test_atlas_utility.py
+tests/test_bundle_renamer.py
+tests/test_cdb_full_extract.py
+tests/test_cdb_master_adapter.py
+tests/test_cli_bundle_json.py
+tests/test_cli_exit_codes.py
+tests/test_cli_update_master_db.py
+tests/test_coneshell_v3.py
+tests/test_config_migration.py
+tests/test_cysp2skel.py
+tests/test_dataminer_planners.py
+tests/test_db_browser.py
+tests/test_db_updater.py
+tests/test_delta_update.py
+tests/test_download_handoff.py
+tests/test_download_reliability.py
+tests/test_downloader.py
+tests/test_exclude_filter.py
+tests/test_local_bundle_reuse.py
+tests/test_manifest_integrity.py
+tests/test_marathon_data_contracts.py
+tests/test_marathon_public_api_cli.py
+tests/test_marathon_regression.py
+tests/test_metadata_catalog.py
+tests/test_path_safety.py
+tests/test_preset_store.py
+tests/test_process_control.py
+tests/test_release_publication.py
+tests/test_runtime_state_paths.py
+tests/test_sqlite_uri.py
+tests/test_story_deserializer.py
+tests/test_unit_jsonl_export.py
+tests/test_unity_text_export.py
+tests/test_version_finder.py
+tests/test_worker_policy.py
+```
+
+This inventory and the ownership map above are synchronized to the active source tree. Confirm exact filenames there before running a targeted command.
 
 ## Reuse and extraction boundaries
 

@@ -544,7 +544,7 @@ def _emit_table_rows(
         schema = catalog.database.fetchall(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
         )
-        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0][0] or "", re.I):
+        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0][0] or "", re.IGNORECASE):
             names = {str(col["name"]).casefold() for col in col_infos}
             rowid_alias = next(
                 (name for name in ("_rowid_", "rowid", "oid") if name not in names), None

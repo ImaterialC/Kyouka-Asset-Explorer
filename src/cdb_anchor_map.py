@@ -38,8 +38,8 @@ from typing import Any, Literal
 from . import __version__
 from .cdb_adapter_anchors import (
     MASTER_ADAPTER_ANCHOR_SPECS,
-    _build_master_adapter_anchor_specs,
-    _pairs,
+    _build_master_adapter_anchor_specs,  # noqa: F401 - retained module export
+    _pairs,  # noqa: F401 - retained module export
 )
 from .cdb_anchor_specs import (
     AnchorDigestPair,
@@ -48,7 +48,7 @@ from .cdb_anchor_specs import (
     TableAnchorSpec,
     _validate_unique_anchor_specs,
 )
-from .cdb_base_anchors import _PHASE_C2_C3_ANCHOR_SPECS
+from .cdb_base_anchors import _PHASE_C2_C3_ANCHOR_SPECS  # noqa: F401 - retained module export
 from .cdb_export_anchors import (
     ALL_CDB_CATEGORIES,
     DEFAULT_ANCHOR_SPECS,
@@ -66,9 +66,9 @@ from .cdb_full_extract import (
     stage_cdb_jp_texts,
 )
 from .cdb_skill_anchors import (
-    SKILL_ACTION_ANCHORS,
-    SKILL_DATA_ANCHORS,
-    UNIT_SKILL_DATA_ANCHORS,
+    SKILL_ACTION_ANCHORS,  # noqa: F401 - retained module export
+    SKILL_DATA_ANCHORS,  # noqa: F401 - retained module export
+    UNIT_SKILL_DATA_ANCHORS,  # noqa: F401 - retained module export
 )
 from .coneshell_v3 import (
     SQLITE_MAGIC,

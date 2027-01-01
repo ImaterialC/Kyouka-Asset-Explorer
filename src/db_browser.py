@@ -598,7 +598,7 @@ def _build_order_by(
         schema = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
         ).fetchone()
-        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0] or "", re.I):
+        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0] or "", re.IGNORECASE):
             names = {col.name.casefold() for col in col_schemas}
             for alias in ("_rowid_", "rowid", "oid"):
                 if alias not in names:

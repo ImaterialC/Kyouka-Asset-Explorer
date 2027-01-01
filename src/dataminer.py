@@ -799,7 +799,7 @@ class Dataminer:
                     raw_files = list(manifest.files)
                 except DownloadCancelledError:
                     break
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - malformed metadata manifests are skipped
                     _emit_log(
                         callbacks,
                         "warn",

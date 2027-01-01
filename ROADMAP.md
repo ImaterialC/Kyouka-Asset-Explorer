@@ -1,7 +1,7 @@
 # Kyouka Asset Explorer — Active Roadmap
 
-**Reviewed baseline** · application 1.0.138 · proposed release 1.0.139
-**Checkpoint** · 25 December 2026.
+**Reviewed candidate** · application 1.1.7 · 1 January 2027
+**Checkpoint** · consolidated headless verification and documentation sync.
 
 This file records the approved order of unfinished work and a compact closeout of completed milestones. It is not a wishlist, audit archive, or feature catalogue. Current capabilities belong in [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md); technical contracts belong in the relevant specification indexed by [LEDGER.md](LEDGER.md). The post-M-04 priorities and scope amendments are ratified in [GitHub Issue #170](https://github.com/ImaterialC/Kyouka-Asset-Explorer/issues/170#issuecomment-7790941014).
 
@@ -127,6 +127,7 @@ The main window opens after widget construction while the header tracks automati
 - **v1.0.136 — 10071910 drift resilience:** harden the `seven_navi_comment` anchor and non-core drift handling.
 - **v1.0.137 — Delta G-07 isolation:** exclude CDB/signature targets and preserve proven Batch 1 progress.
 - **v1.0.138 — M-09.6:** extract Glossary and Manifests tabs plus the Manifest Contents inspection dialog.
+- **v1.1.7 — audit remediation candidate:** restore and reconcile the headless regression suites, retain the lazy public API and data-contract coverage, clear the scoped Ruff findings, and synchronize live test and version documentation. Candidate verification is recorded separately; merge and hosted CI remain pending.
 
 ## Explicitly deferred / outside scope
 

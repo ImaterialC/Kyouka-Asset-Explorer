@@ -542,13 +542,13 @@ class RuntimeSettings:
             replace_file_with_retry(temporary, target)
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "RuntimeSettings":
+    def load(cls, path: Path | None = None) -> RuntimeSettings:
         """Load settings from the app directory, with legacy/CWD migration fallback."""
         with _SETTINGS_LOCK:
             return cls._load_locked(path)
 
     @classmethod
-    def _load_locked(cls, path: Path | None) -> "RuntimeSettings":
+    def _load_locked(cls, path: Path | None) -> RuntimeSettings:
         target = Path(path) if path is not None else SETTINGS_PATH
         candidates = [target]
         if target == SETTINGS_PATH:
@@ -677,7 +677,7 @@ class RuntimeSettings:
             return cls()
 
     @classmethod
-    def for_legacy_api(cls) -> "RuntimeSettings":
+    def for_legacy_api(cls) -> RuntimeSettings:
         """Defaults matching original Dataminer() API for backward compatibility (example.py)."""
         return cls(
             download_mode=DownloadMode.SKIP.value,

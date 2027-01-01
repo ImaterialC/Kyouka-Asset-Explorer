@@ -101,7 +101,7 @@ def _apply_cached_icon(window: tk.Misc, image) -> None:
         try:
             window.iconbitmap(default=str(icon_path))
             return
-        except Exception:
+        except (tk.TclError, OSError):
             pass
 
     fd, staging = tempfile.mkstemp(dir=icon_path.parent, suffix=".ico")

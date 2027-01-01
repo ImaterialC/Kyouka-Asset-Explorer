@@ -17,12 +17,12 @@ from .asset_bundle import AssetBundle
 from .bundle_content_index import BundleContentProfile
 from .config import RuntimeSettings
 from .files import CdbFile, MovieFile, SoundFile
-from .manifests.abstract_manifest import canonical_media_storage_path
 from .local_convert_planner import (
     conversion_enabled_for_kind,
     discover_local_conversion_files,
     local_asset_kind_for_path,
 )
+from .manifests.abstract_manifest import canonical_media_storage_path
 from .progress_telemetry import (
     canonical_telemetry_target_id,
     item_canonical_telemetry_id,

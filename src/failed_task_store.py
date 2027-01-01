@@ -15,7 +15,11 @@ from typing import TYPE_CHECKING, Any
 
 from .bundle_content_index import BundleContentProfile
 from .config import (
-    process_file_lock, read_text_with_retry, replace_file_with_retry, staged_path, unlink_with_retry,
+    process_file_lock,
+    read_text_with_retry,
+    replace_file_with_retry,
+    staged_path,
+    unlink_with_retry,
 )
 
 if TYPE_CHECKING:
