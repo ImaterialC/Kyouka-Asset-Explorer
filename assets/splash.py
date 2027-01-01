@@ -62,16 +62,19 @@ def _numeric_sort(path: Path) -> tuple[int, int | str]:
 
 
 def _discover_splash_images() -> list[Path]:
-    return sorted(
-        (
-            p
-            for p in ASSET_DIR.iterdir()
-            if p.is_file()
-            and p.suffix.lower() in {".jpg", ".jpeg"}
-            and p.stem.lower().startswith("splash_")
-        ),
-        key=_numeric_sort,
-    )
+    try:
+        return sorted(
+            (
+                p
+                for p in ASSET_DIR.iterdir()
+                if p.is_file()
+                and p.suffix.lower() in {".jpg", ".jpeg"}
+                and p.stem.lower().startswith("splash_")
+            ),
+            key=_numeric_sort,
+        )
+    except OSError:
+        return []
 
 
 def _fallback_artwork():

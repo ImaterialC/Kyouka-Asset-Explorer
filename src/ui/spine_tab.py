@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
-from src.glossary import decode_unit_id
+from ..glossary import decode_unit_id
 
 
 class SpineTab:

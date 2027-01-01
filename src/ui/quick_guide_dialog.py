@@ -195,9 +195,11 @@ def show_quick_guide(
 
     guide_bindtag = f"kyouka_quick_guide_{id(win)}"
     if hasattr(win, "bind_class"):
-        win.bind_class(guide_bindtag, "<MouseWheel>", _on_mousewheel, add="+")
-        win.bind_class(guide_bindtag, "<Button-4>", _on_scroll_up, add="+")
-        win.bind_class(guide_bindtag, "<Button-5>", _on_scroll_down, add="+")
+        tokens = [
+            win.bind_class(guide_bindtag, "<MouseWheel>", _on_mousewheel, add="+"),
+            win.bind_class(guide_bindtag, "<Button-4>", _on_scroll_up, add="+"),
+            win.bind_class(guide_bindtag, "<Button-5>", _on_scroll_down, add="+"),
+        ]
 
         def _attach_guide_bindtag(root_widget: Any) -> None:
             stack = [root_widget]
@@ -227,6 +229,13 @@ def show_quick_guide(
                         win.unbind_class(guide_bindtag, sequence)
                     except tk.TclError:
                         pass
+            for token in tokens:
+                if isinstance(token, str) and token:
+                    try:
+                        win._root().deletecommand(token)
+                    except (tk.TclError, AttributeError):
+                        pass
+            tokens.clear()
 
         win.bind("<Destroy>", _cleanup_guide_bindtag, add="+")
     else:

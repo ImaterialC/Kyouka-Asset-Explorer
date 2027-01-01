@@ -5,10 +5,8 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, ttk
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
-from ..cdn_explorer_tree import format_bytes
-from ..download_handoff import AdvancedFilterBadgeState, DownloadQueueSummary
 from ..preset_capabilities import (
     ALL_CONVERSION_FIELDS,
     CDB_ASSETBUNDLE_FILTER,
@@ -16,6 +14,10 @@ from ..preset_capabilities import (
     CDB_MANIFEST_FILTER,
     CapabilityProfile,
 )
+from .palette import format_bytes
+
+if TYPE_CHECKING:
+    from ..download_handoff import AdvancedFilterBadgeState, DownloadQueueSummary
 
 CDB_EXPORT_CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
     ("homescreen", "Homescreen"),
