@@ -43,8 +43,8 @@ These rules apply to every AI assistant, coding agent, and automated contributor
 
 Use risk-tiered validation via `python -m tests.run_tier`:
 - **Tier 0 (smoke-only):** `assets/**`, `src/ui/**`, `docs/**`, `*.md`, and `src/__init__.py` version bumps — run compile/import checks only; **skip unit tests**.
-- **Tier 1 (core safety):** non-UI core logic, manifest/version discovery, downloader, release scripts — run `python -m tests.run_tier --tier 1`.
-- **Tier 2 (parsers & CLI contracts):** CLI, binary parsers (Coneshell/CDB, Story, Spine), bundle renamer, DB/converters — run `python -m tests.run_tier --tier 2`.
+- **Tier 1 (core safety):** non-UI core logic, manifest/version discovery, downloader — run `python -m tests.run_tier --tier 1`.
+- **Tier 2 (parsers, CLI and CI):** Run `python -m tests.run_tier --tier 2` for CLI and entry points, all Unity, DB, CDB, Story and Spine parsers, converters, bundle renaming, `requirements.txt`, `tests/run_tier.py`, `.github/workflows/` and `.github/release/`. Tier 2 includes newly added or restored `tests/test_*.py` modules automatically.
 - Never claim tests passed unless the exact revision was tested.
 - Open a focused PR with a precise scope and validation report.
 - Verify CI on the exact PR head before merge; do not merge while required CI is failing or running.
@@ -53,7 +53,7 @@ Use risk-tiered validation via `python -m tests.run_tier`:
 
 ## Versioning rule
 
-Every merged PR, including documentation-only PRs, increments the `1.1.x` patch number by exactly one. Before promotion, recalculate from live `main`; update `src/__init__.py`, the README version header, and the `LEDGER.md` revision preamble in the same PR. A closed or unmerged PR consumes no version. Never allocate the same patch version to parallel PRs.
+Code, dependency, packaging and CI changes merged to `main` require exactly one `1.1.x` patch increment. Strictly documentation-only changes may keep the version unchanged and skip the Windows EXE, GitHub release and Discord announcement. The release gate in `.github/release/release.py` defines this exception independently of Tier 0. For releases, recalculate from live `main`; update `src/__init__.py`, the README version header, and the `LEDGER.md` revision preamble in the same PR. A closed or unmerged PR consumes no version. Never allocate the same patch version to parallel PRs.
 
 ## Documentation ownership contract
 

@@ -16,6 +16,7 @@ This is an independent community project. It is not affiliated with, endorsed by
 - **Windows terminal:** run `run_cli.bat`.
 - **Linux / macOS:** run `run_gui.sh`.
 - **Manual install:** `python -m pip install -r requirements.txt`
+- `pystray` is optional for minimizing to the system tray when running from source.
 - **Manual GUI launch:** `python kyouka_asset_explorer.py`
 - **Manual CLI launch:** `python kyouka_asset_explorer.py --cli`
 - **CLI help:** `python kyouka_asset_explorer.py --help`
@@ -88,10 +89,6 @@ Unity AssetBundle inspection requires UnityPy. Audio/video conversion requires t
 ## Important boundaries
 
 For the current Master DB CDB / Coneshell scope, AI contributors should consult [CDB_PHASE_B_STATUS.md](CDB_PHASE_B_STATUS.md) for research evidence and the [Master DB ledger](docs/ledger/MASTER_DB.md) for implemented contracts. Kyouka supports read-only Coneshell V3 `0003.cdb` inspection, standalone non-Story export, and a derived read-only Master DB; `0004.cdb`, detached `.sig` verification, and CDB writing remain unsupported.
-
-Finding a matching filename or ID does not prove that a bundle contains the target text.
-
-Kyouka is currently a discovery, datamining, download, inspection, indexing, and extraction tool. Raw Master Data CDB/.sig acquisition is a datamining operation; supported read-only Coneshell V3 `0003.cdb` decoding and SQLite extraction are available through the CDB reader/export workflow. `0004.cdb`, detached `.sig` verification, CDB writing/signing/repacking, generic asset replacement, and game deployment are unsupported. Finding a matching filename or ID does not prove that a bundle contains the target text.
 
 Kyouka is currently a discovery, datamining, download, inspection, indexing, and extraction tool. Raw Master Data CDB/.sig acquisition is a datamining operation; supported read-only Coneshell V3 `0003.cdb` decoding and SQLite extraction are available through the CDB reader/export workflow. `0004.cdb`, detached `.sig` verification, CDB writing/signing/repacking, generic asset replacement, and game deployment are unsupported. Finding a matching filename or ID does not prove that a bundle contains the target text.
 

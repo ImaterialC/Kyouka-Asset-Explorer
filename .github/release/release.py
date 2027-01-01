@@ -2,6 +2,8 @@
 
 import argparse
 import base64
+from collections.abc import Sequence
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -9,15 +11,27 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from urllib.parse import urlsplit
 
 from voice import highlights, render
 
-REPO = os.environ["GITHUB_REPOSITORY"]
-WEB = f"https://github.com/{REPO}"
+REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
+WEB = f"https://github.com/{REPO}" if REPO else ""
 EXE = Path("dist/Kyouka.exe")
 MARKER = re.compile(r"<!-- kyouka-v1:([A-Za-z0-9+/=]+) -->")
 VERSION = re.compile(r'^__version__ = "(\d+)\.(\d+)\.(\d+)"$', re.M)
+
+
+def _repo() -> str:
+    repo = REPO or os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        raise ValueError("Missing GITHUB_REPOSITORY")
+    return repo
+
+
+def _web() -> str:
+    return WEB or f"https://github.com/{_repo()}"
 
 
 def run(*args):
@@ -25,7 +39,7 @@ def run(*args):
 
 
 def api(path, *, method='PATCH', **data):
-    cmd = ["gh", "api", f"repos/{REPO}/{path}"]
+    cmd = ["gh", "api", f"repos/{_repo()}/{path}"]
     if data:
         cmd += ["--method", method, "--input", "-"]
     return json.loads(subprocess.check_output(cmd, input=json.dumps(data).encode() if data else None))
@@ -38,21 +52,69 @@ def version(ref):
     return tuple(map(int, match.groups()))
 
 
-def revision():
-    sha = run("git", "rev-parse", "HEAD")
-    if sha != os.environ["GITHUB_SHA"]:
-        raise ValueError("Checkout differs from the validated commit")
-    base = run("git", "rev-parse", "HEAD^1")
-    old, new = version(base), version(sha)
+def is_docs_only_change(files: Sequence[str]) -> bool:
+    for raw in files:
+        path = raw.strip().replace("\\", "/")
+        while path.startswith("./"):
+            path = path[2:]
+        path = path.lstrip("/")
+        if (path.startswith(("src/", "assets/", "config/", "tests/", "run_",
+                             ".github/workflows/", ".github/release/"))
+                or path.lower().endswith(".py") or path == "requirements.txt"):
+            return False
+        if not (path.lower().endswith(".md")
+                or path.startswith(("docs/", "Reviews/", "Kyouka-Asset-Explorer/Reviews/"))
+                or path in {"LICENSE", ".github/FUNDING.yml"}):
+            return False
+    return bool(files)
+
+
+def _release_tag(old, new):
     if not ((old[:2] == (1, 0) and new == (1, 1, 0))
             or (old[:2] == (1, 1) and new == (1, 1, old[2] + 1))):
         raise ValueError(f"Unexpected version transition {old} -> {new}")
-    return sha, base, "v" + ".".join(map(str, new))
+    return "v" + ".".join(map(str, new))
+
+
+def _checkout_sha(*, required: bool = True) -> str:
+    sha = run("git", "rev-parse", "HEAD")
+    expected = os.environ.get("GITHUB_SHA")
+    if (required or expected is not None) and sha != expected:
+        raise ValueError("Checkout differs from the validated commit")
+    return sha
+
+
+def evaluate_release_gate(base_ref: str | None = None) -> tuple[bool, str, str]:
+    sha = _checkout_sha(required=False)
+    base = (base_ref or "").strip()
+    if not base or base == "0" * 40:
+        base = run("git", "rev-parse", "HEAD^1")
+    old, new = version(base), version(sha)
+    if old == new:
+        names = run("git", "-c", "core.quotepath=false", "diff", "--no-renames",
+                    "--name-only", "-z", base, sha, "--")
+        if is_docs_only_change(names.rstrip("\0").split("\0")):
+            return False, "", "docs-only change; skipping Windows EXE build and release"
+        raise ValueError(f"Non-documentation changes require a version bump in src/__init__.py (still {old})")
+    tag = _release_tag(old, new)
+    return True, tag, f"release required for {tag}"
+
+
+def revision():
+    sha = _checkout_sha()
+    # Recovery reconstructs this exact first-parent identity from the tag.
+    base = run("git", "rev-parse", "HEAD^1")
+    return sha, base, _release_tag(version(base), version(sha))
 
 
 def digest(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        checksum = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+        return checksum.hexdigest()
 
 
 def unpack(release):
@@ -108,12 +170,12 @@ def compose(sha, base, tag, prior):
         title, body = pr["title"], pr["body"] or ""
     files = run("git", "diff", "--name-only", base, sha).splitlines()
     context, items = highlights(title, body, files, tag == "v1.1.0")
-    page = f"{WEB}/releases/tag/{tag}"
-    download = f"{WEB}/releases/download/{tag}/{EXE.name}"
-    compare = f"{WEB}/compare/{base}...{tag}"
+    page = f"{_web()}/releases/tag/{tag}"
+    download = f"{_web()}/releases/download/{tag}/{EXE.name}"
+    compare = f"{_web()}/compare/{base}...{tag}"
     text = render(tag, context, items, prior, page, download, compare)
     return dict(sha=sha, base=base, tag=tag, context=context, text=text,
-                source=pr["html_url"] if pr else f"{WEB}/commit/{sha}",
+                source=pr["html_url"] if pr else f"{_web()}/commit/{sha}",
                 size=EXE.stat().st_size, digest=digest(EXE), status="pending")
 
 
@@ -124,14 +186,44 @@ def verify_asset(release, state):
     destination = EXE.with_suffix(".download")
     destination.parent.mkdir(exist_ok=True)
     with destination.open("wb") as stream:
-        subprocess.run(["gh", "api", f"repos/{REPO}/releases/assets/{assets[0]['id']}",
+        subprocess.run(["gh", "api", f"repos/{_repo()}/releases/assets/{assets[0]['id']}",
                         "-H", "Accept: application/octet-stream"], stdout=stream, check=True)
     # Draft URLs use a temporary untagged slug. The API asset ID is stable.
-    expected_url = f"{WEB}/releases/download/{state['tag']}/{EXE.name}"
+    expected_url = f"{_web()}/releases/download/{state['tag']}/{EXE.name}"
     if not release["draft"] and assets[0]["browser_download_url"] != expected_url:
         raise ValueError("Unexpected public download URL")
     if digest(destination) != state["digest"]:
         raise ValueError("Downloaded EXE checksum mismatch")
+
+
+def _upload_exe_asset(endpoint: str, state: dict) -> dict:
+    upload = f"/repos/{_repo()}/{endpoint}/assets?name={EXE.name}"
+    headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+               "User-Agent": "Kyouka-Release/1.1", "Content-Length": str(state["size"]),
+               "Content-Type": "application/octet-stream"}
+    backoff = (0, 2, 6)
+    for attempt, delay in enumerate(backoff, start=1):
+        if delay:
+            time.sleep(delay)
+            # A lost response can hide a successful upload. Never overwrite a draft.
+            current = api(endpoint)
+            if not current["draft"] or current["target_commitish"] != state["sha"]:
+                raise ValueError("Draft changed during upload")
+            if current["assets"]:
+                return current  # verify_asset checks name, size and downloaded bytes
+        try:
+            with closing(http.client.HTTPSConnection("uploads.github.com", timeout=180)) as conn:
+                with EXE.open("rb") as stream:
+                    conn.request("POST", upload, stream, headers)
+                status = conn.getresponse().status
+        except (OSError, http.client.HTTPException):
+            if attempt == len(backoff):
+                raise
+            continue
+        if status == 201:
+            return api(endpoint)
+        if attempt == len(backoff) or not (status == 429 or 500 <= status < 600):
+            raise RuntimeError(f"EXE upload failed (HTTP {status})")
 
 
 def publish(current, state, newer):
@@ -155,20 +247,7 @@ def publish(current, state, newer):
         if not current["assets"]:
             if digest(EXE) != state["digest"]:
                 raise ValueError("Restore the original build artifact for the empty draft")
-            upload = f"/repos/{REPO}/{endpoint}/assets?name={EXE.name}"
-            headers = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-                       "User-Agent": "Kyouka-Release/1.1", "Content-Length": str(state["size"]),
-                       "Content-Type": "application/octet-stream"}
-            conn = http.client.HTTPSConnection("uploads.github.com", timeout=120)
-            try:
-                with EXE.open("rb") as stream:
-                    conn.request("POST", upload, stream, headers)
-                response = conn.getresponse()
-                if response.status != 201:
-                    raise RuntimeError(f"EXE upload failed (HTTP {response.status})")
-            finally:
-                conn.close()
-            current = api(endpoint)
+            current = _upload_exe_asset(endpoint, state)
         verify_asset(current, state)
         current = api(endpoint, draft=False, make_latest="false" if newer else "legacy")
     if current["draft"] or api(f"git/ref/tags/{tag}")["object"]["sha"] != sha:
@@ -178,30 +257,62 @@ def publish(current, state, newer):
 
 
 def send(text, before_send):
-    url = urlsplit(os.environ.get("KYOUKA_DISCORD_WEBHOOK", "").strip())
+    try:
+        url = urlsplit(os.environ.get("KYOUKA_DISCORD_WEBHOOK", "").strip())
+    except ValueError:
+        raise ValueError("Invalid Discord webhook") from None
     if url.hostname not in {"discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"} \
             or url.scheme != "https" or not re.fullmatch(r"/api/(?:v\d+/)?webhooks/\d+/[\w.-]+", url.path):
         raise ValueError("Missing or invalid Discord webhook")
     payload = {"username": "Kyouka", "content": text, "allowed_mentions": {"parse": []},
-               "avatar_url": f"https://raw.githubusercontent.com/{REPO}/main/assets/icons/caravan_buddy_icon_103601.png"}
+               "avatar_url": f"https://raw.githubusercontent.com/{_repo()}/main/assets/icons/caravan_buddy_icon_103601.png"}
     before_send()
-    conn = http.client.HTTPSConnection(url.hostname, timeout=25)
+    for attempt in range(3):
+        try:
+            with closing(http.client.HTTPSConnection(url.hostname, timeout=25)) as conn:
+                conn.request("POST", url.path + "?wait=true", json.dumps(payload).encode(),
+                             {"Content-Type": "application/json", "User-Agent": "Kyouka-Release/1.1"})
+                response = conn.getresponse()
+                status = response.status
+                if status == 200:
+                    message = json.loads(response.read())["id"]
+                    if not re.fullmatch(r"[0-9]{15,22}", message):
+                        raise ValueError("Invalid receipt")
+                    return message
+                if not 400 <= status < 500:
+                    raise RuntimeError("Uncertain Discord response")
+                if status == 429:
+                    delay = _retry_after(response)
+        except Exception:
+            raise RuntimeError("Delivery uncertain. Check Discord before resuming.") from None
+        if status != 429:
+            # Never echo remote text, even when Discord reflects a token or URL.
+            detail = http.client.responses.get(status, "Request rejected")
+            raise _DiscordRejectedError(status, detail, retryable=False)
+        if attempt == 2:
+            raise _DiscordRejectedError(429, f"Rate limited (retry_after={delay:.1f}s)", retryable=True)
+        time.sleep(delay)
+
+
+class _DiscordRejectedError(RuntimeError):
+    def __init__(self, status: int, detail: str, retryable: bool):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+        self.detail = detail
+        self.retryable = retryable
+
+
+def _retry_after(response) -> float:
     try:
-        conn.request("POST", url.path + "?wait=true", json.dumps(payload).encode(),
-                     {"Content-Type": "application/json", "User-Agent": "Kyouka-Release/1.1"})
-        response = conn.getresponse()
-        if 400 <= response.status < 500:
-            return None
-        if response.status != 200:
-            raise RuntimeError("Uncertain Discord response")
-        message = json.loads(response.read())["id"]
-        if not re.fullmatch(r"\d{15,22}", message):
-            raise ValueError("Invalid receipt")
-        return message
-    except Exception:
-        raise RuntimeError("Delivery uncertain. Check Discord before resuming.") from None
-    finally:
-        conn.close()
+        body_delay = json.loads(response.read(8192)).get("retry_after")
+    except (ValueError, AttributeError, OSError, http.client.HTTPException, RecursionError):
+        body_delay = None
+    for value in (body_delay, response.getheader("Retry-After")):
+        try:
+            return min(30.0, max(1.0, float(value)))
+        except (ValueError, TypeError, OverflowError):
+            continue
+    return 1.0
 
 
 def announce(current, state, resolution):
@@ -222,21 +333,31 @@ def announce(current, state, resolution):
             return
         if resolution != "confirmed-absent":
             raise RuntimeError("Inspect Discord. Dispatch with the message ID or confirmed-absent.")
-    if not state["text"].endswith(f"Compare](<{WEB}/compare/{state['base']}...{state['tag']}>)"):
+    if not state["text"].endswith(f"Compare](<{_web()}/compare/{state['base']}...{state['tag']}>)"):
         raise ValueError("Unexpected comparison target")
-    message = send(state["text"], lambda: record("sending"))
-    if not message:
+    try:
+        message = send(state["text"], lambda: record("sending"))
+    except _DiscordRejectedError as exc:
         record("pending")
-        raise RuntimeError("Discord rejected the post. Fix the webhook before retrying.")
+        raise RuntimeError(f"Discord rejected the post (HTTP {exc.status}): {exc.detail}") from None
     record("sent", message)
     print("Discord message", message)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["preview", "publish", "announce"])
-    action = parser.parse_args().action
-    sha, base, tag = revision()
+    parser.add_argument("action", choices=["gate", "preview", "publish", "announce"])
+    parser.add_argument("--base", default=os.getenv("BASE_SHA"))
+    args = parser.parse_args()
+    action = args.action
+    if action == "gate":
+        needed, tag, reason = evaluate_release_gate(args.base)
+        print(reason)
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as output:
+                print(f"release_needed={str(needed).lower()}", file=output)
+                print(f"tag={tag}", file=output)
+        return
     if action != "preview" and (os.environ["GITHUB_REF"] != "refs/heads/main"
                                 or os.environ["GITHUB_EVENT_NAME"] not in {"push", "workflow_dispatch"}):
         raise ValueError("Publication requires main")
@@ -245,10 +366,13 @@ def main():
         if (action != "announce" or os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"
                 or not re.fullmatch(r"v1\.1\.\d+", recovery)):
             raise ValueError("Recovery requires a published v1.1.x tag")
+        _checkout_sha()
         tag = recovery
         sha = api(f"git/ref/tags/{tag}")["object"]["sha"]
         run("git", "merge-base", "--is-ancestor", sha, "HEAD")
         base = run("git", "rev-parse", sha + "^1")
+    else:
+        sha, base, tag = revision()
     current, prior, newer = history(tag)
     if action == "announce" and not current:
         raise ValueError("Missing release")

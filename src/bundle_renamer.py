@@ -10,7 +10,7 @@ import stat
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -460,7 +460,7 @@ def _execute(
             batch_id = batch["batch_id"]
             items = _revert_rows(root, batch, event)
         else:
-            now = datetime.now(UTC)
+            now = datetime.now(timezone.utc)
             batch = {
                 "batch_id": now.strftime("%Y%m%dT%H%M%SZ_") + uuid4().hex[:12],
                 "created_at_utc": now.isoformat(), "mode": mode, "entries": [],

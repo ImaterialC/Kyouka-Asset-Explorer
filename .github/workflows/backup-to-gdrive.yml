@@ -4,15 +4,16 @@ on:
   push:
     branches:
       - main
-      - master
     # Tambahkan nama branch lain di atas jika perlu,
     # atau hapus blok "branches:" untuk sync semua branch.
   workflow_dispatch: # Memungkinkan uji coba manual dengan 1 klik di tab Actions
 
-# Mencegah 2 proses sync berjalan bersamaan pada repo & branch yang sama
+permissions:
+  contents: read
+
 concurrency:
   group: gdrive-sync-${{ github.repository }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   # Nama folder induk di Google Drive (otomatis dibuat jika belum ada)
@@ -26,12 +27,15 @@ env:
 
 jobs:
   sync-to-gdrive:
+    if: github.ref == 'refs/heads/main'
     name: Sync Uncompressed Files to Google Drive
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Generate Gemini Context Index (Optional)
         if: env.GENERATE_GEMINI_INDEX == 'true'
@@ -50,7 +54,7 @@ jobs:
       - name: Install rclone
         run: |
           if ! command -v rclone >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq rclone || (curl -fsSL https://rclone.org/install.sh | sudo bash)
+            sudo apt-get update -qq && sudo apt-get install -y -qq rclone
           fi
           rclone version
 
@@ -82,6 +86,7 @@ jobs:
             rclone sync . "${DEST}" \
               --filter-from ".gdrive-sync-filter" \
               --delete-excluded \
+              --max-delete 500 \
               --fast-list \
               --transfers 8 \
               --checkers 16 \
@@ -90,6 +95,7 @@ jobs:
           else
             rclone sync . "${DEST}" \
               --exclude ".git/**" \
+              --max-delete 500 \
               --fast-list \
               --transfers 8 \
               --checkers 16 \
