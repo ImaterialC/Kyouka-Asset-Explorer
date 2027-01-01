@@ -34,6 +34,7 @@ class DbTableQueryRequest:
     sort_column: str | None = None
     sort_desc: bool = False
     hide_empty_cols: bool = False
+    exact_column_filter: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class DbTableExportRequest:
     sort_desc: bool = False
     visible_columns: tuple[str, ...] | None = None
     overwrite: bool = True
+    exact_column_filter: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,9 @@ class DbBrowserTab:
         self._trace_bindings: list[tuple[tk.Variable, str]] = []
         self._tooltips: list[HoverTooltip] = []
         self._aux_windows: dict[str, tk.Toplevel] = {}
+        self._aux_traces: dict[str, list[tuple[tk.Variable, str]]] = {}
+        self._exact_column_filter: tuple[str, str] | None = None
+        self._suppress_col_filter_edit = False
 
         self._table_filter_after_id: str | None = None
         self._data_render_after_id: str | None = None
@@ -300,6 +305,7 @@ class DbBrowserTab:
 
         ttk.Label(row0, text="Col:").grid(row=0, column=2, sticky="w", padx=(0, 3))
         self.col_filter_var = tk.StringVar(master=self.frame)
+        self._watch(self.col_filter_var, self._on_column_filter_edit)
         self.col_filter_entry = ttk.Entry(row0, textvariable=self.col_filter_var, width=15)
         self.col_filter_entry.grid(row=0, column=3, sticky="ew", padx=(0, 6))
         self.col_filter_entry.bind("<Return>", lambda _event: self._apply_table_filters())
@@ -973,6 +979,10 @@ class DbBrowserTab:
             return
         self._open_table(table_name, reset_filters=True)
 
+    def _on_column_filter_edit(self, *_args: Any) -> None:
+        if not self._suppress_col_filter_edit:
+            self._exact_column_filter = None
+
     def _open_table(
         self,
         table_name: str,
@@ -980,6 +990,7 @@ class DbBrowserTab:
         reset_filters: bool = False,
         search: str | None = None,
         column_filter: str | None = None,
+        exact_column_filter: tuple[str, str] | None = None,
     ) -> None:
         if self._disposed or not self._db_available:
             return
@@ -994,6 +1005,14 @@ class DbBrowserTab:
             self.row_search_var.set(search)
         if column_filter is not None:
             self.col_filter_var.set(column_filter)
+        if exact_column_filter is not None:
+            self._exact_column_filter = exact_column_filter
+            column, value = exact_column_filter
+            self._suppress_col_filter_edit = True
+            try:
+                self.col_filter_var.set(f"{column}={value!r}")
+            finally:
+                self._suppress_col_filter_edit = False
         self.workspace_notebook.select(self.table_subtab)
         self._select_sidebar_table_silently(table_name)
         self._dispatch_table_query(page=0)
@@ -1014,7 +1033,10 @@ class DbBrowserTab:
             page=target_page,
             page_size=self._current_page_size(),
             search=self.row_search_var.get().strip(),
-            column_filter_text=self.col_filter_var.get().strip(),
+            column_filter_text=(
+                "" if self._exact_column_filter is not None else self.col_filter_var.get().strip()
+            ),
+            exact_column_filter=self._exact_column_filter,
             sort_column=self._sort_column,
             sort_desc=self._sort_desc,
             hide_empty_cols=bool(self.hide_empty_var.get()),
@@ -1285,20 +1307,18 @@ class DbBrowserTab:
         )
         if not dest:
             return
-        visible_cols = (
-            self._visible_columns
-            if self.hide_empty_var.get() and self._visible_columns
-            else None
-        )
         self._on_export_table_csv(
             DbTableExportRequest(
                 table_name=self._selected_table,
                 destination=str(dest),
                 search=self.row_search_var.get().strip(),
-                column_filter_text=self.col_filter_var.get().strip(),
+                column_filter_text=(
+                    "" if self._exact_column_filter is not None else self.col_filter_var.get().strip()
+                ),
+                exact_column_filter=self._exact_column_filter,
                 sort_column=self._sort_column,
                 sort_desc=self._sort_desc,
-                visible_columns=visible_cols,
+                visible_columns=None,
                 overwrite=True,
             )
         )
@@ -1344,6 +1364,7 @@ class DbBrowserTab:
         def _on_destroy(event: Any) -> None:
             if getattr(event, "widget", None) is win and self._aux_windows.get(key) is win:
                 self._aux_windows.pop(key, None)
+                self._detach_aux_traces(key)
 
         win.protocol("WM_DELETE_WINDOW", _close)
         win.bind("<Escape>", _close)
@@ -1351,7 +1372,15 @@ class DbBrowserTab:
         self._aux_windows[key] = win
         return win
 
+    def _detach_aux_traces(self, key: str) -> None:
+        for variable, token in self._aux_traces.pop(key, ()):
+            try:
+                variable.trace_remove("write", token)
+            except tk.TclError:
+                pass
+
     def _close_aux_window(self, key: str) -> None:
+        self._detach_aux_traces(key)
         win = self._aux_windows.pop(key, None)
         if win is not None:
             try:
@@ -1424,7 +1453,8 @@ class DbBrowserTab:
             self._open_table(target, reset_filters=True)
             return "break"
 
-        query_var.trace_add("write", _refresh)
+        token = query_var.trace_add("write", _refresh)
+        self._aux_traces["quick_find"] = [(query_var, token)]
         entry.bind("<Return>", _choose)
         tree.bind("<Double-1>", _choose)
         tree.bind("<Return>", _choose)
@@ -1564,7 +1594,7 @@ class DbBrowserTab:
             clean = val.strip()
             if not clean or clean.startswith("<BLOB "):
                 continue
-            candidates.append((col, clean))
+            candidates.append((col, val))
         if not candidates:
             self._notify_user_info("Follow Value", "Selected row has no non-empty values to follow.")
             return
@@ -1681,7 +1711,7 @@ class DbBrowserTab:
             self._open_table(
                 target_table,
                 reset_filters=True,
-                column_filter=f"{target_col}={value}",
+                exact_column_filter=(target_col, value),
             )
             return "break"
 

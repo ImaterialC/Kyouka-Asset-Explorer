@@ -83,6 +83,11 @@ def _validate_unity_bundle_input(path: Path, raw_path: str = "") -> None:
         raise ValueError(f"Refusing to load non-Unity file with UnityPy ({reason}): {path.name}")
 
 
+def _object_declared_byte_size(obj: Any) -> int | None:
+    raw = obj.get("byte_size") if isinstance(obj, dict) else getattr(obj, "byte_size", None)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+
+
 class BundleInspectionLimitError(RuntimeError):
     """Raised when a Unity bundle exceeds the ordinary inspection resource budget."""
 
@@ -386,6 +391,13 @@ class AssetBundle(AbstractManifestFile, FileContainer[BundleFile]):
                 text_truncation_reason = ""
                 payload_kind = ""
                 data = None
+                if object_type == "TextAsset":
+                    declared = _object_declared_byte_size(obj)
+                    if declared and raw_text_asset_payload_bytes + declared > max_japanese_text_bytes:
+                        raise BundleInspectionLimitError(
+                            f"Bundle {self.name} exceeded the ordinary raw TextAsset payload "
+                            f"budget of {max_japanese_text_bytes / (1024 * 1024):.1f} MiB before read."
+                        )
                 if object_type in {
                     "TextAsset", "Texture2D", "Sprite", "MonoBehaviour", "ScriptableObject"
                 }:

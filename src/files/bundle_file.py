@@ -24,6 +24,7 @@ from ..derivative_layout import (
 )
 from ..protocols import Extractable
 from ..path_safety import resolve_output_path, validate_output_path_component
+from ..translation_export import commit_staged_export_file
 
 if TYPE_CHECKING:
     from ..asset_bundle import AssetBundle
@@ -140,12 +141,11 @@ class BundleFile(Extractable):
             self._asset_name = cleaned_name
         return self._asset_name
 
-    @property
-    def is_storydata(self) -> bool:
+    def is_storydata(self, payload: Any = None) -> bool:
         return (
             self.is_text
             and classify_text_asset_name(
-                self._resolved_asset_name(), self._parent_bundle_name
+                self._resolved_asset_name(), self._parent_bundle_name, payload=payload
             )
             == BundleContentProfile.STORY_ONLY.value
         )
@@ -173,9 +173,9 @@ class BundleFile(Extractable):
         if value == BundleContentProfile.TEXT_AND_STORY.value:
             return self.is_text and not self.is_spine
         if value == BundleContentProfile.STORY_ONLY.value:
-            return self.is_storydata
+            return self.is_storydata()
         if value == BundleContentProfile.TEXT_ONLY.value:
-            return self.is_text and not self.is_storydata and not self.is_spine
+            return self.is_text and not self.is_storydata() and not self.is_spine
         if value == BundleContentProfile.IMAGES_ONLY.value:
             return self.is_image
         if value == BundleContentProfile.SPINE_ONLY.value:
@@ -187,7 +187,7 @@ class BundleFile(Extractable):
         if self.is_image:
             return normalize_image_format(self._image_format or Config.image_format)
         if self.is_text:
-            if self.is_storydata:
+            if self.is_storydata():
                 return ".json"
             if self.is_spine:
                 return ""
@@ -232,7 +232,7 @@ class BundleFile(Extractable):
             return False
         if self.is_image:
             return settings.convert_images
-        if self.is_storydata:
+        if self.is_storydata():
             return settings.convert_storydata
         if self.is_spine:
             if self._is_skel_named():
@@ -487,7 +487,7 @@ class BundleFile(Extractable):
             f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         )
         try:
-            if self.is_storydata:
+            if self.is_storydata(payload=self.script):
                 try:
                     parsed = deserialize_story(self.script)
                     with tmp_path.open("w", encoding="utf-8") as f:
@@ -502,12 +502,18 @@ class BundleFile(Extractable):
                         source_identity=raw_source_identity,
                     )
                     fallback_path = target_path.with_name(fallback_name)
-                    if fallback_path.exists() and not overwrite:
+
+                    original = self.script
+
+                    def matches_original(path: Path) -> bool:
                         try:
-                            existing_bytes = fallback_path.read_bytes()
+                            with path.open("rb") as existing:
+                                return existing.read(len(original) + 1) == original
                         except OSError:
-                            existing_bytes = None
-                        if existing_bytes != self.script:
+                            return False
+
+                    if fallback_path.exists() and not overwrite:
+                        if not matches_original(fallback_path):
                             digest = hashlib.sha256(self.script).hexdigest()[:10]
                             disambig_raw = enforce_windows_path_ceiling(
                                 target_path.parent,
@@ -522,9 +528,20 @@ class BundleFile(Extractable):
                         )
                         try:
                             fallback_tmp.write_bytes(self.script)
-                            os.replace(fallback_tmp, fallback_path)
+                            try:
+                                commit_staged_export_file(
+                                    fallback_tmp, fallback_path, overwrite=overwrite
+                                )
+                            except FileExistsError:
+                                if overwrite:
+                                    raise
                         finally:
                             fallback_tmp.unlink(missing_ok=True)
+                    if not overwrite and not matches_original(fallback_path):
+                        raise RuntimeError(
+                            f"Storydata deserialization failed; preservation skipped to avoid "
+                            f"overwriting a different or unreadable file at {fallback_path.name}: {exc}"
+                        ) from exc
                     raise RuntimeError(
                         "Storydata deserialization failed; original bytes were "
                         f"preserved at {fallback_path.name}: {exc}"

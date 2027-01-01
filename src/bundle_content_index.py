@@ -434,9 +434,8 @@ class BundleContentIndex:
             normalized_md5 = str(manifest_content_md5 or "").strip().casefold()
             if str(entry.get("manifest_content_md5", "")).strip().casefold() != normalized_md5:
                 return None
-            if not normalized_md5 and str(entry.get("local_sha256", "")).strip().casefold() != str(
-                local_sha256 or ""
-            ).strip().casefold():
+            expected_sha = str(local_sha256 or "").strip().casefold()
+            if expected_sha and str(entry.get("local_sha256") or "").strip().casefold() != expected_sha:
                 return None
             if str(entry.get("typetree_fingerprint", "") or "").strip() != normalized_fp:
                 return None
