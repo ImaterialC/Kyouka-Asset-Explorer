@@ -166,13 +166,17 @@ def deserialize_command(data) -> tuple[CommandId, list[str]]:
     return (cmd_id, array)
 
 
-def deserialize_story_raw(bytes_: bytes) -> list[tuple[CommandId, list[str]]]:
+def deserialize_story_raw(
+    bytes_: bytes, *, max_commands: int | None = 100_000, max_arguments: int | None = 2_000_000
+) -> list[tuple[CommandId, list[str]]]:
     commands: list[tuple[CommandId, list[str]]] = []
     fs = 0
-    raw_commands: list[list[bytes | int]] = []
+    argument_count = 0
     total_len = len(bytes_)
     i = 2
     while i < total_len and fs + 2 <= total_len:
+        if max_commands is not None and len(commands) >= max_commands:
+            raise ValueError(f"Story exceeds max_commands ({max_commands}).")
         args: list[bytes | int] = []
         index = int(unpack(">H", bytes_[fs : fs + 2])[0])
         fs += 2
@@ -182,9 +186,14 @@ def deserialize_story_raw(bytes_: bytes) -> list[tuple[CommandId, list[str]]]:
         while fs + 4 <= total_len:
             length = int(unpack(">l", bytes_[fs : fs + 4])[0])
             fs += 4
-            if length <= 0:
+            if length < 0:
+                raise ValueError(f"Negative Story argument length {length} at offset {fs - 4}.")
+            if length == 0:
                 terminator_seen = True
                 break
+            argument_count += 1
+            if max_arguments is not None and argument_count > max_arguments:
+                raise ValueError(f"Story exceeds max_arguments ({max_arguments}).")
             if fs + length > total_len:
                 raise ValueError(
                     f"Truncated Story command {index} argument at byte offset {fs}: "
@@ -198,15 +207,17 @@ def deserialize_story_raw(bytes_: bytes) -> list[tuple[CommandId, list[str]]]:
         # Preserve legacy argument-bearing records even if their trailing
         # marker is absent, but require a terminator for argument-free records.
         if len(args) > 1 or terminator_seen:
-            raw_commands.append(args)
+            commands.append(deserialize_command(args))
         i += 2
-    for raw_command in raw_commands:
-        commands.append(deserialize_command(raw_command))
     return commands
 
 
-def deserialize_story(bytes_: bytes) -> dict:
-    commands = deserialize_story_raw(bytes_)
+def deserialize_story(
+    bytes_: bytes, *, max_commands: int | None = 100_000, max_arguments: int | None = 2_000_000
+) -> dict:
+    commands = deserialize_story_raw(
+        bytes_, max_commands=max_commands, max_arguments=max_arguments
+    )
     story: dict[int, dict] = {}
     # Keep PRINT fragments separate while parsing and join them once per block.
     # Repeated immutable-string concatenation made highly fragmented text O(n²).

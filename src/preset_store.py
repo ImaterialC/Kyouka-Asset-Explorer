@@ -1,19 +1,22 @@
 from __future__ import annotations
 
-import errno
 import json
 import logging
-import os
 import re
 import threading
-import time
 import uuid
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-from .config import DownloadMode, runtime_state_path
+from .config import (
+    DownloadMode,
+    process_file_lock,
+    replace_file_with_retry,
+    runtime_state_path,
+)
 from .files.file_container import compile_filter, parse_exclude_terms
 
 
@@ -25,7 +28,29 @@ DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 _LOGGER = logging.getLogger(__name__)
 _PRESET_LOCK = threading.RLock()
 _FILTER_KEYS = ("manifest_filter", "assetbundle_filter", "file_filter", "except_filter")
-_CDN_PATH_FILTERS = frozenset({"*", "a/", "v/", "b/", "s/", "v/|b/|s/", "m/"})
+_CANONICAL_CDN_ROOTS = ("a/", "v/", "b/", "s/", "m/")
+_CANONICAL_CDN_ROOT_SET = frozenset(_CANONICAL_CDN_ROOTS)
+# Acyclic snapshot of built-in preset labels (CLI PRESETS + GUI Delta Update) so
+# user recipes cannot shadow built-ins without importing src.cli or src.gui.
+BUILTIN_PRESET_NAMES: frozenset[str] = frozenset(
+    {
+        "Master Data (CDB) — Raw CDN acquisition",
+        "Story Dialogue Scripts (storydata -> .json)",
+        "Movie Subtitles (storydata_movie_)",
+        "Bond Dialogue (lipsync_love_)",
+        "NGUI UI Texture Atlases (atlasngui)",
+        "Unit CG",
+        "Visual Novel Backgrounds (bg_bg_*)",
+        "Spine2D Chibi Rigs (spine)",
+        "Character Voice Audio (v/ - vo_*)",
+        "Background Music / BGM (b/ - bgm_*)",
+        "Sound Effects / SE (s/ - se_*)",
+        "Union Burst Cut-Ins (m/ - cutin_*)",
+        "Story Cutscene Videos (m/ - story_*)",
+        "All CDN Targets (* — clear filters)",
+        "Delta Update — New / Changed Content",
+    }
+)
 _PRESET_KINDS = frozenset({"download", "delta", "cdb"})
 _CDB_EXPORT_CATEGORIES = (
     "homescreen",
@@ -80,54 +105,28 @@ def _preset_transaction_lock(
     process lock a different inode at the same path. Raises ``TimeoutError`` if
     the file lock cannot be acquired within ``timeout`` seconds.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(f"{path.name}.lock")
     wait_seconds = max(0.0, float(timeout))
-    with _PRESET_LOCK:
-        with lock_path.open("a+b") as lock_file:
-            deadline = time.monotonic() + wait_seconds
-            if os.name == "nt":
-                import msvcrt
+    with _PRESET_LOCK, process_file_lock(lock_path, timeout=wait_seconds):
+        yield
 
-                # Lock a byte range beyond EOF without writing an initialization
-                # byte; concurrent initialization can otherwise race on Windows.
-                lock_file.seek(0)
-                while True:
-                    try:
-                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError as exc:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError(
-                                f"Timed out after {wait_seconds:.2f}s waiting for preset lock {lock_path.name}."
-                            ) from exc
-                        time.sleep(min(0.05, max(0.005, remaining)))
-                try:
-                    yield
-                finally:
-                    lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
 
-                while True:
-                    try:
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except OSError as exc:
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
-                            raise
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError(
-                                f"Timed out after {wait_seconds:.2f}s waiting for preset lock {lock_path.name}."
-                            ) from exc
-                        time.sleep(min(0.05, max(0.005, remaining)))
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+def normalize_cdn_path_filter(raw_value: Any) -> str | None:
+    """Validate and canonicalize ``*`` or any pipe-union of canonical CDN roots."""
+    if raw_value is None:
+        return "*"
+    text = str(raw_value).strip().replace("\\", "/").casefold()
+    if not text or text == "*":
+        return "*"
+    roots: set[str] = set()
+    for part in text.split("|"):
+        token = part.strip()
+        if not token or token not in _CANONICAL_CDN_ROOT_SET:
+            return None
+        roots.add(token)
+    if not roots:
+        return None
+    return "|".join(root for root in _CANONICAL_CDN_ROOTS if root in roots)
 
 
 def _preset_path(path: Path | str | None = None) -> Path:
@@ -197,7 +196,7 @@ def _normalize_preset(raw: Any) -> dict[str, Any] | None:
         "delta_include_media": bool(raw.get("delta_include_media", False)),
         # Older saved recipes predate CDN Path persistence and must retain the
         # historical all-roots behavior rather than silently narrowing scope.
-        "cdn_path_filter": str(raw.get("cdn_path_filter", "*") or "*").strip().casefold(),
+        "cdn_path_filter": normalize_cdn_path_filter(raw.get("cdn_path_filter", "*")),
         "manifest_filter": str(raw.get("manifest_filter", "") or ""),
         "assetbundle_filter": str(raw.get("assetbundle_filter", "") or ""),
         "file_filter": str(raw.get("file_filter", "") or ""),
@@ -230,7 +229,7 @@ def _normalize_preset(raw: Any) -> dict[str, Any] | None:
     }
     if result["download_mode"] not in {mode.value for mode in DownloadMode}:
         result["download_mode"] = DownloadMode.SKIP.value
-    if result["cdn_path_filter"] not in _CDN_PATH_FILTERS:
+    if result["cdn_path_filter"] is None:
         return None
     if result["delta_scope"] not in {"all", "event", "unit"}:
         result["delta_scope"] = "all"
@@ -255,11 +254,15 @@ def _read_presets_with_status(target: Path) -> tuple[list[Any] | None, str | Non
     return raw, None
 
 
-def _normalize_preset_list(raw: list[Any]) -> list[dict[str, Any]]:
+def _normalize_preset_list(
+    raw: list[Any],
+    *,
+    limit: int | None = MAX_USER_PRESETS,
+) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     seen_names: set[str] = set()
-    for item in raw[:MAX_USER_PRESETS]:
+    for item in raw:
         preset = _normalize_preset(item)
         if preset is None:
             continue
@@ -269,7 +272,15 @@ def _normalize_preset_list(raw: list[Any]) -> list[dict[str, Any]]:
         seen_ids.add(preset["id"])
         seen_names.add(name_key)
         results.append(preset)
+        if limit is not None and len(results) >= limit:
+            break
     return results
+
+
+def _raw_item_id(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return str(item.get("id", "") or "").strip()
 
 
 def _backup_corrupt_presets_file(path: Path) -> Path | None:
@@ -295,29 +306,38 @@ def load_user_presets(path: Path | str | None = None) -> list[dict[str, Any]]:
             if warning:
                 _LOGGER.warning("%s", warning)
             return []
-        return _normalize_preset_list(raw)
+        return _normalize_preset_list(raw, limit=MAX_USER_PRESETS)
 
 
 def save_user_preset(
     name: str,
     recipe: dict[str, Any],
     path: Path | str | None = None,
+    *,
+    preset_id: str | None = None,
+    reserved_names: Collection[str] = BUILTIN_PRESET_NAMES,
 ) -> dict[str, Any]:
-    """Persist the current filter/handling/conversion choices as a reusable recipe."""
+    """Persist the current filter/handling/conversion choices as a reusable recipe.
+
+    Preserves overflow (#101+) and unrecognized entries in ``user_presets.json``
+    when mutating. Supports in-place updates for existing preset IDs while
+    rejecting new-preset overflow beyond ``MAX_USER_PRESETS`` and collisions
+    with built-in/reserved preset names.
+    """
     cleaned_name = str(name or "").strip()
     if not cleaned_name or len(cleaned_name) > MAX_PRESET_NAME_LENGTH:
         raise ValueError(f"Preset name must contain 1-{MAX_PRESET_NAME_LENGTH} characters.")
-    raw = dict(recipe)
-    raw.update(
-        {
-            "id": uuid.uuid4().hex,
-            "name": cleaned_name,
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-    )
-    preset = _normalize_preset(raw)
-    if preset is None:
-        raise ValueError("The preset contains invalid filters or settings.")
+    reserved_keys = {
+        str(label or "").strip().casefold()
+        for label in reserved_names
+        if str(label or "").strip()
+    }
+    if cleaned_name.casefold() in reserved_keys:
+        raise ValueError(f"Preset name '{cleaned_name}' is reserved for a built-in preset.")
+
+    explicit_id = str(preset_id or "").strip()
+    recipe_id = str(recipe.get("id", "") or "").strip() if isinstance(recipe, dict) else ""
+
     target = _preset_path(path)
     with _preset_transaction_lock(target):
         raw_list, warning = _read_presets_with_status(target)
@@ -327,13 +347,48 @@ def save_user_preset(
             raise PresetStoreError(
                 f"Refusing to overwrite corrupt {target.name}: {warning or 'unreadable'}.{backup_note}"
             )
-        existing = _normalize_preset_list(raw_list)
-        if any(item["name"].casefold() == cleaned_name.casefold() for item in existing):
+
+        update_index: int | None = None
+        candidate_update_id = explicit_id or recipe_id
+        if candidate_update_id:
+            for idx, item in enumerate(raw_list):
+                if _raw_item_id(item) == candidate_update_id:
+                    update_index = idx
+                    break
+
+        effective_id = (
+            candidate_update_id
+            if update_index is not None
+            else (explicit_id or uuid.uuid4().hex)
+        )
+        raw = dict(recipe)
+        raw.update(
+            {
+                "id": effective_id,
+                "name": cleaned_name,
+                "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+        )
+        preset = _normalize_preset(raw)
+        if preset is None:
+            raise ValueError("The preset contains invalid filters or settings.")
+
+        all_valid = _normalize_preset_list(raw_list, limit=None)
+        if any(
+            item["name"].casefold() == cleaned_name.casefold()
+            and (update_index is None or item["id"] != effective_id)
+            for item in all_valid
+        ):
             raise ValueError(f"A saved preset named '{cleaned_name}' already exists.")
-        if len(existing) >= MAX_USER_PRESETS:
-            raise ValueError(f"You can save up to {MAX_USER_PRESETS} user presets.")
-        existing.append(preset)
-        _write_presets(target, existing)
+
+        updated_raw = list(raw_list)
+        if update_index is not None:
+            updated_raw[update_index] = preset
+        else:
+            if len(all_valid) >= MAX_USER_PRESETS:
+                raise ValueError(f"You can save up to {MAX_USER_PRESETS} user presets.")
+            updated_raw.append(preset)
+        _write_presets(target, updated_raw)
     return preset
 
 
@@ -341,7 +396,10 @@ def delete_user_preset(
     preset_id: str,
     path: Path | str | None = None,
 ) -> bool:
-    """Delete one named recipe by stable ID without touching built-in presets."""
+    """Delete one named recipe by stable ID without truncating #101+ or unknown entries."""
+    target_id = str(preset_id or "").strip()
+    if not target_id:
+        return False
     target = _preset_path(path)
     with _preset_transaction_lock(target):
         raw_list, warning = _read_presets_with_status(target)
@@ -351,15 +409,14 @@ def delete_user_preset(
             raise PresetStoreError(
                 f"Refusing to mutate corrupt {target.name}: {warning or 'unreadable'}.{backup_note}"
             )
-        existing = _normalize_preset_list(raw_list)
-        remaining = [item for item in existing if item["id"] != str(preset_id)]
-        if len(remaining) == len(existing):
+        remaining = [item for item in raw_list if _raw_item_id(item) != target_id]
+        if len(remaining) == len(raw_list):
             return False
         _write_presets(target, remaining)
     return True
 
 
-def _write_presets(path: Path, presets: list[dict[str, Any]]) -> None:
+def _write_presets(path: Path, presets: list[Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
     try:
@@ -367,16 +424,18 @@ def _write_presets(path: Path, presets: list[dict[str, Any]]) -> None:
             json.dumps(presets, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        temporary.replace(path)
+        replace_file_with_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
 __all__ = [
+    "BUILTIN_PRESET_NAMES",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
     "MAX_USER_PRESETS",
     "PresetStoreError",
     "delete_user_preset",
     "load_user_presets",
+    "normalize_cdn_path_filter",
     "save_user_preset",
 ]

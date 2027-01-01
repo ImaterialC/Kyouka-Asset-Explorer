@@ -9,7 +9,6 @@ Console an explicit ``set_authorizer`` read-only allowlist.
 from __future__ import annotations
 
 import csv
-import errno
 import math
 import os
 import re
@@ -25,7 +24,12 @@ from typing import Any
 
 from .config import staged_path
 from .path_safety import build_sqlite_file_uri
-from .translation_export import spreadsheet_safe_cell
+from .translation_export import (
+    _is_redirect,
+    commit_staged_export_file,
+    spreadsheet_safe_cell,
+    validate_export_destination,
+)
 
 PAGE_SIZE_CHOICES: tuple[int, ...] = (50, 100, 250, 500, 1000)
 DEFAULT_PAGE_SIZE = 100
@@ -47,8 +51,6 @@ _ALLOWED_READONLY_PRAGMAS = frozenset(
     }
 )
 _BLOCKED_SQL_FUNCTIONS = frozenset({"load_extension", "fts3_tokenizer"})
-_GAME_DIRS = frozenset({"princessconnectredive_data", "priconner_data"})
-_GAME_MARKERS = ("UnityPlayer.dll", "GameAssembly.dll", "PrincessConnectReDive_Data", "priconner_data")
 _IN_CHUNK_SIZE = 400
 
 # Matches playable unit skill slot columns in unit_skill_data.
@@ -170,32 +172,6 @@ def _check_cancel(cancel_event: Event | None) -> None:
         raise DbBrowserCancelled("Database query cancelled.")
 
 
-def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    attrs = getattr(info, "st_file_attributes", 0)
-    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
-
-
-def _is_game_dir(path: Path) -> bool:
-    if path.name.casefold() in _GAME_DIRS:
-        return True
-    try:
-        if path.is_dir():
-            for marker in _GAME_MARKERS:
-                if os.path.lexists(path / marker):
-                    return True
-    except OSError:
-        return False
-    return False
-
-
 def _validate_db_path(db_path: Path | str) -> Path:
     raw = os.fspath(db_path) if isinstance(db_path, Path) else str(db_path or "")
     if not raw or not raw.strip() or "\x00" in raw:
@@ -204,7 +180,7 @@ def _validate_db_path(db_path: Path | str) -> Path:
     if not path.is_absolute():
         path = Path.cwd() / path
     for ancestor in (*reversed(path.parents), path):
-        if _is_reparse_or_symlink(ancestor):
+        if _is_redirect(ancestor):
             raise ValueError(f"Refusing symlink or reparse point path: {ancestor}")
     try:
         info = path.lstat()
@@ -213,26 +189,6 @@ def _validate_db_path(db_path: Path | str) -> Path:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"Database path is not a regular file: {path}")
     return path
-
-
-def _validate_export_destination(destination: Path | str, *, overwrite: bool) -> Path:
-    raw = os.fspath(destination) if isinstance(destination, Path) else str(destination or "")
-    if not raw or not raw.strip() or "\x00" in raw:
-        raise ValueError("Export destination path is empty or contains a NUL byte.")
-    dest = Path(raw).expanduser()
-    if not dest.is_absolute():
-        dest = Path.cwd() / dest
-    for ancestor in (*reversed(dest.parents), dest):
-        if _is_reparse_or_symlink(ancestor):
-            raise ValueError(f"Refusing symlink or reparse point destination: {ancestor}")
-        if _is_game_dir(ancestor):
-            raise ValueError(f"Refusing export inside a game directory: {ancestor}")
-    if os.path.lexists(dest):
-        if dest.is_dir():
-            raise IsADirectoryError(f"Export destination is a directory: {dest}")
-        if not overwrite:
-            raise FileExistsError(f"Export destination already exists: {dest}")
-    return dest
 
 
 def _readonly_authorizer(
@@ -264,6 +220,7 @@ def _open_readonly_db(
     *,
     cancel_event: Event | None = None,
     max_ticks: int = DEFAULT_PROGRESS_TICK_LIMIT,
+    timeout_seconds: float | None = 30.0,
     strict_authorizer: bool = False,
 ) -> Iterator[tuple[sqlite3.Connection, Path]]:
     """Open a validated SQLite file with triple read-only isolation."""
@@ -271,6 +228,7 @@ def _open_readonly_db(
     validated = _validate_db_path(db_path)
     tick_limit = max(1, int(max_ticks))
     uri = build_sqlite_file_uri(validated, mode="ro")
+    deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
     conn = sqlite3.connect(uri, uri=True, timeout=2.0)
     state = {"ticks": 0, "cancelled": False, "timed_out": False}
 
@@ -279,7 +237,9 @@ def _open_readonly_db(
             state["cancelled"] = True
             return 1
         state["ticks"] += 1
-        if state["ticks"] > tick_limit:
+        if state["ticks"] > tick_limit or (
+            deadline is not None and (state["ticks"] & 63) == 0 and time.monotonic() >= deadline
+        ):
             state["timed_out"] = True
             return 1
         return 0
@@ -287,6 +247,7 @@ def _open_readonly_db(
     try:
         conn.text_factory = lambda b: b.decode("utf-8", errors="replace")
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
         conn.set_progress_handler(_progress, 1_000)
         if strict_authorizer:
             conn.set_authorizer(_readonly_authorizer)
@@ -377,6 +338,17 @@ def _format_cell_full(value: Any) -> str:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<BLOB {len(value)} bytes>"
     return str(value)
+
+
+def _csv_safe_cell(value: Any, *, numeric_text: bool = False) -> str:
+    if type(value) is int or (isinstance(value, float) and math.isfinite(value)):
+        return str(value)
+    # SQL console cells have already been formatted.
+    if numeric_text and isinstance(value, str) and re.fullmatch(
+        r"-(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value
+    ) and math.isfinite(float(value)):
+        return value
+    return spreadsheet_safe_cell(_format_cell_full(value))
 
 
 def _format_cell_preview(full_text: str) -> str:
@@ -557,11 +529,27 @@ def _normalize_column_filters(
     return tuple(resolved)
 
 
+def _exact_value_predicate(
+    column: TableColumnSchema, value: str | None
+) -> tuple[str, tuple[Any, ...]]:
+    quoted = _quote_ident(column.name)
+    if value is None:
+        return f"{quoted} IS NULL", ()
+    number = _parse_int_strict(value) if value == value.strip() else None
+    if number is not None and -(1 << 63) <= number < (1 << 63):
+        if not column.col_type.strip():
+            return f"{quoted} = ? OR {quoted} = ?", (number, value)
+        if _is_int_affinity(column.col_type):
+            return f"{quoted} = ?", (number,)
+    return f"CAST({quoted} AS TEXT) = ? COLLATE BINARY", (value,)
+
+
 def _build_table_where(
     col_schemas: tuple[TableColumnSchema, ...],
     *,
     search: str = "",
     column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
 ) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -577,10 +565,19 @@ def _build_table_where(
                 params.append(pattern)
             clauses.append("(" + " OR ".join(or_parts) + ")")
 
-    for col_name, expr, col_type in _normalize_column_filters(column_filters, col_schemas):
-        sql_part, part_params = parse_column_filter_clause(col_name, expr, col_type=col_type)
-        clauses.append(f"({sql_part})")
-        params.extend(part_params)
+    if exact_column_filter is not None:
+        name, value = exact_column_filter
+        column = next((col for col in col_schemas if col.name == name), None)
+        if column is None or _is_blob_type(column.col_type):
+            raise DbBrowserQueryError(f"Invalid exact filter column: {name!r}")
+        predicate, bindings = _exact_value_predicate(column, value)
+        clauses.append(f"({predicate})")
+        params.extend(bindings)
+    else:
+        for name, expr, kind in _normalize_column_filters(column_filters, col_schemas):
+            sql_part, part_params = parse_column_filter_clause(name, expr, col_type=kind)
+            clauses.append(f"({sql_part})")
+            params.extend(part_params)
 
     if not clauses:
         return "", params
@@ -588,11 +585,24 @@ def _build_table_where(
 
 
 def _build_order_by(
+    conn: sqlite3.Connection,
+    table_name: str,
     col_schemas: tuple[TableColumnSchema, ...],
     sort_column: str | None,
     sort_desc: bool,
 ) -> str:
     if not sort_column:
+        keys = sorted((col for col in col_schemas if col.pk > 0), key=lambda col: col.pk)
+        if keys:
+            return " ORDER BY " + ", ".join(f"{_quote_ident(col.name)} ASC" for col in keys)
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+        ).fetchone()
+        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0] or "", re.IGNORECASE):
+            names = {col.name.casefold() for col in col_schemas}
+            for alias in ("_rowid_", "rowid", "oid"):
+                if alias not in names:
+                    return f" ORDER BY {_quote_ident(alias)} ASC"
         return ""
     col_map = {col.name.casefold(): col for col in col_schemas}
     schema = col_map.get(str(sort_column).strip().casefold())
@@ -670,6 +680,7 @@ def query_table_page(
     page_size: int = DEFAULT_PAGE_SIZE,
     search: str = "",
     column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
     sort_column: str | None = None,
     sort_desc: bool = False,
     hide_empty_cols: bool = False,
@@ -682,9 +693,10 @@ def query_table_page(
         col_schemas = _table_columns_info(conn, resolved)
         columns = tuple(col.name for col in col_schemas)
         where_sql, params = _build_table_where(
-            col_schemas, search=search, column_filters=column_filters
+            col_schemas, search=search, column_filters=column_filters,
+            exact_column_filter=exact_column_filter,
         )
-        order_sql = _build_order_by(col_schemas, sort_column, sort_desc)
+        order_sql = _build_order_by(conn, resolved, col_schemas, sort_column, sort_desc)
 
         count_row = conn.execute(
             f"SELECT COUNT(*) FROM {_quote_ident(resolved)}{where_sql}",
@@ -760,29 +772,6 @@ def query_table_page(
         )
 
 
-def _commit_staged_file(temporary: Path, dest: Path, *, overwrite: bool) -> None:
-    if overwrite:
-        os.replace(temporary, dest)
-        return
-    try:
-        os.link(temporary, dest)
-        return
-    except FileExistsError:
-        raise
-    except OSError as exc:
-        if exc.errno not in {
-            errno.EXDEV,
-            errno.EPERM,
-            errno.EACCES,
-            errno.ENOTSUP,
-            errno.EINVAL,
-        }:
-            raise
-    if os.path.lexists(dest):
-        raise FileExistsError(f"Export destination already exists: {dest}")
-    os.replace(temporary, dest)
-
-
 def export_table_query_to_csv(
     db_path: Path | str,
     table_name: str,
@@ -790,6 +779,7 @@ def export_table_query_to_csv(
     *,
     search: str = "",
     column_filters: Mapping[str, str] | Sequence[tuple[str, str]] | str | None = None,
+    exact_column_filter: tuple[str, str] | None = None,
     sort_column: str | None = None,
     sort_desc: bool = False,
     columns: Sequence[str] | None = None,
@@ -798,7 +788,7 @@ def export_table_query_to_csv(
     cancel_event: Event | None = None,
 ) -> int:
     """Stream all matching rows across pages into an atomic, formula-hardened UTF-8 BOM CSV."""
-    dest = _validate_export_destination(destination, overwrite=overwrite)
+    dest = validate_export_destination(destination, overwrite=overwrite, label="Export destination")
     row_limit = max(1, min(MAX_CSV_EXPORT_ROWS, int(max_rows)))
 
     with _open_readonly_db(db_path, cancel_event=cancel_event) as (conn, _validated):
@@ -820,13 +810,14 @@ def export_table_query_to_csv(
             export_cols = tuple(col.name for col in col_schemas)
 
         where_sql, params = _build_table_where(
-            col_schemas, search=search, column_filters=column_filters
+            col_schemas, search=search, column_filters=column_filters,
+            exact_column_filter=exact_column_filter,
         )
-        order_sql = _build_order_by(col_schemas, sort_column, sort_desc)
+        order_sql = _build_order_by(conn, resolved, col_schemas, sort_column, sort_desc)
         select_sql = ", ".join(_quote_ident(col) for col in export_cols)
 
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if _is_reparse_or_symlink(dest.parent):
+        if _is_redirect(dest.parent):
             raise ValueError(f"Refusing symlink or reparse point directory: {dest.parent}")
 
         cursor = conn.execute(
@@ -845,11 +836,11 @@ def export_table_query_to_csv(
                     if not batch:
                         break
                     for row in batch:
-                        writer.writerow(
-                            [spreadsheet_safe_cell(_format_cell_full(cell)) for cell in row]
-                        )
+                        writer.writerow([_csv_safe_cell(cell) for cell in row])
                         written += 1
-            _commit_staged_file(tmp, dest, overwrite=overwrite)
+                handle.flush()
+                os.fsync(handle.fileno())
+            commit_staged_export_file(tmp, dest, overwrite=overwrite)
         return written
 
 
@@ -861,12 +852,12 @@ def export_rows_to_csv(
     overwrite: bool = False,
 ) -> int:
     """Write bounded tabular rows (such as SQL Console output) atomically with CSV formula safety."""
-    dest = _validate_export_destination(destination, overwrite=overwrite)
+    dest = validate_export_destination(destination, overwrite=overwrite, label="Export destination")
     export_cols = tuple(str(col) for col in columns)
     if not export_cols:
         raise DbBrowserQueryError("No columns to export.")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if _is_reparse_or_symlink(dest.parent):
+    if _is_redirect(dest.parent):
         raise ValueError(f"Refusing symlink or reparse point directory: {dest.parent}")
 
     written = 0
@@ -875,11 +866,11 @@ def export_rows_to_csv(
             writer = csv.writer(handle, lineterminator="\n")
             writer.writerow([spreadsheet_safe_cell(col) for col in export_cols])
             for row in rows:
-                writer.writerow(
-                    [spreadsheet_safe_cell(_format_cell_full(cell)) for cell in row]
-                )
+                writer.writerow([_csv_safe_cell(cell, numeric_text=True) for cell in row])
                 written += 1
-        _commit_staged_file(tmp, dest, overwrite=overwrite)
+            handle.flush()
+            os.fsync(handle.fileno())
+        commit_staged_export_file(tmp, dest, overwrite=overwrite)
     return written
 
 
@@ -895,12 +886,11 @@ def _find_value_references_conn(
     target_col_fold = str(column_name or "").strip().casefold()
     if not target_col_fold:
         raise DbBrowserQueryError("Column name for reference search is empty.")
-    value_text = str("" if value is None else value).strip()
-    if not value_text:
+    value_text = str("" if value is None else value)
+    if not value_text.strip():
         raise DbBrowserQueryError("Value for reference search is empty.")
 
     exclude_fold = str(exclude_table or "").strip().casefold()
-    parsed_int = _parse_int_strict(value_text)
     limit = max(1, int(max_tables))
 
     hits: list[ValueReferenceHit] = []
@@ -918,15 +908,9 @@ def _find_value_references_conn(
             continue
 
         quoted_table = _quote_ident(table)
-        quoted_col = _quote_ident(matched_col.name)
-        if _is_int_affinity(matched_col.col_type) and parsed_int is not None:
-            bind_val: Any = parsed_int
-        else:
-            bind_val = value_text
-
+        predicate, bindings = _exact_value_predicate(matched_col, value_text)
         row = conn.execute(
-            f"SELECT COUNT(*) FROM {quoted_table} WHERE {quoted_col} = ?",
-            (bind_val,),
+            f"SELECT COUNT(*) FROM {quoted_table} WHERE {predicate}", bindings
         ).fetchone()
         count = int(row[0]) if row else 0
         if count > 0:
@@ -1119,6 +1103,7 @@ def execute_readonly_sql(
     *,
     max_rows: int = MAX_SQL_CONSOLE_ROWS,
     max_ticks: int = DEFAULT_PROGRESS_TICK_LIMIT,
+    timeout_seconds: float | None = 30.0,
     cancel_event: Event | None = None,
 ) -> SqlQueryResult:
     """Execute one strictly read-only SQL statement under ``set_authorizer`` + tick budget."""
@@ -1131,6 +1116,7 @@ def execute_readonly_sql(
             db_path,
             cancel_event=cancel_event,
             max_ticks=max_ticks,
+            timeout_seconds=timeout_seconds,
             strict_authorizer=True,
         ) as (conn, _validated):
             cursor = conn.execute(statement)
@@ -1418,38 +1404,40 @@ def _build_skills_sections(
     skill_rows_raw = _fetch_in_chunks(
         conn, "skill_data", "skill_id", all_skill_ids, fetch_skill_cols, cancel_event=cancel_event
     )
-    skill_by_id: dict[int, dict[str, Any]] = {}
+    skill_by_id: dict[int, list[dict[str, Any]]] = {}
     for row in skill_rows_raw:
         record = dict(zip(fetch_skill_cols, row))
         sid = _positive_int(record.get("skill_id"))
         if sid is not None:
-            skill_by_id[sid] = record
+            skill_by_id.setdefault(sid, []).append(record)
+            if len(skill_by_id[sid]) == 2:
+                warnings.append(f"Multiple skill_data variants for skill_id={sid}.")
 
     skill_section_rows: list[tuple[str, ...]] = []
     skill_action_links: list[tuple[int, int]] = []
     all_action_ids: list[int] = []
     for slot_name, sid, rf_note in skill_entries:
-        rec = skill_by_id.get(sid, {})
-        name_val = rec.get("name") or rec.get("name_jp") or ""
-        desc_val = rec.get("description") or ""
-        actions_for_skill: list[int] = []
-        for col in action_cols:
-            aid = _positive_int(rec.get(col))
-            if aid is not None:
-                actions_for_skill.append(aid)
-                skill_action_links.append((sid, aid))
-                if aid not in all_action_ids:
-                    all_action_ids.append(aid)
-        skill_section_rows.append(
-            (
-                slot_name,
-                str(sid),
-                _format_cell_full(name_val),
-                _format_cell_full(desc_val),
-                ", ".join(str(aid) for aid in actions_for_skill),
-                rf_note,
+        for rec in skill_by_id.get(sid) or [{}]:
+            name_val = rec.get("name") or rec.get("name_jp") or ""
+            desc_val = rec.get("description") or ""
+            actions_for_skill: list[int] = []
+            for col in action_cols:
+                aid = _positive_int(rec.get(col))
+                if aid is not None:
+                    actions_for_skill.append(aid)
+                    skill_action_links.append((sid, aid))
+                    if aid not in all_action_ids:
+                        all_action_ids.append(aid)
+            skill_section_rows.append(
+                (
+                    slot_name,
+                    str(sid),
+                    _format_cell_full(name_val),
+                    _format_cell_full(desc_val),
+                    ", ".join(str(aid) for aid in actions_for_skill),
+                    rf_note,
+                )
             )
-        )
 
     sections.append(
         CharacterMapSection(
@@ -1478,22 +1466,20 @@ def _build_skills_sections(
                 preferred,
                 cancel_event=cancel_event,
             )
-            sa_by_id: dict[int, dict[str, Any]] = {}
+            sa_by_id: dict[int, list[dict[str, Any]]] = {}
             for row in sa_raw:
                 rec = dict(zip(preferred, row))
                 aid = _positive_int(rec.get("action_id"))
                 if aid is not None:
-                    sa_by_id[aid] = rec
+                    sa_by_id.setdefault(aid, []).append(rec)
+                    if len(sa_by_id[aid]) == 2:
+                        warnings.append(f"Multiple skill_action variants for action_id={aid}.")
             action_rows: list[tuple[str, ...]] = []
-            seen_sa: set[tuple[int, int]] = set()
-            for sid, aid in skill_action_links:
-                if (sid, aid) in seen_sa or aid not in sa_by_id:
-                    continue
-                seen_sa.add((sid, aid))
-                rec = sa_by_id[aid]
-                action_rows.append(
-                    (str(sid), *(_format_cell_full(rec.get(col)) for col in preferred))
-                )
+            for sid, aid in dict.fromkeys(skill_action_links):
+                for rec in sa_by_id.get(aid, ()):
+                    action_rows.append(
+                        (str(sid), *(_format_cell_full(rec.get(col)) for col in preferred))
+                    )
             if action_rows:
                 sections.append(
                     CharacterMapSection(

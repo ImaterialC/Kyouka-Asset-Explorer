@@ -48,7 +48,6 @@ _TIER0_PREFIXES: tuple[str, ...] = (
 
 _TIER0_SUFFIXES: tuple[str, ...] = (
     ".md",
-    ".txt",
     ".png",
     ".jpg",
     ".jpeg",
@@ -61,6 +60,7 @@ _TIER0_SUFFIXES: tuple[str, ...] = (
 _TIER0_EXACT: frozenset[str] = frozenset(
     {
         ".gitignore",
+        ".gdrive-sync-filter",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "run_gui.bat",
@@ -73,7 +73,22 @@ _TIER0_EXACT: frozenset[str] = frozenset(
 )
 
 _TIER2_PREFIXES: tuple[str, ...] = (
-    "src/cli.py",
+    ".github/workflows/",
+    ".github/release/",
+    "src/cli",
+    "src/local_bundle_reuse.py",
+    "src/db_browser.py",
+    "src/mdb.py",
+    "src/master_db_translation.py",
+    "src/translation_export.py",
+    "src/asset_bundle.py",
+    "src/monobehaviour_extractors.py",
+    "src/typetree_provider.py",
+    "src/unity_text",
+    "src/parser_lab.py",
+    "src/derivative_layout.py",
+    "src/atlas_utility.py",
+    "src/delta_update.py",
     "src/coneshell",
     "src/cdb",
     "src/story_",
@@ -83,6 +98,18 @@ _TIER2_PREFIXES: tuple[str, ...] = (
     "src/asset_inventory.py",
     "src/bundle_content",
     "src/files/",
+    "tests/test_cdb",
+    "tests/test_local_bundle_reuse",
+    "tests/test_atlas_",
+    "tests/test_db_browser",
+    "tests/test_unit_jsonl",
+    "tests/test_unity_text",
+    "tests/test_asset_inventory",
+    "tests/test_delta_update",
+    "tests/test_db_updater",
+    "tests/test_typetree",
+    "tests/test_monobehaviour",
+    "tests/test_parser_lab",
     "tests/test_cli_",
     "tests/test_coneshell",
     "tests/test_story_",
@@ -94,46 +121,50 @@ _TIER2_EXACT: frozenset[str] = frozenset(
     {
         ".github/workflows/quality.yml",
         "tests/run_tier.py",
+        "requirements.txt",
+        "priconne_asset_extractor.py",
+        "kyouka_asset_explorer.py",
     }
 )
 
 _ZERO_SHA = "0" * 40
 
 
+def _normalize_path(raw_path: str) -> str:
+    path = raw_path.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lstrip("/")
+
+
 def classify_path(raw_path: str) -> int:
-    path = raw_path.strip().replace("\\", "/").lstrip("./")
-    if not path:
-        return 0
+    path = _normalize_path(raw_path)
+    if path in _TIER2_EXACT or path.startswith(_TIER2_PREFIXES):
+        return 2
     if (
         path in _TIER0_EXACT
         or path.startswith(_TIER0_PREFIXES)
         or path.lower().endswith(_TIER0_SUFFIXES)
     ):
         return 0
-    if path in _TIER2_EXACT or path.startswith(_TIER2_PREFIXES):
-        return 2
     return 1
 
 
 def detect_changed_files(base: str | None) -> list[str] | None:
-    candidates: list[list[str]] = []
-    cleaned_base = (base or "").strip()
-    if cleaned_base and cleaned_base != _ZERO_SHA:
-        candidates.append(["git", "diff", "--name-only", f"{cleaned_base}...HEAD"])
-        candidates.append(["git", "diff", "--name-only", cleaned_base, "HEAD"])
-    else:
-        candidates.append(["git", "diff", "--name-only", "HEAD~1", "HEAD"])
-
-    for cmd in candidates:
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        except OSError:
-            return None
-        if proc.returncode == 0:
-            files = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-            if files:
-                return files
-    return None
+    base = (base or "").strip()
+    if not base:
+        base = "HEAD^1"
+    if base == _ZERO_SHA:
+        return None
+    try:
+        output = subprocess.check_output(
+            ["git", "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only",
+             "-z", base, "HEAD", "--"],
+            encoding="utf-8", stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError, UnicodeError):
+        return None
+    return output.rstrip("\0").split("\0") if output else None
 
 
 def resolve_tier(requested: str, base: str | None) -> tuple[str, list[str] | None]:
@@ -141,9 +172,14 @@ def resolve_tier(requested: str, base: str | None) -> tuple[str, list[str] | Non
         return requested, None
     changed = detect_changed_files(base)
     if not changed:
-        return "1", None
+        return "2", None
     level = max(classify_path(p) for p in changed)
     return str(level), changed
+
+
+def discover_test_modules() -> tuple[str, ...]:
+    tests_dir = Path(__file__).resolve().parent
+    return tuple(f"tests.{p.stem}" for p in sorted(tests_dir.glob("test_*.py")) if p.is_file())
 
 
 def build_suite(tier: str) -> unittest.TestSuite:
@@ -151,7 +187,12 @@ def build_suite(tier: str) -> unittest.TestSuite:
     if tier == "1":
         return loader.loadTestsFromNames(list(TIER1_MODULES))
     if tier == "2":
-        return loader.loadTestsFromNames(list(TIER1_MODULES) + list(TIER2_MODULES))
+        registered = dict.fromkeys(TIER1_MODULES + TIER2_MODULES)
+        extra = [name for name in discover_test_modules() if name not in registered]
+        if extra:
+            print(f"[run_tier] Including {len(extra)} unregistered test module(s) in Tier 2: "
+                  + ", ".join(extra))
+        return loader.loadTestsFromNames([*registered, *extra])
     if tier == "all":
         tests_dir = Path(__file__).resolve().parent
         return loader.discover(str(tests_dir), pattern="test_*.py")

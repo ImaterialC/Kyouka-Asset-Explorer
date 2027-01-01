@@ -7,7 +7,6 @@ Callers pass explicit queue paths so state-path resolution stays at the boundary
 from __future__ import annotations
 
 import json
-import os
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -15,7 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .bundle_content_index import BundleContentProfile
-from .config import process_file_lock, staged_path
+from .config import (
+    process_file_lock,
+    read_text_with_retry,
+    replace_file_with_retry,
+    staged_path,
+    unlink_with_retry,
+)
 
 if TYPE_CHECKING:
     from .asset_bundle import AssetBundle
@@ -90,7 +95,7 @@ def load_failed_records(path: Path) -> list[dict[str, Any]]:
         if not queue_path.exists():
             return []
         try:
-            data = json.loads(queue_path.read_text(encoding="utf-8"))
+            data = json.loads(read_text_with_retry(queue_path))
         except FileNotFoundError:
             return []
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -158,9 +163,9 @@ def save_failed_records(
                     json.dumps(list(merged.values()), indent=2, ensure_ascii=False),
                     encoding="utf-8",
                 )
-                os.replace(temporary, queue_path)
+                replace_file_with_retry(temporary, queue_path)
         elif queue_path.exists():
-            queue_path.unlink()
+            unlink_with_retry(queue_path)
 
 
 def clear_failed_records(path: Path) -> None:
@@ -168,4 +173,4 @@ def clear_failed_records(path: Path) -> None:
     queue_path = Path(path)
     with FAILED_TASKS_LOCK, failed_tasks_process_lock(queue_path):
         if queue_path.exists():
-            queue_path.unlink()
+            unlink_with_retry(queue_path)

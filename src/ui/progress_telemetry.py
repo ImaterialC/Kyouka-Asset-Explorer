@@ -398,6 +398,7 @@ class ProgressBarFacade:
                 self._state["value"] = max(0.0, float(kwargs["value"]))
             except (TypeError, ValueError):
                 pass
+        self._state["value"] = min(self._state["value"], self._state["maximum"])
 
         if self._state["mode"] == "determinate" and (
             "value" in kwargs or "maximum" in kwargs or "mode" in kwargs

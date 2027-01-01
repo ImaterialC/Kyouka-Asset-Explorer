@@ -9,7 +9,7 @@ rotations.
 
 Security and product boundaries:
 - Strictly read-only: decoded SQLite databases are opened exclusively via
-  ``file:<uri>?mode=ro&immutable=1`` with ``PRAGMA query_only = ON``.
+  ``file:<uri>?mode=ro`` with ``PRAGMA query_only = ON``.
 - Zero copyrighted game dialogue strings in source code: anchor fingerprints
   store only deterministic SHA-256 digests of ``f"{key_int}|{text_val}"``.
 - Twin-pair deduplication: both ``v1_<hash>`` twin copies are detected and
@@ -33,13 +33,13 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import __version__
 from .cdb_adapter_anchors import (
     MASTER_ADAPTER_ANCHOR_SPECS,
-    _build_master_adapter_anchor_specs,
-    _pairs,
+    _build_master_adapter_anchor_specs,  # noqa: F401 - retained module export
+    _pairs,  # noqa: F401 - retained module export
 )
 from .cdb_anchor_specs import (
     AnchorDigestPair,
@@ -48,7 +48,7 @@ from .cdb_anchor_specs import (
     TableAnchorSpec,
     _validate_unique_anchor_specs,
 )
-from .cdb_base_anchors import _PHASE_C2_C3_ANCHOR_SPECS
+from .cdb_base_anchors import _PHASE_C2_C3_ANCHOR_SPECS  # noqa: F401 - retained module export
 from .cdb_export_anchors import (
     ALL_CDB_CATEGORIES,
     DEFAULT_ANCHOR_SPECS,
@@ -66,9 +66,9 @@ from .cdb_full_extract import (
     stage_cdb_jp_texts,
 )
 from .cdb_skill_anchors import (
-    SKILL_ACTION_ANCHORS,
-    SKILL_DATA_ANCHORS,
-    UNIT_SKILL_DATA_ANCHORS,
+    SKILL_ACTION_ANCHORS,  # noqa: F401 - retained module export
+    SKILL_DATA_ANCHORS,  # noqa: F401 - retained module export
+    UNIT_SKILL_DATA_ANCHORS,  # noqa: F401 - retained module export
 )
 from .coneshell_v3 import (
     SQLITE_MAGIC,
@@ -87,6 +87,9 @@ from .coneshell_v3 import (
     validate_obfuscated_sqlite,
 )
 from .translation_export import spreadsheet_safe_cell
+
+SINGLE_COPY_AUTO_MIN_MATCHED_SPECS = 16
+_SINGLE_COPY_NARROW_DB_MIN_V1_TABLES = 200
 
 EXPORT_FORMATS: tuple[str, ...] = ("csv", "tsv", "json", "all")
 PROVENANCE_FILENAME = "cdb_text_export_provenance.json"
@@ -254,6 +257,8 @@ def _is_text_type(col_type: str) -> bool:
 def _open_readonly_sqlite(
     sqlite_path: Path,
     limits: ReadLimits,
+    *,
+    immutable: bool = False,
 ) -> tuple[sqlite3.Connection, dict[str, int]]:
     _reject_link_components(sqlite_path)
     st = sqlite_path.lstat()
@@ -263,7 +268,7 @@ def _open_readonly_sqlite(
         if stream.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
             raise CdbError("anchor_resolution", "Input file is not a valid SQLite 3 database.")
 
-    connection = sqlite3.connect(_sqlite_uri(sqlite_path), uri=True)
+    connection = sqlite3.connect(_sqlite_uri(sqlite_path, immutable=immutable), uri=True)
     ticks = {"count": 0}
 
     def _bounded_progress() -> int:
@@ -930,6 +935,115 @@ def _hash_mapped_table_content(
     return digest.hexdigest()
 
 
+_MatchedEntry = tuple[str, int, dict[str, str], tuple[str, ...], dict[str, str]]
+
+
+@dataclass
+class _Pass1SpecMatch:
+    spec: TableAnchorSpec
+    is_required: bool
+    candidate_count: int
+    matched_entries: list[_MatchedEntry]
+    ambiguity_errors: list[str]
+    secondary_miss_errors: list[str]
+
+
+def _match_spec(
+    cursor: sqlite3.Cursor,
+    index: _SchemaIndex,
+    spec: TableAnchorSpec,
+    is_required: bool,
+    ticks: dict[str, int],
+) -> _Pass1SpecMatch:
+    ticks["count"] = 0
+    candidates = index.candidates(spec)
+    matched_entries: list[_MatchedEntry] = []
+    ambiguity_errors: list[str] = []
+    secondary_miss_errors: list[str] = []
+
+    for schema in candidates:
+        col_map, err_kind, err_msg = _match_table_candidate(cursor, schema, spec)
+        if err_kind == "ambiguous":
+            ambiguity_errors.append(
+                err_msg or f"Ambiguous mapping in {schema.table_name} for {spec.logical_name}"
+            )
+            continue
+        if err_kind == "secondary_miss":
+            secondary_miss_errors.append(
+                err_msg or f"Secondary anchor miss in {schema.table_name} for {spec.logical_name}"
+            )
+            continue
+        if col_map is None:
+            continue
+        row_count = int(
+            cursor.execute(f"SELECT COUNT(*) FROM {_quote_ident(schema.table_name)}").fetchone()[0]
+        )
+        logical_types = {
+            logical_col: schema.col_types.get(phys_col, "TEXT")
+            for logical_col, phys_col in col_map.items()
+        }
+        matched_entries.append(
+            (schema.table_name, row_count, col_map, schema.pk_cols, logical_types)
+        )
+
+    return _Pass1SpecMatch(
+        spec, is_required, len(candidates), matched_entries, ambiguity_errors, secondary_miss_errors
+    )
+
+
+def _classify_copy_layout(
+    mode: str,
+    pinned: bool,
+    matches: Sequence[_Pass1SpecMatch],
+    active_specs: Sequence[TableAnchorSpec],
+    cursor: sqlite3.Cursor,
+    index: _SchemaIndex,
+    ticks: dict[str, int],
+) -> tuple[bool, str]:
+    if mode != "auto":
+        return mode == "single", f"explicit_{mode}"
+    if pinned:
+        return True, "pinned_inventory_sha256"
+
+    singletons = 0
+    for match in matches:
+        count = len(match.matched_entries)
+        if count == 2 or (count > 1 and not match.spec.optional):
+            return False, "twin_default"
+        singletons += count == 1
+    quorum = SINGLE_COPY_AUTO_MIN_MATCHED_SPECS
+    if singletons >= quorum:
+        return True, "structural_singleton_quorum"
+
+    if (
+        singletons
+        and len(matches) < quorum <= len(active_specs)
+        and len(index.by_name) >= _SINGLE_COPY_NARROW_DB_MIN_V1_TABLES
+    ):
+        # Probe only for layout evidence. Keep unselected tables out of the
+        # export and scan past quorum so a late twin still vetoes single mode.
+        scoped = {match.spec.logical_name for match in matches}
+        for spec in active_specs:
+            if spec.logical_name in scoped:
+                continue
+            ticks["count"] = 0
+            count = 0
+            for schema in index.candidates(spec):
+                columns, error, _ = _match_table_candidate(cursor, schema, spec)
+                if columns is not None and not error:
+                    count += 1
+                    if count == 2 and not spec.optional:
+                        return False, "twin_default"
+                    if count > 2:
+                        break  # Ambiguous optional tables contribute no evidence.
+            if count == 2:
+                return False, "twin_default"
+            singletons += count == 1
+        if singletons >= quorum:
+            return True, "structural_singleton_quorum_probe"
+    return False, "twin_default"
+
+
 def resolve_cdb_anchor_map(
     sqlite_path: str | Path,
     *,
@@ -938,6 +1052,8 @@ def resolve_cdb_anchor_map(
     anchor_specs: Sequence[TableAnchorSpec] | None = None,
     limits: ReadLimits = ReadLimits(),
     single_copy_inventory_sha256: str | None = None,
+    copy_layout: Literal["auto", "twin", "single"] = "auto",
+    immutable: bool = False,
 ) -> dict[str, Any]:
     """Resolve obfuscated ``v1_<hash>`` tables and columns via structural + SHA-256 anchors.
 
@@ -974,8 +1090,11 @@ def resolve_cdb_anchor_map(
     scoped_names = {spec.logical_name for spec in scoped_specs}
     missing_required_specs = sorted(required_set - scoped_names)
 
-    connection, _ticks = _open_readonly_sqlite(path, limits)
+    if copy_layout not in ("auto", "twin", "single"):
+        raise CdbError("anchor_resolution", f"Invalid copy layout: {copy_layout!r}")
+    connection = None
     try:
+        connection, ticks = _open_readonly_sqlite(path, limits, immutable=immutable)
         cursor = connection.cursor()
         schemas = _load_v1_schemas(cursor)
         index = _SchemaIndex(schemas)
@@ -985,12 +1104,18 @@ def resolve_cdb_anchor_map(
         table_statuses: dict[str, str] = {}
         warnings: list[str] = []
 
-        single_copy_layout = False
-        if single_copy_inventory_sha256 is not None:
-            inventory = "\n".join(sorted(index.by_name)).encode("utf-8")
-            single_copy_layout = hashlib.sha256(inventory).hexdigest() == single_copy_inventory_sha256
-            if single_copy_layout:
-                warnings.append("Recognized single-copy layout. No twin comparison available.")
+        inventory = "\n".join(sorted(index.by_name)).encode("utf-8")
+        v1_inventory_sha256 = hashlib.sha256(inventory).hexdigest()
+        pass1 = [
+            _match_spec(cursor, index, spec, spec.logical_name in required_set, ticks)
+            for spec in scoped_specs
+        ]
+        single_copy_layout, layout_detection_reason = _classify_copy_layout(
+            copy_layout, single_copy_inventory_sha256 == v1_inventory_sha256,
+            pass1, active_specs, cursor, index, ticks,
+        )
+        if single_copy_layout:
+            warnings.append("Recognized single-copy layout. No twin comparison available.")
 
         for missing_name in missing_required_specs:
             unresolved_tables[missing_name] = {
@@ -1003,41 +1128,17 @@ def resolve_cdb_anchor_map(
             }
             table_statuses[missing_name] = "failed"
 
-        for spec in scoped_specs:
-            is_required = spec.logical_name in required_set
-            candidates = index.candidates(spec)
-            matched_entries: list[tuple[str, int, dict[str, str], tuple[str, ...], dict[str, str]]] = []
-            ambiguity_errors: list[str] = []
-            secondary_miss_errors: list[str] = []
-
-            for schema in candidates:
-                col_map, err_kind, err_msg = _match_table_candidate(cursor, schema, spec)
-                if err_kind == "ambiguous":
-                    ambiguity_errors.append(
-                        err_msg or f"Ambiguous mapping in {schema.table_name} for {spec.logical_name}"
-                    )
-                    continue
-                if err_kind == "secondary_miss":
-                    secondary_miss_errors.append(
-                        err_msg or f"Secondary anchor miss in {schema.table_name} for {spec.logical_name}"
-                    )
-                    continue
-                if col_map is None:
-                    continue
-                row_count = int(
-                    cursor.execute(f"SELECT COUNT(*) FROM {_quote_ident(schema.table_name)}").fetchone()[0]
-                )
-                logical_types = {
-                    logical_col: schema.col_types.get(phys_col, "TEXT")
-                    for logical_col, phys_col in col_map.items()
-                }
-                matched_entries.append(
-                    (schema.table_name, row_count, col_map, schema.pk_cols, logical_types)
-                )
+        for match in pass1:
+            ticks["count"] = 0
+            spec = match.spec
+            is_required = match.is_required
+            matched_entries = match.matched_entries
+            ambiguity_errors = match.ambiguity_errors
+            secondary_miss_errors = match.secondary_miss_errors
 
             # Ambiguous tables or required columns fail closed even on optional
             # tables. Optional value columns with no unique match were omitted.
-            if ambiguity_errors or len(matched_entries) > 2:
+            if ambiguity_errors or (not single_copy_layout and len(matched_entries) > 2):
                 reason_parts = list(ambiguity_errors)
                 if len(matched_entries) > 2:
                     matched_names = ", ".join(sorted(item[0] for item in matched_entries))
@@ -1048,7 +1149,7 @@ def resolve_cdb_anchor_map(
                 unresolved_tables[spec.logical_name] = {
                     "reason": "ambiguous_mapping",
                     "message": reason,
-                    "candidate_count": len(candidates),
+                    "candidate_count": match.candidate_count,
                 }
                 table_statuses[spec.logical_name] = "failed"
                 continue
@@ -1057,7 +1158,7 @@ def resolve_cdb_anchor_map(
                 unresolved_tables[spec.logical_name] = {
                     "reason": "secondary_anchor_miss",
                     "message": "; ".join(secondary_miss_errors),
-                    "candidate_count": len(candidates),
+                    "candidate_count": match.candidate_count,
                 }
                 table_statuses[spec.logical_name] = "failed"
                 continue
@@ -1068,9 +1169,9 @@ def resolve_cdb_anchor_map(
                         "reason": "no_matching_table",
                         "message": (
                             f"Could not uniquely locate {spec.logical_name} via structural + "
-                            f"SHA-256 anchor matching across {len(candidates)} candidate v1_* table(s)."
+                            f"SHA-256 anchor matching across {match.candidate_count} candidate v1_* table(s)."
                         ),
-                        "candidate_count": len(candidates),
+                        "candidate_count": match.candidate_count,
                     }
                     table_statuses[spec.logical_name] = "failed"
                 else:
@@ -1128,7 +1229,7 @@ def resolve_cdb_anchor_map(
                             f"{spec.logical_name}: twin row counts diverge ({row_counts_by_table}); "
                             "refusing to pick an arbitrary twin."
                         ),
-                        "candidate_count": len(candidates),
+                        "candidate_count": match.candidate_count,
                         "twin_tables": twin_tables,
                         "row_counts_by_table": row_counts_by_table,
                         "row_counts_consistent": False,
@@ -1136,12 +1237,12 @@ def resolve_cdb_anchor_map(
                     table_statuses[spec.logical_name] = "failed"
                     continue
 
-                twin_digests = {
-                    entry[0]: _hash_mapped_table_content(
+                twin_digests = {}
+                for entry in matched_entries:
+                    ticks["count"] = 0
+                    twin_digests[entry[0]] = _hash_mapped_table_content(
                         connection, entry[0], entry[2], entry[3]
                     )
-                    for entry in matched_entries
-                }
                 if len(set(twin_digests.values())) > 1:
                     unresolved_tables[spec.logical_name] = {
                         "reason": "divergent_twins",
@@ -1149,7 +1250,7 @@ def resolve_cdb_anchor_map(
                             f"{spec.logical_name}: twin content digests diverge across mapped columns "
                             f"({', '.join(twin_tables)}); refusing to pick an arbitrary twin."
                         ),
-                        "candidate_count": len(candidates),
+                        "candidate_count": match.candidate_count,
                         "twin_tables": twin_tables,
                         "row_counts_by_table": row_counts_by_table,
                         "row_counts_consistent": True,
@@ -1169,6 +1270,7 @@ def resolve_cdb_anchor_map(
                         f"{spec.logical_name}: optional columns unavailable (no unique anchor mapping): "
                         + ", ".join(missing)
                     )
+                ticks["count"] = 0
                 census = {
                     table: _unmapped_column_census(cursor, index.by_name[table], columns)
                     for table, columns in columns_by_table.items()
@@ -1214,10 +1316,14 @@ def resolve_cdb_anchor_map(
             for phys_table in info["twin_tables"]:
                 phys_owners.setdefault(phys_table, []).append(logical_name)
 
+        mandatory = {spec.logical_name for spec in scoped_specs if not spec.optional}
         colliding_specs: dict[str, set[str]] = {}
         for phys_table, owners in phys_owners.items():
             if len(owners) > 1:
+                protected = mandatory.intersection(owners)
                 for owner in owners:
+                    if len(protected) == 1 and owner in protected:
+                        continue
                     colliding_specs.setdefault(owner, set()).add(phys_table)
 
         for logical_name in sorted(colliding_specs):
@@ -1246,14 +1352,19 @@ def resolve_cdb_anchor_map(
         return {
             "status": status,
             "v1_table_count": len(schemas),
+            "copy_layout_mode": "single" if single_copy_layout else "twin",
+            "layout_detection_reason": layout_detection_reason,
+            "v1_inventory_sha256": v1_inventory_sha256,
             "resolved_tables": resolved_tables,
             "unresolved_tables": unresolved_tables,
             "table_statuses": table_statuses,
             "warnings": warnings,
         }
+    except sqlite3.Error as exc:
+        raise CdbError("anchor_resolution", f"SQLite anchor resolution failed: {exc}") from exc
     finally:
-        connection.set_progress_handler(None, 0)
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 def _normalize_categories(categories: Sequence[str] | str | None) -> tuple[str, ...]:
@@ -1482,6 +1593,7 @@ def _stage_categories_from_sqlite(
     anchor_result: Mapping[str, Any],
     anchor_specs: Sequence[TableAnchorSpec],
     limits: ReadLimits,
+    immutable: bool = False,
 ) -> tuple[
     dict[str, Any],
     list[tuple[Path, Path, os.stat_result, str, str, str, int, str, int]],
@@ -1501,7 +1613,7 @@ def _stage_categories_from_sqlite(
     staged_promotions: list[tuple[Path, Path, os.stat_result, str, str, str, int, str, int]] = []
     # Tuple fields: (staged_path, final_path, staged_stat, filename, fmt, category, size, sha256, entry_count)
 
-    connection, _ticks = _open_readonly_sqlite(sqlite_path, limits)
+    connection, ticks = _open_readonly_sqlite(sqlite_path, limits, immutable=immutable)
     try:
         cursor = connection.cursor()
         unit_names = _load_unit_names(cursor, resolved.get("unit_data"))
@@ -1582,6 +1694,7 @@ def _stage_categories_from_sqlite(
 
                 try:
                     for logical_table in active_tables:
+                        ticks["count"] = 0
                         spec = specs_by_name[logical_table]
                         table_info = resolved[logical_table]
                         canonical_table = str(table_info["canonical_table"])
@@ -1976,7 +2089,7 @@ def export_cdb_nonstory_texts(
             if mismatches:
                 raise CdbError("manifest_integrity", "Input SQLite identity mismatch: " + ", ".join(mismatches) + ".")
 
-            sqlite_info = validate_obfuscated_sqlite(source, limits)
+            sqlite_info = validate_obfuscated_sqlite(source, limits, immutable=False)
             report["cdb_decryption"] = {
                 "rsa_signature": {"status": "not_applicable"},
                 "aes_gcm": {"status": "not_applicable"},
@@ -2088,6 +2201,7 @@ def export_cdb_nonstory_texts(
                 categories=selected_categories,
                 required_tables=required_logical_tables,
                 anchor_specs=active_specs,
+                immutable=temp_dir_ctx is not None,
                 limits=limits,
             )
             table_statuses = dict(anchor_result.get("table_statuses") or {})
@@ -2116,6 +2230,9 @@ def export_cdb_nonstory_texts(
             report["anchor_resolution"] = {
                 "status": anchor_result["status"],
                 "v1_table_count": anchor_result["v1_table_count"],
+                "copy_layout_mode": anchor_result["copy_layout_mode"],
+                "layout_detection_reason": anchor_result["layout_detection_reason"],
+                "v1_inventory_sha256": anchor_result["v1_inventory_sha256"],
                 "resolved_tables": anchor_result["resolved_tables"],
                 "unresolved_tables": anchor_result["unresolved_tables"],
                 "table_statuses": table_statuses,
@@ -2138,6 +2255,7 @@ def export_cdb_nonstory_texts(
                 formats=formats,
                 anchor_result=anchor_result,
                 anchor_specs=active_specs,
+                immutable=temp_dir_ctx is not None,
                 limits=limits,
             )
             all_staged_promotions.extend(tier1_staged)
@@ -2178,6 +2296,7 @@ def export_cdb_nonstory_texts(
                 export_scope=selected_scope,
                 formats=formats,
                 limits=limits,
+                immutable=temp_dir_ctx is not None,
                 input_meta=report.get("input"),
                 sqlite_meta=report.get("sqlite"),
                 excluded_table_columns=excluded_table_columns,

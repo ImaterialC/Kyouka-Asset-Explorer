@@ -281,7 +281,14 @@ class BundleRenamerDialog:
 
     def set_app_busy(self, busy: bool) -> None:
         """Block dispatch during unrelated jobs without arming their Cancel button."""
+        if self._disposed:
+            return
         self._app_busy = busy
+        if busy and not self._running and self._ready_preview is not None:
+            self._ready_preview = None
+            self._on_invalidate()
+            self._status = "Preview cleared while another task runs — preview again when ready."
+            self.status_var.set(self._status)
         self._sync_controls()
 
     def _sync_controls(self) -> None:

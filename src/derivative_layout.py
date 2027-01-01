@@ -282,8 +282,9 @@ def claimed_paths_for_source_prefix(
     with _layout_transaction_lock(state_path):
         claims = _read_claims(state_path)
     matched: list[Path] = []
+    prefix = source_prefix.removesuffix("|")
     for rel_key, owner in claims.items():
-        if owner.startswith(source_prefix):
+        if owner == prefix or owner.startswith(prefix + "|"):
             try:
                 candidate = resolve_output_path(base_dir, rel_key)
             except ValueError:
@@ -377,9 +378,8 @@ def _allocate_claim_path(
 class DerivativeLayoutSession:
     """Batch derivative layout claim updates across objects within one bundle.
 
-    Loads ``.kyouka_derivative_layout.json`` at most once lazily, resolves and
-    tracks new claims in memory, and merges + atomically writes dirty claims
-    under ``_layout_transaction_lock`` once on ``flush()`` / context exit.
+    Persistent requests reserve their paths under the registry lock before
+    returning. Preview requests only consult the session's in-memory snapshot.
     """
 
     def __init__(
@@ -397,7 +397,7 @@ class DerivativeLayoutSession:
         self._lock_timeout = float(lock_timeout)
         self._loaded = False
         self._claims: dict[str, str] = {}
-        self._dirty_claims: dict[str, str] = {}
+        self._wrote_since_flush = False
         self._preclaimed_paths: dict[str, Path] = {}
 
     def matches_state_path(self, state_path: Path) -> bool:
@@ -430,10 +430,11 @@ class DerivativeLayoutSession:
         filename: str,
         persist_claim: bool = True,
     ) -> Path:
-        if persist_claim and source_identity in self._preclaimed_paths:
-            return self._preclaimed_paths[source_identity]
+        if persist_claim:
+            request = DerivativeClaimRequest(base_dir, rel_clean, filename, source_identity)
+            return self.preclaim_batch((request,))[source_identity]
         self._ensure_loaded()
-        chosen_path, chosen_key, is_new = _allocate_claim_path(
+        chosen_path, _, _ = _allocate_claim_path(
             base_dir,
             rel_clean,
             rel_target,
@@ -443,9 +444,6 @@ class DerivativeLayoutSession:
             source_identity=source_identity,
             filename=filename,
         )
-        if is_new and persist_claim:
-            self._claims[chosen_key] = source_identity
-            self._dirty_claims[chosen_key] = source_identity
         return chosen_path
 
     def preclaim_batch(
@@ -511,49 +509,26 @@ class DerivativeLayoutSession:
                 if is_new:
                     latest[chosen_key] = req.source_identity
                     wrote = True
-                self._preclaimed_paths[req.source_identity] = chosen_path
                 results[req.source_identity] = chosen_path
             if wrote:
                 _write_claims_atomic(self._state_path, latest)
+                self._wrote_since_flush = True
+            self._preclaimed_paths.update(results)
             self._claims = latest
             self._loaded = True
         return results
 
     def flush(self) -> bool:
-        """Merge pending claims with the latest on-disk registry once atomically."""
-        if not self._dirty_claims:
-            return False
-        wrote = False
-        with _layout_transaction_lock(self._state_path, timeout=self._lock_timeout):
-            latest = _read_claims(self._state_path)
-            for rel_key, source_identity in self._dirty_claims.items():
-                existing = latest.get(rel_key)
-                if existing is None:
-                    latest[rel_key] = source_identity
-                    wrote = True
-                elif existing == source_identity:
-                    continue
-                # If another concurrent process claimed rel_key while this
-                # session was active, keep the existing owner intact rather
-                # than overwriting its provenance entry.
-            if wrote:
-                _write_claims_atomic(self._state_path, latest)
-            self._claims = latest
-            self._dirty_claims.clear()
+        """Report registry writes since the last flush. Claims commit synchronously."""
+        wrote = self._wrote_since_flush
+        self._wrote_since_flush = False
         return wrote
 
     def __enter__(self) -> "DerivativeLayoutSession":
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if exc_type is not None:
-            try:
-                self.flush()
-            except Exception:
-                pass
-            return None
         self.flush()
-        return None
 
 
 @contextmanager

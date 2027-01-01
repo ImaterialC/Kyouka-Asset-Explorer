@@ -76,7 +76,10 @@ def veto_cleanup() -> None:
 def note_output(path: Path) -> None:
     """Called only after a writer has installed its output, never from a log."""
     outputs = _outputs.get()
-    if outputs is None or len(outputs) > _MAX_OUTPUTS:
+    if outputs is None:
+        return
+    if len(outputs) >= _MAX_OUTPUTS:
+        veto_cleanup()
         return
     try:
         outputs.append((str(path.absolute()), _stamp(path)))
@@ -87,6 +90,7 @@ def note_output(path: Path) -> None:
 
 @dataclass(frozen=True)
 class _Original:
+    item: Any
     path: Path
     raw_key: str
     stamp: _Stamp
@@ -145,7 +149,7 @@ class RawCleanup:
             )[2]
             if digest and stamp == _stamp(path):
                 self.originals[id(item)] = _Original(
-                    path, str(item.raw_path).replace(chr(92), "/").casefold(), stamp, digest
+                    item, path, str(item.raw_path).replace(chr(92), "/").casefold(), stamp, digest
                 )
         except (OSError, RuntimeError, ValueError):
             return

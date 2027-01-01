@@ -104,7 +104,7 @@ def _validate_unc_remainder(unc_remainder: str, original: str) -> None:
         or not sep
         or not share
         or host in {".", "..", "?"}
-        or any(ch in host for ch in "?#% \t\r\n")
+        or any(ord(ch) < 0x20 or ch in "?#% @:[];/\\" for ch in host)
     ):
         raise ValueError(f"Malformed UNC path for SQLite URI: {original!r}")
 
@@ -118,6 +118,14 @@ def _strip_windows_extended_prefix(raw_path: str) -> str:
     """
     if not raw_path or "\x00" in raw_path:
         raise ValueError(f"SQLite file URI path is empty or contains a NUL byte: {raw_path!r}")
+
+    if os.name != "nt" and not (
+        raw_path.startswith(("\\\\", "//")) or _WINDOWS_DRIVE.match(raw_path)
+    ):
+        if raw_path.startswith("/"):
+            # A POSIX filename can contain a literal backslash.
+            return raw_path
+        raise ValueError(f"SQLite file URI requires an absolute path: {raw_path!r}")
 
     slashed = raw_path.replace("\\", "/")
 

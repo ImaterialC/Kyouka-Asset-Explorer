@@ -126,6 +126,7 @@ class SubtreeScrollController:
         self._last_wheel_y = 0.0
         self._last_wheel_x = 0.0
         self._cleaned_up = False
+        self._class_binding_tokens: list[tuple[str, str]] = []
         self._tracked_weak: weakref.WeakSet[Any] = weakref.WeakSet()
         self._tracked_strong: list[Any] = []
 
@@ -152,42 +153,21 @@ class SubtreeScrollController:
         host = self.canvas if hasattr(self.canvas, "bind_class") else self.content
         if not hasattr(host, "bind_class"):
             return
-        host.bind_class(
-            self.bindtag,
-            "<MouseWheel>",
-            lambda event: self._handle_wheel(event, horizontal=False),
-            add="+",
-        )
-        host.bind_class(
-            self.bindtag,
-            "<Shift-MouseWheel>",
-            lambda event: self._handle_wheel(event, horizontal=True),
-            add="+",
-        )
-        host.bind_class(
-            self.bindtag,
-            "<Button-4>",
-            lambda event: self._handle_button_scroll(event, direction=-1, horizontal=False),
-            add="+",
-        )
-        host.bind_class(
-            self.bindtag,
-            "<Button-5>",
-            lambda event: self._handle_button_scroll(event, direction=1, horizontal=False),
-            add="+",
-        )
-        host.bind_class(
-            self.bindtag,
-            "<Shift-Button-4>",
-            lambda event: self._handle_button_scroll(event, direction=-1, horizontal=True),
-            add="+",
-        )
-        host.bind_class(
-            self.bindtag,
-            "<Shift-Button-5>",
-            lambda event: self._handle_button_scroll(event, direction=1, horizontal=True),
-            add="+",
-        )
+        def bind(sequence: str, handler: Callable[[Any], Any]) -> None:
+            token = host.bind_class(self.bindtag, sequence, handler, add="+")
+            if isinstance(token, str) and token:
+                self._class_binding_tokens.append((sequence, token))
+
+        bind("<MouseWheel>", lambda e: self._handle_wheel(e, horizontal=False))
+        bind("<Shift-MouseWheel>", lambda e: self._handle_wheel(e, horizontal=True))
+        for prefix, horizontal in (("", False), ("Shift-", True)):
+            for button, direction in ((4, -1), (5, 1)):
+                bind(
+                    f"<{prefix}Button-{button}>",
+                    lambda e, d=direction, h=horizontal: self._handle_button_scroll(
+                        e, direction=d, horizontal=h
+                    ),
+                )
 
     def _bind_destroy_cleanup(self) -> None:
         if hasattr(self.canvas, "bind"):
@@ -278,6 +258,13 @@ class SubtreeScrollController:
                     host.unbind_class(self.bindtag, seq)
                 except (tk.TclError, AttributeError):
                     pass
+        for _, token in self._class_binding_tokens:
+            try:
+                host._root().deletecommand(token)
+            except (tk.TclError, AttributeError):
+                # Atlas canvases already delete their class commands on unbind.
+                pass
+        self._class_binding_tokens.clear()
 
         for widget in [*list(self._tracked_weak), *self._tracked_strong]:
             try:

@@ -10,7 +10,7 @@ import stat
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -439,7 +439,7 @@ def _execute(
     lock = checked_path(root, journal.name + ".lock")
     rows: list[RenameExecutionRow] = []
     warnings = list(plan.warnings) if plan is not None else []
-    moves: list[tuple[Path, Path, int, str]] = []
+    moves: list[tuple[int, Path, Path, int, str]] = []
     completed: set[int] = set()
     outcome = "ok"
     error = None
@@ -447,6 +447,9 @@ def _execute(
     # Serialize the read/modify/write cycle. Previews never create the lock.
     with process_file_lock(lock):
         _check(event)
+        journal = _journal(root)
+        with staged_path(journal) as probe:
+            probe.write_bytes(b"{}")
         corrupt = False
         try:
             doc = _load(journal)
@@ -460,7 +463,7 @@ def _execute(
             batch_id = batch["batch_id"]
             items = _revert_rows(root, batch, event)
         else:
-            now = datetime.now(UTC)
+            now = datetime.now(timezone.utc)  # noqa: UP017
             batch = {
                 "batch_id": now.strftime("%Y%m%dT%H%M%SZ_") + uuid4().hex[:12],
                 "created_at_utc": now.isoformat(), "mode": mode, "entries": [],
@@ -505,7 +508,7 @@ def _execute(
                     batch_id = batch["batch_id"]
                     batch["entries"].append(entry)
                     used += cost
-                moves.append((src, dst, size, digest))
+                moves.append((len(rows), src, dst, size, digest))
                 rows.append(replace(row, status="reverted" if undo else "renamed",
                                     size_bytes=size, sha256=digest))
         except (BundleRenameCancelled, KeyboardInterrupt):
@@ -518,21 +521,49 @@ def _execute(
                     ]
                     if not batch["entries"]:
                         doc["batches"].remove(batch)
+                corrupt_backup: Path | None = None
                 try:
                     if corrupt:
                         backup = journal.with_name(f"{journal.name}.corrupt.{batch_id}.bak")
                         rename_no_clobber(journal, backup)
-                        warnings.append(f"Corrupt journal preserved at {backup}")
+                        corrupt_backup = backup
                     _save(journal, doc)
                 except (OSError, ValueError) as exc:
-                    outcome = "partial"
-                    error = f"Files moved but the undo journal could not be saved: {exc}"
-                try:
-                    directory = checked_root(inventory_root or root)
-                    db = checked_path(directory, INVENTORY_FILENAME)
-                    update_bundle_local_paths(db, moves)
-                except (OSError, ValueError, sqlite3.Error) as exc:
-                    warnings.append(f"Inventory path update failed: {exc}")
+                    if corrupt_backup is not None:
+                        try:
+                            rename_no_clobber(corrupt_backup, journal)
+                        except (OSError, ValueError) as restore_error:
+                            warnings.append(f"Could not restore journal from {corrupt_backup}: {restore_error}")
+                    stuck_moves = []
+                    for move in reversed(moves):
+                        row_index, src, dst, _, _ = move
+                        try:
+                            rename_no_clobber(dst, src)
+                        except (OSError, ValueError) as rollback_error:
+                            stuck_moves.append(move)
+                            warnings.append(f"Could not roll back {dst} to {src}: {rollback_error}")
+                        else:
+                            rows[row_index] = replace(
+                                rows[row_index], status="error", reason="Rolled back after journal save failure"
+                            )
+                    outcome = "partial" if stuck_moves else "error"
+                    if not undo and not stuck_moves:
+                        batch_id = None
+                    error = (
+                        f"Could not save undo journal: {exc}. Rolled back {len(moves) - len(stuck_moves)} "
+                        f"of {len(moves)} moves; {len(stuck_moves)} unrecovered."
+                    )
+                    moves = list(reversed(stuck_moves))
+                else:
+                    if corrupt_backup is not None:
+                        warnings.append(f"Corrupt journal preserved at {corrupt_backup}")
+                if moves:
+                    try:
+                        directory = checked_root(inventory_root or root)
+                        db = checked_path(directory, INVENTORY_FILENAME)
+                        update_bundle_local_paths(db, [(src, dst, n, sha) for _, src, dst, n, sha in moves])
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        warnings.append(f"Inventory path update failed: {exc}")
 
     return RenameReport(
         "revert_bundle_names" if undo else "normalize_bundle_names", False, outcome, root,

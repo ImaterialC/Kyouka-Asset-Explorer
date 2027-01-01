@@ -39,14 +39,17 @@ from .explorer_icons import (
     compute_icon_px,
     resolve_treeview_font_linespace,
 )
+from .palette import (
+    DEFAULT_EXPLORER_BORDER_COLOR,
+    DEFAULT_EXPLORER_SURFACE_COLOR,
+    build_bordered_tree_frame,
+)
 
 DEFAULT_CHILDREN_PAGE_SIZE = MAX_ITEM_PAGE_SIZE
 BACK_STACK_LIMIT = 50
 BREADCRUMB_SLOT_COUNT = 4
 BREADCRUMB_MAX_LABEL_CHARS = 15
 SEARCH_DEBOUNCE_MS = 150
-DEFAULT_EXPLORER_BORDER_COLOR = "#D8CDE9"
-DEFAULT_EXPLORER_SURFACE_COLOR = "#FFFFFF"
 DEFAULT_EXPLORER_ACCENT_COLOR = "#9474C8"
 DEFAULT_LEFT_PANE_MIN_PX = 216
 DEFAULT_RIGHT_PANE_MIN_PX = 320
@@ -120,7 +123,11 @@ def compute_chip_grid_layout(
     for raw_w in chip_widths:
         w = max(1, int(raw_w))
         needed = w if col == 0 else (cursor_x + gap + w)
-        if col > 0 and needed > limit and row + 1 < row_cap:
+        if w > limit:
+            break
+        if needed > limit:
+            if row + 1 >= row_cap:
+                break
             row += 1
             col = 0
             cursor_x = 0
@@ -172,26 +179,6 @@ def _scale_px(base_px: int, tk_scaling: float) -> int:
     if scaling <= 0:
         scaling = STANDARD_TK_SCALING
     return max(1, int(round(float(base_px) * scaling / STANDARD_TK_SCALING)))
-
-
-def build_bordered_tree_frame(
-    parent: tk.Misc,
-    *,
-    border_color: str = DEFAULT_EXPLORER_BORDER_COLOR,
-    surface_color: str = DEFAULT_EXPLORER_SURFACE_COLOR,
-) -> tk.Frame:
-    """Wrap a Treeview and its scrollbars in a crisp 1px contrast-bordered tk.Frame."""
-    frame = tk.Frame(
-        parent,
-        bg=surface_color,
-        bd=0,
-        highlightthickness=1,
-        highlightbackground=border_color,
-        highlightcolor=border_color,
-    )
-    frame.columnconfigure(0, weight=1)
-    frame.rowconfigure(0, weight=1)
-    return frame
 
 
 def is_sentinel_iid(iid: str) -> bool:
@@ -256,9 +243,11 @@ class ExplorerTabWidgets:
     chip_toolbar_frame: Any = None
     what_chip_container: Any = None
     what_row_frames: tuple[Any, ...] = ()
+    what_more: Any = None
     what_chip_buttons: dict[FacetKey, Any] = field(default_factory=dict)
     variant_chip_container: Any = None
     variant_row_frames: tuple[Any, ...] = ()
+    variant_more: Any = None
     variant_all_button: Any = None
     variant_chip_buttons: tuple[Any, ...] = ()
     variant_overflow_label: Any = None
@@ -372,6 +361,8 @@ class ExplorerTabWidgets:
         for btn in (
             self.btn_load_manifests,
             self.btn_refresh_manifests,
+            self.what_more,
+            self.variant_more,
             self.variant_all_button,
             self.btn_alias_inspector,
             self.btn_edit_aliases,
@@ -544,6 +535,7 @@ class ExplorerTabWidgets:
         buttons: Sequence[Any],
         row_frames: Sequence[Any],
         max_width: int,
+        more: Any = None,
     ) -> None:
         if not buttons or not row_frames:
             return
@@ -554,6 +546,38 @@ class ExplorerTabWidgets:
             gap_px=DEFAULT_CHIP_GAP_PX,
             max_rows=len(row_frames),
         )
+        visible = len(placements)
+        if more is not None:
+            more.grid_remove()
+            menu = more.nametowidget(str(more.cget("menu")))
+            menu.delete(0, "end")
+            if visible < len(buttons):
+                # Reserve room for the menu itself, including at high DPI.
+                count = len(buttons)
+                if buttons[-1] is self.variant_overflow_label:
+                    count = max(count, self._total_variant_count)
+                while True:
+                    more.configure(text=f"+{count - visible}")
+                    placements = compute_chip_grid_layout(
+                        [*widths[:visible], self._estimate_chip_width(more)],
+                        max_width,
+                        max_rows=len(row_frames),
+                    )
+                    if len(placements) > visible or not visible:
+                        break
+                    visible -= 1
+                for btn in buttons[visible:]:
+                    if btn is self.variant_overflow_label:
+                        menu.add_command(label=self.variant_overflow_var.get(), state="disabled")
+                    else:
+                        menu.add_command(label=btn.cget("text"), command=btn.invoke)
+        for btn in buttons[visible:]:
+            try:
+                btn.grid_remove()
+            except (tk.TclError, AttributeError):
+                pass
+        if more is not None and visible < len(buttons):
+            buttons = [*buttons[:visible], more]
         used_rows: set[int] = set()
         for btn, (r_idx, c_idx) in zip(buttons, placements):
             used_rows.add(r_idx)
@@ -562,7 +586,7 @@ class ExplorerTabWidgets:
                     in_=row_frames[r_idx],
                     row=0,
                     column=c_idx,
-                    padx=(0, DEFAULT_CHIP_GAP_PX),
+                    padx=(DEFAULT_CHIP_GAP_PX if c_idx else 0, 0),
                     pady=1,
                     sticky="w",
                 )
@@ -584,7 +608,7 @@ class ExplorerTabWidgets:
             for k in FACET_ORDER
             if k in self.what_chip_buttons and self.what_chip_buttons[k] is not None
         ]
-        self._reflow_chip_pool(what_btns, self.what_row_frames, usable)
+        self._reflow_chip_pool(what_btns, self.what_row_frames, usable, self.what_more)
         if self._displayed_variants and self.variant_chip_container is not None:
             active_var_btns: list[Any] = []
             if self.variant_all_button is not None:
@@ -598,7 +622,7 @@ class ExplorerTabWidgets:
                 and str(self.variant_overflow_var.get() or "").strip()
             ):
                 active_var_btns.append(self.variant_overflow_label)
-            self._reflow_chip_pool(active_var_btns, self.variant_row_frames, usable)
+            self._reflow_chip_pool(active_var_btns, self.variant_row_frames, usable, self.variant_more)
 
     def _render_variant_chips(
         self,
@@ -1165,7 +1189,10 @@ class ExplorerTabWidgets:
         path = self.model.folder_path(eff_folder)
         show_raw = self._show_raw_path()
         result: list[tuple[str, str]] = []
-        for fid in path[:BREADCRUMB_SLOT_COUNT]:
+        if len(path) > BREADCRUMB_SLOT_COUNT:
+            result.append((path[-BREADCRUMB_SLOT_COUNT], "…"))
+            path = path[1 - BREADCRUMB_SLOT_COUNT:]
+        for fid in path:
             node = self.model.get_node(fid)
             if node is None:
                 continue
@@ -1292,6 +1319,8 @@ class ExplorerTabWidgets:
             lbl = self._breadcrumb_slot_labels[slot_idx]
             fid = self._breadcrumb_slot_targets[slot_idx]
             if lbl and fid:
+                if lbl == "…":
+                    return "Jump to the parent of the first visible folder."
                 if self._is_filtered() and fid == ROOT_ALL_ID:
                     return f"Widen active search results back to '{lbl}' (all CDN roots)."
                 return f"Jump directly to folder '{lbl}' without changing selection."
@@ -2474,6 +2503,11 @@ def build_explorer_tab(
     chip_toolbar_frame.grid(row=1, column=0, sticky="ew", pady=(0, 4))
     chip_toolbar_frame.columnconfigure(0, weight=1)
 
+    def make_overflow(parent: ttk.Frame) -> ttk.Menubutton:
+        more = ttk.Menubutton(parent, width=0)
+        more.configure(menu=tk.Menu(more, tearoff=False))
+        return more
+
     what_chip_container = ttk.Frame(chip_toolbar_frame, style="Card.TFrame")
     what_chip_container.grid(row=0, column=0, sticky="ew")
     what_row_frames = tuple(
@@ -2806,9 +2840,11 @@ def build_explorer_tab(
         chip_toolbar_frame=chip_toolbar_frame,
         what_chip_container=what_chip_container,
         what_row_frames=what_row_frames,
+        what_more=make_overflow(what_chip_container),
         what_chip_buttons=what_chip_buttons,
         variant_chip_container=variant_chip_container,
         variant_row_frames=variant_row_frames,
+        variant_more=make_overflow(variant_chip_container),
         variant_all_button=variant_all_button,
         variant_chip_buttons=variant_chip_buttons,
         variant_overflow_label=variant_overflow_label,

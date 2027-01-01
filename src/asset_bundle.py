@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import threading
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -25,7 +25,7 @@ from .process_control import ExternalProcessCancelledError
 from .story_deserializer import extract_story_command_texts
 from .typetree_provider import load_typetree_provider
 from .unity_text import (
-    CORPUS_EXTRACTION_BOUNDS,
+    CORPUS_EXTRACTION_BOUNDS,  # noqa: F401 - retained module export
     PREVIEW_EXTRACTION_BOUNDS,
     TextExtractionBounds,
     decode_text_asset_payload,
@@ -81,6 +81,11 @@ def _validate_unity_bundle_input(path: Path, raw_path: str = "") -> None:
         reason = "not a regular file"
     if reason:
         raise ValueError(f"Refusing to load non-Unity file with UnityPy ({reason}): {path.name}")
+
+
+def _object_declared_byte_size(obj: Any) -> int | None:
+    raw = obj.get("byte_size") if isinstance(obj, dict) else getattr(obj, "byte_size", None)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
 
 
 class BundleInspectionLimitError(RuntimeError):
@@ -386,6 +391,13 @@ class AssetBundle(AbstractManifestFile, FileContainer[BundleFile]):
                 text_truncation_reason = ""
                 payload_kind = ""
                 data = None
+                if object_type == "TextAsset":
+                    declared = _object_declared_byte_size(obj)
+                    if declared and raw_text_asset_payload_bytes + declared > max_japanese_text_bytes:
+                        raise BundleInspectionLimitError(
+                            f"Bundle {self.name} exceeded the ordinary raw TextAsset payload "
+                            f"budget of {max_japanese_text_bytes / (1024 * 1024):.1f} MiB before read."
+                        )
                 if object_type in {
                     "TextAsset", "Texture2D", "Sprite", "MonoBehaviour", "ScriptableObject"
                 }:

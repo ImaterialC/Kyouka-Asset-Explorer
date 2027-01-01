@@ -3,7 +3,7 @@ setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
 echo ========================================================
-echo   PriconneRe:TL - Kyouka: Asset Explorer [GUI]
+echo   PriconneRe:TL - Kyouka Asset Explorer [GUI]
 echo ========================================================
 
 set "PY_CMD="
@@ -14,7 +14,7 @@ where py >nul 2>&1
 if errorlevel 1 goto :check_default_ready
 for %%V in (3.12 3.13 3.11 3.14 3.10) do (
     if "!PY_CMD!"=="" (
-        py -%%V -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('requests') and u.find_spec('PIL') and u.find_spec('UnityPy')) else 1)" >nul 2>&1
+        py -%%V -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('requests') and u.find_spec('PIL') and u.find_spec('UnityPy') and u.find_spec('cryptography')) else 1)" >nul 2>&1
         if not errorlevel 1 (
             set "PY_CMD=py -%%V"
             set "FAST_READY=1"
@@ -24,7 +24,7 @@ for %%V in (3.12 3.13 3.11 3.14 3.10) do (
 if "!FAST_READY!"=="1" goto :launch_app
 
 :check_default_ready
-python -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('requests') and u.find_spec('PIL') and u.find_spec('UnityPy')) else 1)" >nul 2>&1
+python -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('requests') and u.find_spec('PIL') and u.find_spec('UnityPy') and u.find_spec('cryptography')) else 1)" >nul 2>&1
 if not errorlevel 1 (
     set "PY_CMD=python"
     set "FAST_READY=1"
@@ -65,12 +65,12 @@ echo [INFO] Using Python !PY_VER! [!PY_CMD!]
 
 REM 4. Ensure the core requests and Pillow packages are installed
 !PY_CMD! -c "import importlib.util as u; raise SystemExit(0 if (u.find_spec('requests') and u.find_spec('PIL')) else 1)" >nul 2>&1
-if not errorlevel 1 goto :check_unitypy
+if not errorlevel 1 goto :check_crypto
 
 echo [INFO] Installing core packages: requests and Pillow...
 !PY_CMD! -m pip install "requests>=2.31.0" "Pillow>=10.0.0"
 if errorlevel 1 goto :core_install_failed
-goto :check_unitypy
+goto :check_crypto
 
 :core_install_failed
 echo [ERROR] Unable to install core packages [requests / Pillow].
@@ -78,13 +78,25 @@ echo Check your internet connection or run: !PY_CMD! -m pip install requests Pil
 pause
 exit /b 1
 
+:check_crypto
+!PY_CMD! -c "import importlib.util as u; raise SystemExit(0 if u.find_spec('cryptography') else 1)" >nul 2>&1
+if not errorlevel 1 goto :check_unitypy
+echo [INFO] Installing cryptography for official 0003.cdb files...
+!PY_CMD! -m pip install "cryptography>=42.0.0"
+if errorlevel 1 goto :crypto_failed
+!PY_CMD! -c "import cryptography" >nul 2>&1
+if not errorlevel 1 goto :check_unitypy
+
+:crypto_failed
+echo [WARNING] Official 0003.cdb decryption requires cryptography^>=42.0.0. Continuing without it.
+
 :check_unitypy
 REM 5. Check/install UnityPy - the GUI still opens if this fails on Python 3.15+
 !PY_CMD! -c "import importlib.util as u; raise SystemExit(0 if u.find_spec('UnityPy') else 1)" >nul 2>&1
 if not errorlevel 1 goto :launch_app
 
 echo [INFO] Installing UnityPy for .unity3d extraction...
-!PY_CMD! -m pip install "UnityPy>=1.10.18"
+!PY_CMD! -m pip install "UnityPy==1.25.4"
 if errorlevel 1 goto :unitypy_install_failed
 !PY_CMD! -c "import UnityPy" >nul 2>&1
 if not errorlevel 1 goto :launch_app
@@ -108,7 +120,7 @@ echo ====================================================================
 echo.
 
 :launch_app
-echo [INFO] Launching Kyouka: Asset Explorer GUI [!PY_CMD!]...
+echo [INFO] Launching Kyouka Asset Explorer GUI [!PY_CMD!]...
 !PY_CMD! kyouka_asset_explorer.py --gui
 set "APP_EXIT=!ERRORLEVEL!"
 if not "!APP_EXIT!"=="0" (

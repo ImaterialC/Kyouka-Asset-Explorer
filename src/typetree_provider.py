@@ -520,11 +520,13 @@ class DummyDllTypeTreeGeneratorAdapter:
         inner_generator: Any,
         *,
         load_warnings: tuple[str, ...] = (),
+        unity_version: str = "",
     ) -> None:
         self._inner = inner_generator
         self._cache: dict[tuple[str, str], Any] = {}
         self._lock = threading.RLock()
         self.load_warnings = tuple(load_warnings)
+        self.unity_version = unity_version
 
     def get_nodes_up(self, assembly: str, fullname: str) -> Any:
         raw_assembly = str(assembly or "").strip()
@@ -678,7 +680,9 @@ class TypeTreeProvider:
                     cached = _GENERATOR_CACHE.get(cache_key)
                     if cached is not None:
                         _GENERATOR_CACHE.move_to_end(cache_key)
-                if cached is not None and _digests_match(dll_entries):
+                # load_typetree_provider verifies same-stamp rewrites. A held
+                # provider reuses only its own immutable fingerprint snapshot.
+                if cached is not None and self._file_digests:
                     return cached
 
             generator = TypeTreeGenerator(target_unity_ver)
@@ -720,21 +724,15 @@ class TypeTreeProvider:
 
             adapter = DummyDllTypeTreeGeneratorAdapter(
                 generator,
+                unity_version=target_unity_ver,
                 load_warnings=tuple(dll_warnings),
             )
             post_stamps = _stat_stamps_for_paths(dll_paths_only)
-            if post_stamps is not None:
-                post_key = (
-                    "dummydll",
-                    self.typetree_fingerprint,
-                    target_unity_ver,
-                    id(TypeTreeGenerator),
-                    post_stamps,
-                )
+            if self._file_digests and can_check_cache and post_stamps == stat_stamps:
                 with _CACHE_LOCK:
                     _cache_put(
                         _GENERATOR_CACHE,
-                        post_key,
+                        cache_key,
                         (adapter, tuple(dll_warnings)),
                         MAX_TYPETREE_GENERATOR_CACHE_ENTRIES,
                     )

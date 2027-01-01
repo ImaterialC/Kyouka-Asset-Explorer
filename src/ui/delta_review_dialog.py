@@ -1,8 +1,8 @@
 """Paginated Delta Update target review modal dialog.
 
 Must remain free of ``src.gui``, ``src.config``, ``src.dataminer``, ``PIL``,
-``pystray``, and ``UnityPy`` imports. Reuses ``DELTA_REVIEW_PAGE_SIZE`` and
-``delta_review_page_indices`` from ``src.ui.manifest_inspect_dialog``. Selection
+``pystray``, and ``UnityPy`` imports. Uses the manifest dialog's search fields and
+page limits. Selection
 changes, ``<Escape>``, and closing the dialog never dispatch downloads; only an
 explicit confirmation invokes the caller's callback.
 """
@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from tkinter import messagebox, ttk
 from typing import Any
 
-from .manifest_inspect_dialog import DELTA_REVIEW_PAGE_SIZE, delta_review_page_indices
+from .manifest_inspect_dialog import DELTA_REVIEW_PAGE_SIZE, MAX_PAGE_SIZE
 from .palette import COLORS
 
 
@@ -66,13 +66,32 @@ class DeltaReviewDialog:
         on_info: Callable[[str, str, tk.Misc], None] | None = None,
         colors: Mapping[str, str] = COLORS,
         page_size: int = DELTA_REVIEW_PAGE_SIZE,
+        search_debounce_ms: int | None = None,
         grab: bool = True,
     ) -> None:
         self._targets: tuple[Any, ...] = tuple(targets)
+        self._search_haystacks = tuple(
+            " ".join(str(value) for value in (
+                getattr(target, "asset_name", "") or getattr(target, "name", ""),
+                getattr(target, "manifest_name", ""),
+                getattr(target, "kind", ""),
+                getattr(target, "cdn_path", "") or getattr(target, "raw_path", ""),
+                getattr(target, "reason", ""),
+                *getattr(target, "tags", ()),
+                *getattr(target, "evidence", ()),
+            )).casefold()
+            for target in self._targets
+        )
+        if search_debounce_ms is None:
+            search_debounce_ms = 0 if len(self._targets) <= 1_000 else 140
+        self._search_debounce_ms = max(0, int(search_debounce_ms))
+        self._search_after_id: str | None = None
+        self._query = ""
+        self._matches: Sequence[int] = range(len(self._targets))
         self._format_bytes = format_bytes
         self._on_confirm_selected = on_confirm_selected
         self._on_info = on_info
-        self._page_size = max(1, int(page_size))
+        self._page_size = max(1, min(MAX_PAGE_SIZE, int(page_size)))
         self._selected_indexes: set[int] = set(range(len(self._targets)))
         self._selected_total_bytes: int = sum(
             getattr(target, "size", 0) for target in self._targets
@@ -90,8 +109,11 @@ class DeltaReviewDialog:
                 )
             )
         self.win.title("Delta Update — Review Targets")
-        self.win.geometry("1240x700")
-        self.win.minsize(900, 520)
+        screen_w, screen_h = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        width = min(1240, max(1, screen_w - 40))
+        height = min(700, max(1, screen_h - 80))
+        self.win.geometry(f"{width}x{height}")
+        self.win.minsize(min(900, width), min(520, height))
         self.win.configure(bg=colors["bg"])
         self.win.transient(parent)
         self.win.columnconfigure(0, weight=1)
@@ -117,7 +139,7 @@ class DeltaReviewDialog:
             text=notes,
             style="Muted.TLabel",
             justify="left",
-            wraplength=1160,
+            wraplength=max(300, width - 80),
         ).pack(fill="x", anchor="w")
 
         filter_frame = ttk.Frame(self.win, style="Card.TFrame", padding=(8, 6))
@@ -228,6 +250,8 @@ class DeltaReviewDialog:
             0,
             parent.winfo_rooty() + (parent.winfo_height() - self.win.winfo_height()) // 2,
         )
+        x = min(x, screen_w - width)
+        y = min(y, screen_h - height)
         self.win.geometry(f"+{x}+{y}")
         if grab:
             self.win.grab_set()
@@ -281,12 +305,21 @@ class DeltaReviewDialog:
 
     def render_page(self) -> None:
         """Render the bounded current page while preserving full-set selection."""
-        indices, current_page, page_count, match_count = delta_review_page_indices(
-            self._targets,
-            self.search_var.get(),
-            self._current_page,
-            self._page_size,
-        )
+        self._cancel_search()
+        if self._disposed:
+            return
+        query = self.search_var.get().strip().casefold()
+        if query != self._query:
+            self._matches = (
+                [i for i, text in enumerate(self._search_haystacks) if query in text]
+                if query else range(len(self._targets))
+            )
+            self._query = query
+        match_count = len(self._matches)
+        page_count = (match_count + self._page_size - 1) // self._page_size
+        current_page = max(0, min(self._current_page, page_count - 1))
+        start = current_page * self._page_size
+        indices = self._matches[start:start + self._page_size]
         self._current_page = current_page
         existing_rows = self.tree.get_children()
         if existing_rows:
@@ -324,8 +357,24 @@ class DeltaReviewDialog:
         self._current_page += offset
         self.render_page()
 
+    def _cancel_search(self) -> None:
+        if self._search_after_id is not None:
+            try:
+                self.win.after_cancel(self._search_after_id)
+            except (tk.TclError, AttributeError):
+                pass
+            self._search_after_id = None
+
     def _on_search_changed(self, *_: Any) -> None:
         self._current_page = 0
+        self._cancel_search()
+        if self._search_debounce_ms:
+            self._search_after_id = self.win.after(self._search_debounce_ms, self._run_search)
+        else:
+            self.render_page()
+
+    def _run_search(self) -> None:
+        self._search_after_id = None
         self.render_page()
 
     def set_all(self, selected: bool) -> None:
@@ -403,6 +452,7 @@ class DeltaReviewDialog:
         if self._disposed:
             return
         self._disposed = True
+        self._cancel_search()
         if self._tooltip_after_id is not None:
             try:
                 self.win.after_cancel(self._tooltip_after_id)

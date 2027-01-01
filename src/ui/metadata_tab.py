@@ -127,6 +127,18 @@ def apply_metadata_availability(
     if available:
         if notice_label is not None:
             notice_label.grid_remove()
+        try:
+            if count_var is not None and count_var.get() == METADATA_DB_MISSING_COUNT:
+                count_var.set("Master DB ready — choose a category and search.")
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            if detail_text is not None and detail_text.get("1.0", "end-1c") == METADATA_DB_MISSING_DETAIL:
+                write_metadata_detail(
+                    detail_text, "Select a matching database record to inspect its complete fields."
+                )
+        except (tk.TclError, AttributeError):
+            pass
     else:
         if notice_var is not None:
             notice_var.set(METADATA_DB_MISSING_NOTICE)

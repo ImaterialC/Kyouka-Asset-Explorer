@@ -23,11 +23,11 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +36,7 @@ from typing import Any
 from . import __version__
 from .cdb_anchor_map import (
     MASTER_ADAPTER_ANCHOR_SPECS,
+    SINGLE_COPY_AUTO_MIN_MATCHED_SPECS,
     TableAnchorSpec,
     _canonical_pk_columns,
     _validate_unique_anchor_specs,
@@ -46,6 +47,7 @@ from .coneshell_v3 import (
     V3_MAGIC,
     CdbError,
     ReadLimits,
+    _hash_staged_file,
     _is_reparse_or_symlink,
     _paths_alias,
     _reject_link_components,
@@ -57,9 +59,10 @@ from .path_safety import build_sqlite_file_uri
 
 MASTER_CDB_PROVENANCE_FILENAME = "cdb_master_provenance.json"
 ADAPTER_SCHEMA_VERSION = 3
+RESOLVER_ALGORITHM_REVISION = 2
 
 # Exactly one member of each of the 380 previous pairs survives in 10072000.
-# Pin the entire v1 table inventory while allowing row updates.
+# Recognize that inventory directly; other patches use structural evidence.
 _SINGLE_COPY_INVENTORY_SHA256 = "f6a3e7f13fb13608c4df17964c5443f96c450d9495e47b96b7b40f262d9e57e2"
 _BATCH_SIZE = 2000
 _CANONICAL_SQLITE_AFFINITIES = frozenset({"INTEGER", "TEXT", "BLOB", "REAL", "NUMERIC"})
@@ -165,6 +168,8 @@ def compute_adapter_contract_sha256(
     resolved_specs = MASTER_ADAPTER_ANCHOR_SPECS if anchor_specs is None else anchor_specs
     payload = {
         "adapter_schema_version": ADAPTER_SCHEMA_VERSION,
+        "resolver_algorithm_revision": RESOLVER_ALGORITHM_REVISION,
+        "single_copy_auto_min_matched_specs": SINGLE_COPY_AUTO_MIN_MATCHED_SPECS,
         "specs": [
             {
                 "logical_name": spec.logical_name,
@@ -312,7 +317,9 @@ def _create_unique_temp(destination: Path, *, suffix: str) -> Path:
     return Path(temp_name)
 
 
-def _open_readonly_source(sqlite_path: Path, limits: ReadLimits) -> sqlite3.Connection:
+def _open_readonly_source(
+    sqlite_path: Path, limits: ReadLimits, *, immutable: bool = True
+) -> tuple[sqlite3.Connection, dict[str, int]]:
     _reject_link_components(sqlite_path)
     st = sqlite_path.lstat()
     if _is_reparse_or_symlink(sqlite_path) or not stat.S_ISREG(st.st_mode):
@@ -320,7 +327,7 @@ def _open_readonly_source(sqlite_path: Path, limits: ReadLimits) -> sqlite3.Conn
             "Decoded SQLite input must be a regular non-symlink file.",
             stage="input_read",
         )
-    conn = sqlite3.connect(_sqlite_uri(sqlite_path), uri=True)
+    conn = sqlite3.connect(_sqlite_uri(sqlite_path, immutable=immutable), uri=True)
     ticks = {"count": 0}
 
     def _progress() -> int:
@@ -334,7 +341,7 @@ def _open_readonly_source(sqlite_path: Path, limits: ReadLimits) -> sqlite3.Conn
         conn.set_progress_handler(None, 0)
         conn.close()
         raise
-    return conn
+    return conn, ticks
 
 
 def _read_existing_provenance(provenance_path: Path) -> dict[str, Any] | None:
@@ -440,7 +447,11 @@ def _can_reuse_existing(
     return prov
 
 
+# Mandatory tables must resolve and copy. Baseline optional tables tolerate
+# absence only. Only explicitly isolated optional specs may also skip a
+# local mapping or projection failure. Shared SQLite/I/O errors always abort.
 _LOCAL_MAPPING_FAILURES = frozenset({
+    "unexpected_copy_count", "mapping_review_required",
     "ambiguous_mapping", "secondary_anchor_miss", "no_matching_table",
     "missing_twin", "divergent_twins", "physical_table_collision",
 })
@@ -600,6 +611,7 @@ def _copy_resolved_tables_to_derived(
     anchor_report: dict[str, Any],
     specs: Sequence[TableAnchorSpec],
     limits: ReadLimits,
+    immutable: bool = True,
 ) -> None:
     try:
         validated_specs = _validate_unique_anchor_specs(specs, stage="schema_build")
@@ -607,14 +619,16 @@ def _copy_resolved_tables_to_derived(
         raise CdbMasterAdapterError(str(exc), stage=exc.stage, code=exc.code) from exc
 
     resolved_tables: dict[str, dict[str, Any]] = anchor_report["resolved_tables"]
-    source_conn = _open_readonly_source(source_sqlite, limits)
-    dest_conn = sqlite3.connect(staged_dest)
+    source_conn = dest_conn = None
     try:
+        source_conn, ticks = _open_readonly_source(source_sqlite, limits, immutable=immutable)
+        dest_conn = sqlite3.connect(str(staged_dest), isolation_level=None)
         dest_conn.execute("PRAGMA journal_mode = DELETE")
         dest_conn.execute("PRAGMA synchronous = NORMAL")
         dest_conn.execute("BEGIN")
 
         for spec in validated_specs:
+            ticks["count"] = 0
             info = resolved_tables.get(spec.logical_name)
             if info is None:
                 if not spec.optional or anchor_report["table_statuses"].get(spec.logical_name) != "optional_missing":
@@ -628,25 +642,50 @@ def _copy_resolved_tables_to_derived(
             dest_conn.execute("SAVEPOINT optional_projection")
             try:
                 _copy_projection(source_conn, dest_conn, spec, info)
-            except _ProjectionMismatch:
+            except (_ProjectionMismatch, sqlite3.IntegrityError) as exc:
                 dest_conn.execute("ROLLBACK TO optional_projection")
-                _skip_projection(anchor_report, spec.logical_name, "schema_build", "projection_mismatch")
-            dest_conn.execute("RELEASE optional_projection")
+                dest_conn.execute("RELEASE optional_projection")
+                reason = (
+                    "projection_mismatch"
+                    if isinstance(exc, _ProjectionMismatch)
+                    else "projection_integrity_error"
+                )
+                _skip_projection(anchor_report, spec.logical_name, "schema_build", reason)
+            else:
+                dest_conn.execute("RELEASE optional_projection")
 
-        dest_conn.commit()
+        dest_conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise CdbMasterAdapterError(
+            f"Derived SQLite copy failed: {exc}", stage="schema_build"
+        ) from exc
     finally:
-        try:
-            dest_conn.close()
-        except sqlite3.Error:
-            pass
-        try:
-            source_conn.set_progress_handler(None, 0)
-        except sqlite3.Error:
-            pass
-        try:
-            source_conn.close()
-        except sqlite3.Error:
-            pass
+        if dest_conn is not None:
+            with suppress(sqlite3.Error):
+                if dest_conn.in_transaction:
+                    dest_conn.execute("ROLLBACK")
+            with suppress(sqlite3.Error):
+                dest_conn.close()
+        if source_conn is not None:
+            with suppress(sqlite3.Error):
+                source_conn.close()
+
+
+def _external_wal_digest(source: Path, limits: ReadLimits) -> str | None:
+    """A committed WAL may change the visible data without changing the main file."""
+    wal = source.with_name(source.name + "-wal")
+    try:
+        info = wal.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode) and not info.st_size and not _is_reparse_or_symlink(wal):
+        return None
+    try:
+        return _hash_staged_file(wal, limits)[1]
+    except CdbError as exc:
+        raise CdbMasterAdapterError(
+            f"Cannot verify SQLite WAL: {exc}", stage="input_immutability"
+        ) from exc
 
 
 def build_derived_master_db(
@@ -707,6 +746,45 @@ def build_derived_master_db(
     target_db = raw_target_db.resolve()
     prov_path = raw_prov_path.resolve()
 
+    # The updater itself calls this adapter with the same target already locked.
+    from .db_updater import DatabaseUpdateError, _master_db_update_lock
+
+    try:
+        with _master_db_update_lock(target_db):
+            return _build_derived_master_db_locked(
+                source, target_db, prov_path,
+                truth_version=truth_version, certificate_path=certificate_path,
+                tally_path=tally_path, skip_signature=skip_signature,
+                expected_size=expected_size, expected_md5=expected_md5,
+                expected_sha256=expected_sha256, force=force,
+                anchor_specs=anchor_specs, limits=limits,
+            )
+    except (DatabaseUpdateError, OSError) as exc:
+        raise CdbMasterAdapterError(
+            f"Cannot write derived Master DB: {exc}", stage="atomic_output_write"
+        ) from exc
+    except CdbError as exc:
+        raise CdbMasterAdapterError(str(exc), stage=exc.stage, code=exc.code) from exc
+
+
+def _build_derived_master_db_locked(
+    source: Path,
+    target_db: Path,
+    prov_path: Path,
+    *,
+    truth_version: int | str | None,
+    certificate_path: str | Path | None,
+    tally_path: str | Path | None,
+    skip_signature: bool,
+    expected_size: int | None,
+    expected_md5: str | None,
+    expected_sha256: str | None,
+    force: bool,
+    anchor_specs: Sequence[TableAnchorSpec] | None,
+    limits: ReadLimits,
+) -> DerivedMasterDbResult:
+    from .db_updater import _write_atomic_backup
+
     resolved_specs = MASTER_ADAPTER_ANCHOR_SPECS if anchor_specs is None else anchor_specs
     try:
         validated_specs = _validate_unique_anchor_specs(resolved_specs, stage="anchor_resolution")
@@ -714,8 +792,22 @@ def build_derived_master_db(
         raise CdbMasterAdapterError(str(exc), stage=exc.stage, code=exc.code) from exc
     expected_contract_sha256 = compute_adapter_contract_sha256(validated_specs)
 
-    source_kind = _detect_input_kind(source)
-    input_sha256_before = _sha256_file(source)
+    try:
+        source_kind = _detect_input_kind(source)
+        immutable = source_kind == "cdb_v3"
+        if not immutable:
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = source.with_name(source.name + suffix)
+                _reject_link_components(sidecar)
+                if _paths_alias(sidecar, target_db) or _paths_alias(sidecar, prov_path):
+                    raise CdbMasterAdapterError(
+                        "Derived output would overwrite an input SQLite sidecar.",
+                        stage="path_safety", code="path_alias",
+                    )
+        wal_digest = None if immutable else _external_wal_digest(source, limits)
+        input_sha256_before = _sha256_file(source)
+    except OSError as exc:
+        raise CdbMasterAdapterError(f"Cannot read source: {exc}", stage="input_read") from exc
 
     if expected_size is not None:
         if isinstance(expected_size, bool) or int(expected_size) <= 0:
@@ -758,7 +850,9 @@ def build_derived_master_db(
         force=force,
         expected_contract_sha256=expected_contract_sha256,
     )
-    if reused_prov is not None:
+    if reused_prov is not None and reused_prov.get("source_wal_sha256") == wal_digest:
+        if not immutable and _external_wal_digest(source, limits) != wal_digest:
+            raise CdbMasterAdapterError("Source WAL changed during reuse.", stage="input_immutability")
         return DerivedMasterDbResult(
             derived_db_path=target_db,
             provenance_path=prov_path,
@@ -777,6 +871,7 @@ def build_derived_master_db(
     staged_prov: Path | None = None
     backup_db: Path | None = None
     temp_decode_dir: tempfile.TemporaryDirectory[str] | None = None
+    failure: BaseException | None = None
 
     try:
         warnings: list[str] = []
@@ -830,7 +925,7 @@ def build_derived_master_db(
             active_sqlite_path = decoded_sqlite_path
         else:
             try:
-                validate_obfuscated_sqlite(source, limits)
+                validate_obfuscated_sqlite(source, limits, immutable=False)
             except CdbError as exc:
                 raise CdbMasterAdapterError(str(exc), stage=exc.stage, code=exc.code) from exc
             decoded_sqlite_sha256 = input_sha256_before
@@ -840,9 +935,9 @@ def build_derived_master_db(
             anchor_report = resolve_cdb_anchor_map(
                 active_sqlite_path,
                 anchor_specs=validated_specs,
-                single_copy_inventory_sha256=(
-                    _SINGLE_COPY_INVENTORY_SHA256 if anchor_specs is None else None
-                ),
+                single_copy_inventory_sha256=_SINGLE_COPY_INVENTORY_SHA256,
+                copy_layout="auto",
+                immutable=immutable,
                 limits=limits,
             )
         except CdbError as exc:
@@ -856,11 +951,12 @@ def build_derived_master_db(
             staged_db,
             anchor_report=anchor_report,
             specs=validated_specs,
+            immutable=immutable,
             limits=limits,
         )
 
         warnings.extend(anchor_report["warnings"])
-        warnings = [w if w.isascii() else "Non-ASCII diagnostic omitted." for w in warnings]
+        warnings = [w.encode("ascii", "backslashreplace").decode("ascii") for w in warnings]
         ok, val_msg, table_count = _validate_derived_database(staged_db)
         if not ok:
             raise CdbMasterAdapterError(
@@ -874,6 +970,8 @@ def build_derived_master_db(
 
         # Invariant 149-F8: input .cdb / .sqlite must remain byte-identical.
         input_sha256_after = _sha256_file(source)
+        if not immutable and _external_wal_digest(source, limits) != wal_digest:
+            raise CdbMasterAdapterError("Source WAL changed during build.", stage="input_immutability")
         if input_sha256_after != input_sha256_before:
             raise CdbMasterAdapterError(
                 "Input file SHA-256 changed unexpectedly during read-only derivation.",
@@ -909,6 +1007,11 @@ def build_derived_master_db(
             "schema_version": 1,
             "adapter_schema_version": ADAPTER_SCHEMA_VERSION,
             "adapter_contract_sha256": expected_contract_sha256,
+            "resolver_algorithm_revision": RESOLVER_ALGORITHM_REVISION,
+            "copy_layout_mode": anchor_report["copy_layout_mode"],
+            "layout_detection_reason": anchor_report["layout_detection_reason"],
+            "v1_inventory_sha256": anchor_report["v1_inventory_sha256"],
+            "source_wal_sha256": wal_digest,
             "application_version": __version__,
             "provider": "official_cdb",
             "derived_db_filename": target_db.name,
@@ -929,31 +1032,38 @@ def build_derived_master_db(
         }
 
         staged_prov = _create_unique_temp(prov_path, suffix=".tmp")
-        staged_prov.write_text(
-            json.dumps(provenance, indent=2, ensure_ascii=True) + "\n",
-            encoding="utf-8",
-        )
+        with staged_prov.open("w", encoding="utf-8") as stream:
+            json.dump(provenance, stream, indent=2, ensure_ascii=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
 
-        previous_existed = target_db.is_file()
-        if previous_existed:
+        if target_db.is_file():
             backup_db = _create_unique_temp(target_db, suffix=".bak")
-            shutil.copy2(target_db, backup_db)
+            _write_atomic_backup(target_db, backup_db)
 
         os.replace(staged_db, target_db)
         staged_db = None
         try:
             os.replace(staged_prov, prov_path)
             staged_prov = None
-        except Exception as prov_exc:
-            if previous_existed and backup_db is not None and backup_db.is_file():
-                # Restore directly, retaining the backup if the filesystem rejects rollback.
-                restore_path, backup_db = backup_db, None
-                os.replace(restore_path, target_db)
-            else:
-                target_db.unlink(missing_ok=True)
+        except OSError as prov_exc:
+            restore_path, backup_db = backup_db, None
+            try:
+                if restore_path is not None:
+                    os.replace(restore_path, target_db)
+                else:
+                    target_db.unlink(missing_ok=True)
+            except OSError as rollback_exc:
+                recovery = f" Backup retained at {restore_path}." if restore_path else ""
+                raise CdbMasterAdapterError(
+                    f"Provenance promotion failed: {prov_exc}. "
+                    f"DB rollback failed: {rollback_exc}.{recovery}",
+                    stage="atomic_output_write",
+                ) from rollback_exc
             raise CdbMasterAdapterError(
                 f"Failed to promote provenance sidecar; derived DB rolled back: {prov_exc}",
-                stage="provenance_write",
+                stage="atomic_output_write",
             ) from prov_exc
 
         return DerivedMasterDbResult(
@@ -969,15 +1079,23 @@ def build_derived_master_db(
             derived_db_sha256=derived_db_sha256,
             warnings=tuple(warnings),
         )
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        if temp_decode_dir is not None:
-            temp_decode_dir.cleanup()
-        if staged_db is not None:
-            staged_db.unlink(missing_ok=True)
-        if staged_prov is not None:
-            staged_prov.unlink(missing_ok=True)
-        if backup_db is not None:
-            backup_db.unlink(missing_ok=True)
+        # Attempt all cleanups, preserving any primary promotion/restore error.
+        try:
+            with ExitStack() as cleanup:
+                if temp_decode_dir is not None:
+                    cleanup.callback(temp_decode_dir.cleanup)
+                for path in (staged_db, staged_prov, backup_db):
+                    if path is not None:
+                        cleanup.callback(path.unlink, missing_ok=True)
+        except OSError as cleanup_exc:
+            if failure is None:
+                raise
+            if hasattr(failure, "add_note"):
+                failure.add_note(f"Staging cleanup also failed: {cleanup_exc}")
 
 
 __all__ = [

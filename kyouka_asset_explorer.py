@@ -30,16 +30,37 @@ def prepare_portable_data() -> None:
         raise SystemExit(1) from exc
 
 
+def _configure_console_streams(*, force_utf8: bool = False) -> None:
+    """Configure stdout/stderr safely for Windows CP932 TTYs and piped/JSON runs."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            is_tty = bool(stream.isatty())
+        except (AttributeError, ValueError, OSError):
+            is_tty = False
+        try:
+            if force_utf8 or not is_tty:
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> None:
+    args = list(sys.argv[1:] if argv is None else argv)
+    _configure_console_streams(force_utf8="--json" in args)
     from priconne_asset_extractor import main as launch
-    launch(argv)
+    launch(args)
 
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    _configure_console_streams(force_utf8="--json" in sys.argv[1:])
     if getattr(sys, "frozen", False):
-        for stream in (sys.stdout, sys.stderr):
-            if stream is not None and not stream.isatty():
-                stream.reconfigure(encoding="utf-8", errors="replace")
         prepare_portable_data()
     main()

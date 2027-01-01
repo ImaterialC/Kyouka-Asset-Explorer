@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -225,7 +226,7 @@ def extract_translation_entries(
 # Full-width forms matter for locales where those characters can be interpreted
 # as formula operators by spreadsheet applications.
 _SPREADSHEET_FORMULA_PREFIX_RE = re.compile(
-    r"^[\s\x00-\x20\uFEFF]*(?:[=+\-@＝＋－＠]|\t|\r|\n|\x00)"
+    r"^[\s\x00-\x20\uFEFF\u200b-\u200f\u202a-\u202e\u2060-\u2069]*(?:[=+\-@＝＋－＠]|\t|\r|\n|\x00)"
 )
 
 
@@ -308,8 +309,6 @@ def _is_redirect(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    except OSError:
-        return False
     if stat.S_ISLNK(info.st_mode):
         return True
     attrs = getattr(info, "st_file_attributes", 0)
@@ -327,14 +326,16 @@ def _is_game_dir(path: Path) -> bool:
     return False
 
 
-def _validate_jsonl_destination(destination: Path | str, *, overwrite: bool) -> Path:
+def validate_export_destination(
+    destination: Path | str, *, overwrite: bool, label: str = "Output"
+) -> Path:
     raw = os.fspath(destination) if isinstance(destination, Path) else str(destination or "")
     if not raw or not raw.strip() or "\x00" in raw:
-        raise ValueError("JSONL output path is empty or contains a NUL byte.")
+        raise ValueError(f"{label} path is empty or contains a NUL byte.")
     expanded = Path(raw).expanduser()
     if ".." in expanded.parts:
         raise ValueError(f"Parent traversal ('..') is not allowed in output path: {raw!r}")
-    dest = expanded if expanded.is_absolute() else Path.cwd() / expanded
+    dest = expanded.absolute()
     for ancestor in (*reversed(dest.parents), dest):
         if _is_redirect(ancestor):
             raise ValueError(f"Refusing symlink or reparse point destination: {ancestor}")
@@ -346,6 +347,38 @@ def _validate_jsonl_destination(destination: Path | str, *, overwrite: bool) -> 
         if not overwrite:
             raise FileExistsError(f"Output file already exists: {dest}")
     return dest
+
+
+def commit_staged_export_file(tmp_path: Path, dest: Path, *, overwrite: bool) -> None:
+    """Promote a sibling stage. Exclusive copy reserves the name before streaming."""
+    if overwrite:
+        validate_export_destination(dest, overwrite=True)
+        os.replace(tmp_path, dest)
+        return
+    if os.name == "nt":
+        os.rename(tmp_path, dest)
+        return
+    try:
+        os.link(tmp_path, dest)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP,
+            errno.ENOSYS, errno.ENOTSUP, errno.EINVAL,
+        }:
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(dest, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as target, tmp_path.open("rb") as source:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+    tmp_path.unlink(missing_ok=True)
 
 
 def write_translation_entries_jsonl(
@@ -360,7 +393,7 @@ def write_translation_entries_jsonl(
     points, and game directories before creating parent folders or staging, and
     enforces atomic no-clobber promotion when ``overwrite=False``.
     """
-    dest = _validate_jsonl_destination(destination, overwrite=overwrite)
+    dest = validate_export_destination(destination, overwrite=overwrite, label="JSONL output")
     dest.parent.mkdir(parents=True, exist_ok=True)
     if _is_redirect(dest.parent) or _is_game_dir(dest.parent):
         raise ValueError(f"Refusing linked or game parent directory: {dest.parent}")
@@ -369,7 +402,6 @@ def write_translation_entries_jsonl(
         prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent
     )
     tmp_path = Path(tmp_name)
-    promoted = False
     count = 0
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -385,39 +417,10 @@ def write_translation_entries_jsonl(
             stream.flush()
             os.fsync(stream.fileno())
 
-        if overwrite:
-            if _is_redirect(dest):
-                raise ValueError(f"Refusing symlink or reparse point destination: {dest}")
-            if os.path.lexists(dest) and dest.is_dir():
-                raise IsADirectoryError(f"Output path is a directory: {dest}")
-            os.replace(tmp_path, dest)
-            promoted = True
-        elif os.name == "nt":
-            os.rename(tmp_path, dest)
-            promoted = True
-        else:
-            try:
-                os.link(tmp_path, dest)
-                os.unlink(tmp_path)
-                promoted = True
-            except FileExistsError:
-                raise
-            except OSError as exc:
-                if exc.errno not in {
-                    errno.EPERM,
-                    errno.EXDEV,
-                    errno.EOPNOTSUPP,
-                    errno.ENOSYS,
-                }:
-                    raise
-                if os.path.lexists(dest):
-                    raise FileExistsError(f"Output file already exists: {dest}") from exc
-                os.replace(tmp_path, dest)
-                promoted = True
+        commit_staged_export_file(tmp_path, dest, overwrite=overwrite)
         return count
     finally:
-        if not promoted:
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
 
 
 __all__ = [
@@ -427,6 +430,8 @@ __all__ = [
     "contains_japanese_text",
     "extract_translation_entries",
     "spreadsheet_safe_cell",
+    "validate_export_destination",
+    "commit_staged_export_file",
     "TRANSLATION_TABLE_FIELDS",
     "write_translation_entries_jsonl",
     "write_translation_entries_table",

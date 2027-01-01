@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ..glossary import ASSET_GLOSSARY
 from ..intent_resolver import FACET_ORDER, FACET_SPECS, IntentResolver
-from .explorer_tab import (
+from .palette import (
     DEFAULT_EXPLORER_BORDER_COLOR,
     DEFAULT_EXPLORER_SURFACE_COLOR,
     build_bordered_tree_frame,
@@ -564,10 +564,11 @@ def build_glossary_aliases_panel(
             btn_reload_aliases,
             lambda _e: "Reload user_aliases.json and refresh Glossary, Explorer, and Metadata alias caches together.",
         )
+        status_var = widgets.status_var
         bind_tooltip(
             status_label,
             lambda _e: str(
-                widgets.status_var.get()
+                status_var.get()
                 or "Search Aliases and Event Registry summary and provenance notices."
             ),
         )

@@ -8,6 +8,9 @@ assets/kyouka.ico file takes precedence when supplied by the project owner.
 """
 from __future__ import annotations
 
+import math
+import os
+import stat
 import tempfile
 import tkinter as tk
 from pathlib import Path
@@ -69,13 +72,52 @@ def _create_icon_image(size: int = 256):
     outer, inner = p(26), p(11)
     points = []
     for i in range(10):
-        import math
-
         angle = -math.pi / 2 + i * math.pi / 5
         radius = outer if i % 2 == 0 else inner
         points.append((cx + int(math.cos(angle) * radius), cy + int(math.sin(angle) * radius)))
     draw.polygon(points, fill="#E7C46B", outline="#514866")
     return image
+
+
+def _icon_cache_size(path: Path) -> int | None:
+    """Return zero for absent files and refuse links or special files."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISREG(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return None
+    return info.st_size
+
+
+def _apply_cached_icon(window: tk.Misc, image) -> None:
+    icon_path = Path(tempfile.gettempdir()) / "kyouka_asset_explorer_icon.ico"
+    size = _icon_cache_size(icon_path)
+    if size is None:
+        return
+    if size:
+        try:
+            window.iconbitmap(default=str(icon_path))
+            return
+        except (tk.TclError, OSError):
+            pass
+
+    fd, staging = tempfile.mkstemp(dir=icon_path.parent, suffix=".ico")
+    try:
+        with os.fdopen(fd, "w+b") as stream:
+            image.save(
+                stream, format="ICO",
+                sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)],
+            )
+        if _icon_cache_size(icon_path) is None:
+            return
+        os.replace(staging, icon_path)
+    finally:
+        Path(staging).unlink(missing_ok=True)
+    if _icon_cache_size(icon_path):
+        window.iconbitmap(default=str(icon_path))
 
 
 def apply_window_icon(window: tk.Misc) -> None:
@@ -109,14 +151,11 @@ def apply_window_icon(window: tk.Misc) -> None:
         )
         window.iconphoto(True, _ICON_REF)
         if is_win32:
-            icon_path = Path(tempfile.gettempdir()) / "kyouka_asset_explorer_icon.ico"
-            if not icon_path.is_file():
-                image.save(
-                    icon_path,
-                    format="ICO",
-                    sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-                )
-            window.iconbitmap(default=str(icon_path))
+            try:
+                _apply_cached_icon(window, image)
+            except (tk.TclError, OSError, ValueError):
+                # Keep the working PhotoImage when the cache is unavailable.
+                pass
         setattr(window, "_kyouka_icon_ref", _ICON_REF)
         return
     except Exception:

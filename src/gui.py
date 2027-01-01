@@ -22,7 +22,7 @@ import tkinter as tk
 import weakref
 import webbrowser
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -147,6 +147,7 @@ from .preset_store import (
     PresetStoreError,
     delete_user_preset,
     load_user_presets,
+    normalize_cdn_path_filter,
     save_user_preset,
 )
 from .progress_telemetry import (
@@ -563,19 +564,36 @@ def _compute_clamped_window_geometry(screen_w: int, screen_h: int) -> tuple[int,
 def _bind_inventory_filter(
     win: tk.Toplevel, tree: ttk.Treeview, variable: tk.StringVar, refill: Callable[[], None]
 ) -> Callable[[], None]:
-    def refresh(*_args: Any) -> None:
+    pending: str | None = None
+
+    def cancel_pending() -> None:
+        nonlocal pending
+        if pending is not None:
+            with suppress(tk.TclError):
+                win.after_cancel(pending)
+            pending = None
+
+    def refresh() -> None:
+        nonlocal pending
+        pending = None
         try:
             if tree.winfo_exists():
                 refill()
         except tk.TclError:
             return
 
-    token = variable.trace_add("write", refresh)
+    def schedule(*_args: Any) -> None:
+        nonlocal pending
+        cancel_pending()
+        pending = win.after(120, refresh)
+
+    token = variable.trace_add("write", schedule)
 
     def cleanup(event: tk.Event | None = None) -> None:
         nonlocal token
         if not token or (event is not None and event.widget is not win):
             return
+        cancel_pending()
         try:
             variable.trace_remove("write", token)
         except (tk.TclError, ValueError):
@@ -665,6 +683,12 @@ def _format_atlas_result_rows(operation: str, details: Sequence[Mapping[str, Any
     return rows
 
 
+@dataclass(frozen=True)
+class _RunScopedPayload:
+    run_token: int
+    data: Any
+
+
 class KyoukaAssetExplorerApp:
     """Main Tkinter desktop application for Kyouka Asset Explorer."""
 
@@ -687,11 +711,13 @@ class KyoukaAssetExplorerApp:
         self._dm: Dataminer | None = None
         self._dm_lock = threading.Lock()
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=5000)
+        self._ui_log_queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=5000)
         # Completion, failure, and version events are control signals; unlike
         # progress/log updates, they must never be evicted by queue backpressure.
         self._ui_control_queue: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         self._ui_drop_lock = threading.Lock()
         self._dropped_ui_events = 0
+        self._dropped_log_events = 0
         self._cancel_event = RunCancellation()
         self._worker_thread: threading.Thread | None = None
         self._busy: bool = False
@@ -748,6 +774,7 @@ class KyoukaAssetExplorerApp:
         self._automatic_probe: _StartupProbe | None = None
         self._automatic_thread: threading.Thread | None = None
         self._refresh_requested = False
+        self._probe_retry_after_id: str | None = None
         self._pending_probe: _StartupProbe | None = None
         self._version_guard_depth = 0
         self._delta_review = None
@@ -844,9 +871,16 @@ class KyoukaAssetExplorerApp:
     def _bind_tooltip_provider(
         self, widget: tk.Widget, provider: Callable[[Any], str]
     ) -> HoverTooltip | None:
-        """Bind HoverTooltip idempotently and store the explicit provider for lookup/testing."""
+        """Keep the provider on the widget so closures cannot pin weak registry keys."""
         registry = self._ensure_tooltip_registry()
-        registry[widget] = provider
+        target = weakref.ref(widget)
+
+        def lookup(event: Any) -> str:
+            owner = target()
+            return owner._kyouka_text_provider(event) if owner is not None else ""
+
+        widget._kyouka_text_provider = provider
+        registry[widget] = lookup
         existing = getattr(widget, "_kyouka_tooltip_instance", None)
         if getattr(widget, "_kyouka_tooltip_attached", False):
             if existing is not None:
@@ -859,11 +893,13 @@ class KyoukaAssetExplorerApp:
         registry = self._ensure_tooltip_registry()
         registry[widget] = text
         if not getattr(widget, "_kyouka_tooltip_attached", False):
-            HoverTooltip(
-                widget,
-                lambda _event, target=widget: self._tooltip_widget_text(target),
-                delay_ms=90,
-            )
+            target = weakref.ref(widget)
+
+            def lookup(_event: Any) -> str:
+                owner = target()
+                return self._tooltip_widget_text(owner) if owner is not None else ""
+
+            HoverTooltip(widget, lookup, delay_ms=90)
 
     def _tooltip_widget_text(self, widget: tk.Misc) -> str:
         """Return explicit per-widget tooltip if registered, or beginner fallback text."""
@@ -2618,6 +2654,14 @@ class KyoukaAssetExplorerApp:
             cb.configure(state=state)
         self._sync_raw_consent()
 
+    def _preview_output_dir(self) -> Path:
+        key = (getattr(self.settings, "output_dir", None), APP_ROOT)
+        cached = getattr(self, "_preview_output_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, self.settings.resolve_output_dir())
+            self._preview_output_cache = cached
+        return cached[1]
+
     def _current_preview_key(
         self,
         manifest_filter: str,
@@ -2644,9 +2688,9 @@ class KyoukaAssetExplorerApp:
             str(cdn_path_filter or "*").strip().casefold(),
             self.settings.asset_content_profile,
             self.settings.skip_unindexed_content_bundles,
-            self._exact_target_requires_all_content,
+            getattr(self, "_exact_target_requires_all_content", False),
             str(getattr(self.settings, "typetree_path", "") or "").strip(),
-            str(self.settings.resolve_output_dir()),
+            str(self._preview_output_dir()),
             version,
         )
 
@@ -3036,6 +3080,7 @@ class KyoukaAssetExplorerApp:
                 page_size=request.page_size,
                 search=request.search,
                 column_filters=request.column_filter_text or None,
+                exact_column_filter=request.exact_column_filter,
                 sort_column=request.sort_column,
                 sort_desc=request.sort_desc,
                 hide_empty_cols=request.hide_empty_cols,
@@ -3124,6 +3169,7 @@ class KyoukaAssetExplorerApp:
                 request.destination,
                 search=request.search,
                 column_filters=request.column_filter_text or None,
+                exact_column_filter=request.exact_column_filter,
                 sort_column=request.sort_column,
                 sort_desc=request.sort_desc,
                 columns=request.visible_columns,
@@ -4735,6 +4781,8 @@ class KyoukaAssetExplorerApp:
             return True
 
         def _download_selected(indices: tuple[int, ...]) -> bool:
+            if getattr(self, "_busy", False) or getattr(self, "_closing", False):
+                return False
             with self._guard_version():
                 if not self._review_is_current(source_truth_version):
                     return False
@@ -4764,7 +4812,7 @@ class KyoukaAssetExplorerApp:
                     )
 
                 def _done(summary: DatamineSummary) -> None:
-                    if dialog_ref:
+                    if dialog_ref and dialog_ref[0].is_open():
                         dialog_ref[0].set_status(
                             f"Finished · downloaded {summary.downloaded}, skipped {summary.skipped}, "
                             f"failed {summary.failed_downloads}, converted {summary.converted}"
@@ -5754,7 +5802,7 @@ class KyoukaAssetExplorerApp:
         if not hasattr(self, "settings"):
             return
         try:
-            panel.update_cdb_default_path_hints(self.settings.resolve_output_dir())
+            panel.update_cdb_default_path_hints(self._preview_output_dir())
         except OSError:
             pass
 
@@ -5785,7 +5833,7 @@ class KyoukaAssetExplorerApp:
             if active.panel_mode == "delta":
                 try:
                     panel.delta_baseline_status_var.set(
-                        _delta_baseline_summary(self.settings.resolve_output_dir())
+                        _delta_baseline_summary(self._preview_output_dir())
                     )
                 except OSError:
                     pass
@@ -6311,7 +6359,7 @@ class KyoukaAssetExplorerApp:
                 "desc": "User-recorded recipe for filters, content selection, existing-file handling, and conversion.",
             }
         try:
-            saved = save_user_preset(name, recipe)
+            saved = save_user_preset(name, recipe, reserved_names=[p["label"] for p in PRESETS])
         except (OSError, TypeError, ValueError, PresetStoreError, TimeoutError) as exc:
             messagebox.showerror("Unable to Save Preset", str(exc))
             return
@@ -6712,6 +6760,8 @@ class KyoukaAssetExplorerApp:
         def _confirm_selected(
             dialog: DeltaReviewDialog, selected_targets: list[ManifestTarget]
         ) -> None:
+            if getattr(self, "_busy", False) or getattr(self, "_closing", False):
+                return
             estimated_bytes = sum(target.size for target in selected_targets)
             summary = (
                 f"Selected targets: {len(selected_targets):,}\n"
@@ -6989,14 +7039,18 @@ class KyoukaAssetExplorerApp:
     def _cdn_path_filter_value(self) -> str:
         """Return the canonical CDN root selected in the visible dropdown."""
         label = self.cdn_path_display_var.get()
+        custom = getattr(self, "_custom_cdn_path_filter", None)
+        if custom and label == f"Mixed ({custom})":
+            return custom
+        self._custom_cdn_path_filter = None
         return CDN_PATH_LABEL_TO_VALUE.get(str(label), "*")
 
     def _set_cdn_path_filter_value(self, value: str) -> None:
         """Set the visible dropdown from a canonical CDN root value."""
-        canonical = str(value or "*").strip().casefold()
-        self.cdn_path_display_var.set(
-            CDN_PATH_VALUE_TO_LABEL.get(canonical, CDN_PATH_VALUE_TO_LABEL["*"])
-        )
+        canonical = normalize_cdn_path_filter(value) or "*"
+        label = CDN_PATH_VALUE_TO_LABEL.get(canonical)
+        self._custom_cdn_path_filter = canonical if label is None else None
+        self.cdn_path_display_var.set(label or f"Mixed ({canonical})")
 
     def _apply_all_target_fallback(self) -> None:
         """Make the final * preset a predictable reset to all CDN paths/targets."""
@@ -7194,7 +7248,11 @@ class KyoukaAssetExplorerApp:
     # ------------------------------------------------------------------
     def _set_busy(self, busy: bool) -> None:
         """Lock state-changing controls while keeping workspace navigation readable."""
-        self._busy = busy
+        self._busy = bool(busy)
+        applied = getattr(self, "_busy_ui_applied", False)
+        if busy and applied:
+            return
+        self._busy_ui_applied = self._busy
         menu = getattr(self, "options_menu", None)
         saved = getattr(self, "_saved_options_menu_states", {})
         if menu is not None:
@@ -7211,6 +7269,8 @@ class KyoukaAssetExplorerApp:
         renamer = getattr(self, "_bundle_renamer_dialog", None)
         if renamer is not None:
             renamer.set_app_busy(busy)
+        if not busy and not applied:
+            return
         protected = {
             id(getattr(self, "btn_cancel", None)),
             id(getattr(self, "btn_minimize_tray", None)),
@@ -7223,15 +7283,12 @@ class KyoukaAssetExplorerApp:
         }
 
         if busy:
-            db_browser_tab = getattr(self, "_db_browser_tab_ui", None)
-            if db_browser_tab is not None and not db_browser_tab.is_disposed:
-                db_browser_tab.close_aux_windows()
             saved_states: list[tuple[Any, str, Any]] = []
             stack = list(self.root.winfo_children())
             while stack:
                 widget = stack.pop()
-                # The renamer owns its Cancel, Close and preview-dependent button states.
-                if renamer is not None and widget is renamer.win:
+                # Independent dialogs own their controls, including Close and Cancel.
+                if isinstance(widget, tk.Toplevel):
                     continue
                 try:
                     stack.extend(widget.winfo_children())
@@ -7274,7 +7331,8 @@ class KyoukaAssetExplorerApp:
                     continue
             self._busy_widget_states = []
 
-        self.btn_cancel.configure(state="normal" if busy else "disabled")
+        if getattr(self, "btn_cancel", None) is not None:
+            self.btn_cancel.configure(state="normal" if busy else "disabled")
         btn_tray = getattr(self, "btn_minimize_tray", None)
         if btn_tray is not None:
             btn_tray.configure(state="normal" if busy else "disabled")
@@ -7308,19 +7366,13 @@ class KyoukaAssetExplorerApp:
         ui_queue = getattr(self, "_ui_queue", None)
         if ui_queue is None:
             return
-        preserved_logs: list[tuple[str, Any]] = []
-        while True:
+        for _ in range(ui_queue.qsize()):
             try:
-                item = ui_queue.get_nowait()
+                kind, data = ui_queue.get_nowait()
             except queue.Empty:
                 break
-            if isinstance(item, tuple) and len(item) == 2 and item[0] == "log":
-                preserved_logs.append(item)
-        for log_event in preserved_logs:
-            try:
-                ui_queue.put_nowait(log_event)
-            except queue.Full:
-                break
+            if kind not in {"progress", "stage"}:
+                self._queue_ui_event(kind, data)
 
     def _run_in_background(
         self,
@@ -7350,6 +7402,7 @@ class KyoukaAssetExplorerApp:
         self._run_started_monotonic = time.monotonic()
         run_token = int(getattr(self, "_run_token", 0)) + 1
         self._run_token = run_token
+        self._active_run_token = run_token
         mailbox = TransferTelemetryMailbox()
         telemetry_state = PipelineTelemetryState(run_token=run_token)
         if initial_plan is not None:
@@ -7390,7 +7443,7 @@ class KyoukaAssetExplorerApp:
         def _on_stage(st: str, tok: int = run_token) -> None:
             if tok != getattr(self, "_run_token", tok):
                 return
-            self._queue_ui_event("stage", st)
+            self._queue_ui_event("stage", _RunScopedPayload(tok, st))
 
         def _on_progress(
             stg: str,
@@ -7402,7 +7455,7 @@ class KyoukaAssetExplorerApp:
         ) -> None:
             if tok != getattr(self, "_run_token", tok):
                 return
-            self._queue_ui_event("progress", (stg, done, tot, item, summ))
+            self._queue_ui_event("progress", _RunScopedPayload(tok, (stg, done, tot, item, summ)))
 
         callbacks = DatamineCallbacks(
             on_log=lambda lvl, msg: self._queue_ui_event("log", (lvl, msg)),
@@ -7417,51 +7470,85 @@ class KyoukaAssetExplorerApp:
         def _worker() -> None:
             try:
                 result = task_fn(callbacks, self._cancel_event)
-                self._queue_ui_event("done", (on_done, result))
+                self._queue_ui_event("done", _RunScopedPayload(run_token, (on_done, result)))
             except Exception as exc:
-                self._queue_ui_event("error", (on_error, exc))
+                self._queue_ui_event("error", _RunScopedPayload(run_token, (on_error, exc)))
 
         self._worker_thread = threading.Thread(target=_worker, daemon=True)
         try:
             self._worker_thread.start()
         except Exception as exc:
-            self._handle_ui_event("error", (on_error, exc))
+            self._handle_ui_event("error", _RunScopedPayload(run_token, (on_error, exc)))
 
     # Shared fallback for lightweight instances constructed without __init__.
     _ui_drop_lock = threading.Lock()
 
-    def _record_ui_drop(self) -> None:
+    def _event_queue(self, name: str):
+        channel = getattr(self, name, None)
+        if channel is None:
+            with self._ui_drop_lock:
+                channel = getattr(self, name, None)
+                if channel is None:
+                    channel = queue.SimpleQueue() if name == "_ui_control_queue" else queue.Queue(5000)
+                    setattr(self, name, channel)
+        return channel
+
+    def _record_ui_drop(self, kind: str) -> None:
         with self._ui_drop_lock:
-            self._dropped_ui_events = getattr(self, "_dropped_ui_events", 0) + 1
+            if kind == "log":
+                self._dropped_log_events = getattr(self, "_dropped_log_events", 0) + 1
+            else:
+                self._dropped_ui_events = getattr(self, "_dropped_ui_events", 0) + 1
 
     def _queue_ui_event(self, kind: str, payload: Any) -> None:
         """Queue UI activity with bounded loss, while preserving control signals."""
         event = (kind, payload)
-        if kind in {"done", "error", "foreground_version", TRAY_ACTION_RESTORE, TRAY_ACTION_QUIT}:
-            self._ui_control_queue.put(event)
+        if kind in {
+            "done", "error", "foreground_version", "startup_probe",
+            TRAY_ACTION_RESTORE, TRAY_ACTION_QUIT,
+        }:
+            self._event_queue("_ui_control_queue").put(event)
             return
 
+        channel = self._event_queue("_ui_log_queue" if kind == "log" else "_ui_queue")
         for _ in range(4):
             try:
-                self._ui_queue.put_nowait(event)
+                channel.put_nowait(event)
                 return
             except queue.Full:
                 try:
-                    self._ui_queue.get_nowait()
-                    self._record_ui_drop()
+                    channel.get_nowait()
+                    self._record_ui_drop(kind)
                 except queue.Empty:
                     continue
         # A producer racing the UI thread should not block a download/converter.
-        self._record_ui_drop()
+        self._record_ui_drop(kind)
 
     def _handle_ui_event(self, kind: str, payload: Any) -> None:
         """Apply one queued UI event on the Tk thread."""
+        if isinstance(payload, _RunScopedPayload):
+            if payload.run_token != getattr(self, "_active_run_token", payload.run_token):
+                return
+            if kind in {"stage", "progress"} and not getattr(self, "_busy", True):
+                return
+            if kind in {"done", "error"}:
+                self._active_run_token = None
+            payload = payload.data
         if kind == "log":
             lvl, msg = payload
             self._append_log(lvl, msg)
         elif kind == "stage":
             self.stage_var.set(str(payload))
         elif kind == "progress":
+            if len(payload) == 3:
+                # Legacy direct updates have no per-item summary or telemetry.
+                done, tot, label = payload
+                self.stage_var.set(str(label))
+                if tot > 0:
+                    self.progress_bar.stop()
+                    self.progress_bar.configure(mode="determinate", maximum=tot, value=done)
+                    self.progress_pct_var.set(f"{done / tot:.2%}")
+                return
             stg, done, tot, item, summ = payload
             footer = getattr(self, "_telemetry_footer", None)
             tel_state = getattr(self, "_pipeline_telemetry", None)
@@ -7685,55 +7772,34 @@ class KyoukaAssetExplorerApp:
 
     def _drain_queue(self) -> None:
         try:
-            # Activity events are bounded and may discard stale updates. Drain them
-            # first so the reliable completion/error event is applied last and wins.
-            for _ in range(80):
-                try:
-                    kind, payload = self._ui_queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    self._handle_ui_event(kind, payload)
-                except Exception as exc:
+            # Give each channel its own budget. Terminal events retire their run
+            # even when more than one tick of progress remains in the queue.
+            for name, limit in (("_ui_queue", 80), ("_ui_log_queue", 80), ("_ui_control_queue", 20)):
+                channel = self._event_queue(name)
+                for _ in range(limit):
                     try:
-                        self._append_log(
-                            "error",
-                            f"[GUI] Failed to apply {kind!r} UI event: "
-                            f"{type(exc).__name__}: {exc}",
-                        )
-                    except Exception:
-                        # A failing/destroyed log widget must not stop queue polling.
-                        pass
-
-            # A separate, normally tiny queue protects done/error/version signals
-            # from being evicted when high-volume activity updates fill the UI queue.
-            for _ in range(20):
-                try:
-                    kind, payload = self._ui_control_queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    self._handle_ui_event(kind, payload)
-                except Exception as exc:
+                        kind, payload = channel.get_nowait()
+                    except queue.Empty:
+                        break
                     try:
-                        self._append_log(
-                            "error",
-                            f"[GUI] Failed to apply control event {kind!r}: "
-                            f"{type(exc).__name__}: {exc}",
-                        )
-                    except Exception:
-                        pass
+                        self._handle_ui_event(kind, payload)
+                    except Exception as exc:  # noqa: BLE001 - isolate one invalid UI event
+                        with suppress(Exception):
+                            self._append_log(
+                                "error", f"[GUI] Failed to apply {kind!r} UI event: "
+                                f"{type(exc).__name__}: {exc}",
+                            )
 
-            dropped = 0
-            if self._ui_queue.empty():
-                with self._ui_drop_lock:
-                    dropped = getattr(self, "_dropped_ui_events", 0)
-                    self._dropped_ui_events = 0
-            if dropped:
-                self._append_log(
-                    "warn",
-                    f"[GUI] {dropped:,} stale UI update(s) were discarded to keep the activity queue bounded.",
-                )
+            for channel, counter, label in (
+                (self._ui_queue, "_dropped_ui_events", "stale UI update(s)"),
+                (self._ui_log_queue, "_dropped_log_events", "log record(s)"),
+            ):
+                if channel.empty():
+                    with self._ui_drop_lock:
+                        dropped = getattr(self, counter, 0)
+                        setattr(self, counter, 0)
+                    if dropped:
+                        self._append_log("warn", f"[GUI] {dropped:,} {label} discarded to bound the queue.")
 
             if getattr(self, "_busy", False):
                 footer = getattr(self, "_telemetry_footer", None)
@@ -7788,9 +7854,6 @@ class KyoukaAssetExplorerApp:
 
     def _request_cancel(self) -> None:
         self._cancel_event.set()
-        if not self._cancel_event.is_set():
-            self.stage_var.set("Finishing verified cleanup...")
-            return
         self.stage_var.set("Stopping safely...")
         self._append_log("warn", "Cancellation requested. Waiting for active workers and cleaning up partial files...")
 
@@ -7804,7 +7867,28 @@ class KyoukaAssetExplorerApp:
         if hasattr(self, "version_status_var"):
             self.version_status_var.set("(Pinned)" if pinned is not None else "(Checking...)")
 
+    def _cancel_probe_retry(self) -> None:
+        handle = getattr(self, "_probe_retry_after_id", None)
+        if handle is not None:
+            self._probe_retry_after_id = None
+            with suppress(Exception):
+                self.root.after_cancel(handle)
+
+    def _schedule_probe_retry(self) -> None:
+        if (getattr(self, "_probe_retry_after_id", None) is not None
+                or self._closing or self.settings.version is not None
+                or self._busy or not self._refresh_requested):
+            return
+
+        def retry() -> None:
+            self._probe_retry_after_id = None
+            if self._refresh_requested:
+                self._try_adopt_probe()
+
+        self._probe_retry_after_id = self.root.after(1000, retry)
+
     def _supersede_probe(self) -> None:
+        self._cancel_probe_retry()
         self._version_generation = getattr(self, "_version_generation", 0) + 1
         for probe in (getattr(self, "_automatic_probe", None), getattr(self, "_pending_probe", None)):
             if probe is not None:
@@ -7813,6 +7897,7 @@ class KyoukaAssetExplorerApp:
         self._refresh_requested = False
 
     def _start_automatic_probe(self) -> None:
+        self._cancel_probe_retry()
         if self._closing or self.settings.version is not None:
             return
         if self._automatic_probe is not None:
@@ -7823,14 +7908,15 @@ class KyoukaAssetExplorerApp:
             return
         self._supersede_probe()
         self.version_status_var.set("(Checking...)")
-        probe = _StartupProbe(self._version_generation, Config.host, version_finder._issue_sequence(Config.host))
         if not version_finder._AUTOMATIC_SLOT.acquire(blocking=False):
-            # Retry on the next idle adoption, without spinning while slots are occupied.
+            # Only one timer may wait for a slot. Do not issue a sequence until acquired.
             self._refresh_requested = True
-            self._version_failed("Another check is running")
+            self._schedule_probe_retry()
+            self.version_status_var.set("(Waiting to retry...)")
             return
-        self._automatic_probe = probe
         try:
+            probe = _StartupProbe(self._version_generation, Config.host, version_finder._issue_sequence(Config.host))
+            self._automatic_probe = probe
             self._automatic_thread = threading.Thread(
                 target=probe.run, args=(self._ui_control_queue,), daemon=True, name="TruthVersion"
             )
@@ -7841,16 +7927,24 @@ class KyoukaAssetExplorerApp:
             self._version_failed(str(exc))
 
     def _finish_automatic_probe(self, probe: _StartupProbe) -> None:
-        if self._closing or probe is not self._automatic_probe:
+        if self._closing:
+            return
+        if probe is not self._automatic_probe:
+            if self._automatic_probe is None and self._refresh_requested:
+                self._schedule_probe_retry()
             return
         if self._automatic_thread is not None and self._automatic_thread.is_alive():
             self.root.after(10, self._finish_automatic_probe, probe)
             return
         # Keep the result accessible to a cold worker across the handoff.
-        if self._probe_current(probe):
+        current = self._probe_current(probe)
+        if current:
             self._pending_probe = probe
         self._automatic_probe = self._automatic_thread = None
-        self._try_adopt_probe()
+        if not current and self._refresh_requested:
+            self._schedule_probe_retry()
+        else:
+            self._try_adopt_probe()
 
     def _probe_current(self, probe: _StartupProbe) -> bool:
         return (not self._closing and not probe.cancel.is_set()
@@ -7890,7 +7984,7 @@ class KyoukaAssetExplorerApp:
                 self._version_failed(probe.error)
             else:
                 self._accept_version(probe.result, probe.cancel)
-        if self._refresh_requested:
+        if self._refresh_requested and getattr(self, "_probe_retry_after_id", None) is None:
             self._start_automatic_probe()
 
     def _version_failed(self, reason: str) -> None:
@@ -8079,13 +8173,13 @@ class KyoukaAssetExplorerApp:
                     )
                 elif messagebox.askyesno(
                     "Confirm Quick Download",
-                    f"Verified targets: {preview.total_files:,}\\n"
-                    f"AssetBundles: {len(preview.bundles):,}\\n"
-                    f"Master Data CDB/.sig: {len(getattr(preview, 'cdb_files', [])):,}\\n"
-                    f"Audio: {len(preview.sounds):,}\\n"
-                    f"Video: {len(preview.movies):,}\\n"
-                    f"Excluded: {preview.excluded_targets:,}\\n"
-                    f"Estimated download: {_format_bytes(preview.total_bytes)}\\n\\n"
+                    f"Verified targets: {preview.total_files:,}\n"
+                    f"AssetBundles: {len(preview.bundles):,}\n"
+                    f"Master Data CDB/.sig: {len(getattr(preview, 'cdb_files', [])):,}\n"
+                    f"Audio: {len(preview.sounds):,}\n"
+                    f"Video: {len(preview.movies):,}\n"
+                    f"Excluded: {preview.excluded_targets:,}\n"
+                    f"Estimated download: {_format_bytes(preview.total_bytes)}\n\n"
                     "Start downloading these verified targets now?",
                     parent=self.root,
                 ):
@@ -9564,6 +9658,7 @@ class KyoukaAssetExplorerApp:
         *,
         elapsed_seconds: float | None = None,
     ) -> None:
+        self._pending_completion_data = None
         existing = getattr(self, "_completion_dialog", None)
         if existing is not None:
             try:
@@ -9688,7 +9783,11 @@ class KyoukaAssetExplorerApp:
             filetypes=[("Text File", "*.txt"), ("All Files", "*.*")],
         )
         if dest:
-            Path(dest).write_text(self._log_tab_ui.get_text(), encoding="utf-8")
+            try:
+                Path(dest).write_text(self._log_tab_ui.get_text(), encoding="utf-8")
+            except OSError as exc:
+                messagebox.showerror("Save Log Failed", str(exc), parent=self.root)
+                return
             self._append_log("success", f"Log saved to {dest}")
 
     def _on_close(self, *, force_quit: bool = False) -> None:
@@ -9730,47 +9829,54 @@ class KyoukaAssetExplorerApp:
             action = CLOSE_ACTION_CANCEL_AND_EXIT
 
         self._closing = True
-        atlas_tab = getattr(self, "_atlas_tab", None)
-        if atlas_tab is not None:
-            atlas_tab.dispose()
-        db_browser_tab = getattr(self, "_db_browser_tab_ui", None)
-        if db_browser_tab is not None:
-            db_browser_tab.dispose()
-        renamer = getattr(self, "_bundle_renamer_dialog", None)
-        if renamer is not None:
-            renamer.close()
-        self._supersede_probe()
-        tray = getattr(self, "_tray_controller", None)
-        if tray is not None:
-            tray.stop()
-        self._in_tray = False
+        self._cancel_probe_retry()
 
         if action == CLOSE_ACTION_CANCEL_AND_EXIT:
             # Keep Tk alive while the worker observes cancellation, terminates
             # any converter process tree, and flushes its final queue state.
             self._close_when_idle = True
             self._close_wait_started_at = time.monotonic()
-            self._request_cancel()
-            self._wait_for_cancelled_task_before_close()
+            try:
+                self._request_cancel()
+            finally:
+                self._wait_for_cancelled_task_before_close()
             return
 
-        completion_dlg = getattr(self, "_completion_dialog", None)
-        if completion_dlg is not None:
-            try:
-                completion_dlg.close()
-            except Exception:
-                pass
-            self._completion_dialog = None
-        self.root.destroy()
+        self._dispose_for_close()
 
     def _finish_close(self) -> None:
-        if not self._close_when_idle:
+        if not getattr(self, "_close_when_idle", False):
             return
         self._close_when_idle = False
-        tray = getattr(self, "_tray_controller", None)
-        if tray is not None:
-            tray.stop()
-        self.root.destroy()
+        self._dispose_for_close()
+
+    def _dispose_for_close(self) -> None:
+        """Isolate cleanup failures so even a partially initialized app can exit."""
+        self._closing = True
+        try:
+            with suppress(Exception):
+                self._supersede_probe()
+            for name, method in (
+                ("_atlas_tab", "dispose"),
+                ("_db_browser_tab_ui", "dispose"),
+                ("_bundle_renamer_dialog", "close"),
+                ("_explorer_tab_widgets", "dispose"),
+                ("_download_tab_ui", "dispose"),
+                ("_settings_tab_ui", "dispose"),
+                ("_preview_tab_ui", "dispose"),
+                ("_completion_dialog", "close"),
+                ("_support_dialog", "close"),
+                ("_tray_controller", "stop"),
+            ):
+                with suppress(Exception):
+                    owner = getattr(self, name, None)
+                    if owner is not None:
+                        getattr(owner, method)()
+            self._completion_dialog = self._support_dialog = None
+            self._in_tray = False
+        finally:
+            with suppress(tk.TclError):
+                self.root.destroy()
 
     def _wait_for_cancelled_task_before_close(self) -> None:
         """Allow bounded time for cancellation and final UI events."""
@@ -9801,7 +9907,6 @@ def launch_gui() -> None:
     """Show the workspace immediately after local initialization."""
     root = tk.Tk()
     root.withdraw()
-    apply_window_icon(root)
     splash = KyoukaSplashScreen(root, version=__version__)
     splash.set_status("Preparing the asset workspace...", 0.08)
     splash.process_events()

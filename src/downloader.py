@@ -149,6 +149,10 @@ class DownloadIntegrityError(OSError):
     """Raised for a deterministic manifest size or content-digest mismatch."""
 
 
+class IncompleteTransferError(DownloadIntegrityError):
+    """EOF before the declared byte count, eligible for transport retry."""
+
+
 class RobustDownloader:
     """
     Resilient HTTP downloader designed to prevent hangs, silent crashes,
@@ -275,6 +279,8 @@ class RobustDownloader:
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
         """Do not retry policy-limit or permanent HTTP errors."""
+        if isinstance(exc, IncompleteTransferError):
+            return True
         if isinstance(exc, (DownloadSizeLimitExceeded, DownloadIntegrityError)):
             return False
         if isinstance(exc, requests.HTTPError):
@@ -570,8 +576,8 @@ class RobustDownloader:
                         if active_tel is not None:
                             active_tel.end_http()
 
-                    if expected_size > 0 and bytes_written != expected_size:
-                        raise DownloadIntegrityError(
+                    if bytes_written < expected_size:
+                        raise IncompleteTransferError(
                             f"Incomplete download for {dest.name}: "
                             f"expected {expected_size} bytes, got {bytes_written} bytes"
                         )
@@ -682,8 +688,8 @@ class RobustDownloader:
                             if digest is not None:
                                 digest.update(chunk)
 
-                if expected_size > 0 and len(buffer) != expected_size:
-                    raise DownloadIntegrityError(
+                if len(buffer) < expected_size:
+                    raise IncompleteTransferError(
                         f"Incomplete in-memory fetch: expected {expected_size} bytes, got {len(buffer)} bytes"
                     )
                 if digest is not None:

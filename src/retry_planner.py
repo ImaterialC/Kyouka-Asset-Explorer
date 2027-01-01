@@ -22,6 +22,7 @@ from .local_convert_planner import (
     discover_local_conversion_files,
     local_asset_kind_for_path,
 )
+from .manifests.abstract_manifest import canonical_media_storage_path
 from .progress_telemetry import (
     canonical_telemetry_target_id,
     item_canonical_telemetry_id,
@@ -171,11 +172,15 @@ def build_retry_target(
             truth_version=int(raw_truth_version or fallback_version),
         )
     if kind == "sound":
-        item = SoundFile(raw_path, hash_, size, base_dir=base_dir)
+        item = SoundFile(
+            canonical_media_storage_path(raw_path, "awb"), hash_, size, base_dir=base_dir, raw_path=raw_path
+        )
         _ = item.path
         return kind, item
     if kind == "movie":
-        item = MovieFile(raw_path, hash_, size, base_dir=base_dir)
+        item = MovieFile(
+            canonical_media_storage_path(raw_path, "usm"), hash_, size, base_dir=base_dir, raw_path=raw_path
+        )
         _ = item.path
         return kind, item
     raise ValueError(f"Unsupported retry kind '{kind}'.")

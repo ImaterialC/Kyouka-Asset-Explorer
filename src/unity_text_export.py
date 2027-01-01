@@ -33,6 +33,7 @@ from .asset_bundle import (
     MAX_BUNDLE_JAPANESE_TEXT_BYTES,
     BundleInspectionLimitError,
     _get_unitypy,
+    _object_declared_byte_size,
     _sniff_forbidden_magic,
 )
 from .asset_bundle import (
@@ -110,6 +111,7 @@ class UnityExportLimits:
     max_objects_per_bundle: int = 100_000
     max_staged_output_bytes: int = 1024 * 1024 * 1024
     max_raw_text_bytes_per_bundle: int = MAX_BUNDLE_JAPANESE_TEXT_BYTES
+    max_scan_entries: int = 100_000
 
     def __post_init__(self) -> None:
         for name in (
@@ -121,6 +123,7 @@ class UnityExportLimits:
             "max_objects_per_bundle",
             "max_staged_output_bytes",
             "max_raw_text_bytes_per_bundle",
+            "max_scan_entries",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -237,18 +240,18 @@ def _promote_staged_outputs(
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Verify staged hashes and promote all outputs in one rollback-capable transaction."""
     verified: list[tuple[str, Path, Path, int, str, os.stat_result]] = []
-    for label, staged_path, dest_path in staged_pairs:
-        _validate_output_target(dest_path, overwrite=overwrite, stage="atomic_output_write")
-        byte_size, sha256_hex = _hash_staged_file(staged_path, read_limits)
-        staged_stat = staged_path.lstat()
-        verified.append((label, staged_path, dest_path, byte_size, sha256_hex, staged_stat))
-
     newly_promoted: list[Path] = []
     backups: list[tuple[Path, Path]] = []
     cleanup_warnings: list[str] = []
     output_manifest: dict[str, dict[str, Any]] = {}
 
     try:
+        for label, staged_path, dest_path in staged_pairs:
+            _validate_output_target(dest_path, overwrite=overwrite, stage="atomic_output_write")
+            byte_size, sha256_hex = _hash_staged_file(staged_path, read_limits)
+            staged_stat = staged_path.lstat()
+            verified.append((label, staged_path, dest_path, byte_size, sha256_hex, staged_stat))
+
         for label, staged_path, dest_path, byte_size, sha256_hex, staged_stat in verified:
             had_existing = False
             if overwrite and os.path.lexists(dest_path):
@@ -319,7 +322,7 @@ def _promote_staged_outputs(
             raise _PromotionRollbackError(exc, rollback_errors) from exc
         raise
     finally:
-        for _label, staged_path, _dest_path, _sz, _h, _st in verified:
+        for _label, staged_path, _dest_path in staged_pairs:
             staged_path.unlink(missing_ok=True)
 
 
@@ -509,20 +512,34 @@ def _discover_unity_bundles(
 
     resolved_root = input_path.resolve()
     bundles: list[tuple[Path, str]] = []
-    # Deterministic sorted walk without following symlinks.
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        current_dir = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dirname in sorted(dirnames):
-            candidate_dir = current_dir / dirname
-            if _is_reparse_or_symlink(candidate_dir):
-                _note_skip("symlink_directory")
-                continue
-            kept_dirs.append(dirname)
-        dirnames[:] = kept_dirs
+    # os.walk materializes an entire directory before yielding its first entry.
+    pending_dirs = [resolved_root]
+    scanned_entries = 0
+    while pending_dirs:
+        current_dir = pending_dirs.pop()
+        files: list[Path] = []
+        subdirs: list[Path] = []
+        with os.scandir(current_dir) as entries:
+            for entry in entries:
+                if scanned_entries >= limits.max_scan_entries:
+                    run_warnings.append(
+                        f"Reached max_scan_entries limit ({limits.max_scan_entries})."
+                    )
+                    pending_dirs.clear()
+                    break
+                scanned_entries += 1
+                candidate = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    if _is_reparse_or_symlink(candidate):
+                        _note_skip("symlink_directory")
+                    else:
+                        subdirs.append(candidate)
+                else:
+                    files.append(candidate)
+        if not run_warnings:
+            pending_dirs.extend(sorted(subdirs, key=lambda p: p.name, reverse=True))
 
-        for filename in sorted(filenames):
-            candidate = current_dir / filename
+        for candidate in sorted(files, key=lambda p: p.name):
             if _is_reparse_or_symlink(candidate):
                 _note_skip("symlink_file")
                 continue
@@ -534,9 +551,11 @@ def _discover_unity_bundles(
             if not stat.S_ISREG(st.st_mode):
                 _note_skip("non_regular_file")
                 continue
-            source_canonicals.add(_canonical(candidate))
             if st.st_ino:
                 source_dev_inos.add((st.st_dev, st.st_ino))
+            else:
+                # Paths are the only alias evidence on filesystems without inodes.
+                source_canonicals.add(_canonical(candidate))
             ext_reason = _check_non_unity_extension(candidate)
             if ext_reason is not None:
                 _note_skip(ext_reason)
@@ -560,6 +579,7 @@ def _discover_unity_bundles(
                     source_dev_inos=source_dev_inos,
                 )
 
+            source_canonicals.add(_canonical(candidate))
             resolved_file = candidate.resolve()
             try:
                 rel_path = resolved_file.relative_to(resolved_root).as_posix()
@@ -626,6 +646,7 @@ def export_unity_bundle_texts(
 
     inspected_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     provider = DISABLED_TYPETREE_PROVIDER
+    discovery_limit_hit = False
 
     def _base_failed_report(
         message: str,
@@ -652,6 +673,7 @@ def export_unity_bundle_texts(
                 "overwrite": bool(overwrite),
                 "typetree_provider_mode": provider.mode,
                 "typetree_provider_status": provider.status,
+                "discovery_truncated": discovery_limit_hit,
                 "typetree_fingerprint": provider.typetree_fingerprint,
                 "discovered_unity_files": discovered,
                 "processed_bundles": 0,
@@ -946,6 +968,7 @@ def export_unity_bundle_texts(
             raw_payload: Any = None
             tree: Any = None
 
+            effective_version = ""
             try:
                 env = unitypy.load(str(bundle_path))
                 attach_warnings: list[str] = []
@@ -953,6 +976,9 @@ def export_unity_bundle_texts(
                     env,
                     warnings_out=attach_warnings,
                 )
+                version = getattr(attached_gen, "unity_version", "")
+                if isinstance(version, str):
+                    effective_version = version
                 for warn in attach_warnings:
                     if warn not in run_warnings:
                         run_warnings.append(warn)
@@ -992,6 +1018,15 @@ def export_unity_bundle_texts(
                     assets_file = getattr(obj, "assets_file", None)
                     sf_key = str(getattr(assets_file, "name", "") or "")
                     container = str(getattr(obj, "container", "") or "")
+
+                    if object_type == "TextAsset":
+                        declared = _object_declared_byte_size(obj)
+                        remaining = active_limits.max_raw_text_bytes_per_bundle - bundle_raw_text_asset_bytes
+                        if remaining <= 0 or (declared is not None and declared > remaining):
+                            truncated_objects += 1
+                            truncation_reasons_set.add("max_raw_text_bytes")
+                            bundle_status = "partial"
+                            continue
 
                     try:
                         if object_type == "MonoBehaviour":
@@ -1551,6 +1586,7 @@ def export_unity_bundle_texts(
                     "object_count": bundle_objects,
                     "extracted_entries": bundle_entries,
                     "status": bundle_status,
+                    **({"unity_version": effective_version} if effective_version else {}),
                     **({"error": bundle_error} if bundle_error else {}),
                 }
             )
@@ -1616,6 +1652,7 @@ def export_unity_bundle_texts(
         "typetree_provider_mode": provider.mode,
         "typetree_provider_status": provider.status,
         "typetree_fingerprint": provider.typetree_fingerprint,
+        "discovery_truncated": discovery_limit_hit,
         "discovered_unity_files": len(bundles),
         "processed_bundles": processed_bundles,
         "partial_bundles": partial_bundles,
@@ -1657,19 +1694,19 @@ def export_unity_bundle_texts(
             json.dumps(sanitized_coverage, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
         coverage_stage = _create_stage_file(coverage_target)
+        staged_all.append(("coverage_json", coverage_stage, coverage_target))
         with coverage_stage.open("wb") as handle:
             handle.write(coverage_bytes)
             handle.flush()
             os.fsync(handle.fileno())
-        staged_all.append(("coverage_json", coverage_stage, coverage_target))
 
         if report_target is not None:
             report_stage = _create_stage_file(report_target)
+            staged_all.append(("report_json", report_stage, report_target))
             with report_stage.open("wb") as handle:
                 handle.write(coverage_bytes)
                 handle.flush()
                 os.fsync(handle.fileno())
-            staged_all.append(("report_json", report_stage, report_target))
 
         promoted_outputs, cleanup_warnings = _promote_staged_outputs(
             staged_all,

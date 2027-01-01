@@ -1,8 +1,10 @@
 # Kyouka Asset Explorer — Technical Ledger
 
-**Ledger revision:** 1.1.6
+**Ledger revision:** 1.1.7
 **Application version:** `src/__init__.py` is authoritative.  
 **Repository:** `ImaterialC/Kyouka-Asset-Explorer`
+
+**1.1.7 candidate revision:** consolidated headless regression coverage, lazy package exports, and refreshed live test/version references. Candidate status and validation evidence are tracked in the verification report; this entry does not imply merge or hosted CI completion.
 
 ## Purpose
 
@@ -24,6 +26,8 @@ The ledger records **current implementation contracts**: architecture, module bo
 Do not add wishlists, speculative ideas, current bug backlogs, or narratives of old defects to this ledger. Keep historical material in the history archive and verify current behavior against source and tests.
 
 ## Current revision
+
+**1.1.7 — 6-Track Audit Remediation Marathon.** Hardens CI tier classification and release/launcher workflows, CDB single-copy/lock/MDB read-only/bounded external sort, Delta generation locks and canonical media retry paths, DB Browser/JSONL identity and Unity parser bounds, Metadata/Explorer search/presets/CLI contracts, GUI lifecycle event ordering and `_set_busy` Toplevel isolation, lazy `src/__init__.py` exports, and curated headless test restoration.
 
 **1.1.6 — Resolved TruthVersion preview identity.** Captures the discovered TruthVersion in each datamine preview and reuses it when checking the completed preview key, preserving cold-discovery previews through download handoff.
 

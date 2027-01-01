@@ -10,11 +10,12 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from http.client import HTTPSConnection
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping
@@ -295,7 +296,27 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
         raise DatabaseUpdateCancelledError("Master DB update cancelled.")
 
 
-_MASTER_DB_UPDATE_THREAD_LOCK = threading.RLock()
+@dataclass
+class _PathLockEntry:
+    rlock: threading.RLock = field(default_factory=threading.RLock)
+    os_depth: int = 0
+    waiters: int = 0
+
+
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, _PathLockEntry] = {}
+
+
+def _reset_child_locks() -> None:
+    # A fork can inherit the parent's thread ID and positive recursion depth.
+    global _LOCK_REGISTRY_GUARD, _PATH_LOCKS
+    _LOCK_REGISTRY_GUARD = threading.Lock()
+    _PATH_LOCKS = {}
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_child_locks)
+
 
 MASTER_DB_UPDATE_SCHEMA_VERSION = 1
 
@@ -364,6 +385,104 @@ class MasterDbUpdateResult:
         }
 
 
+def _lock_poll_interval(deadline, timeout, lock_name, cancel_event) -> float:
+    _raise_if_cancelled(cancel_event)
+    if deadline is None:
+        return 0.05
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DatabaseUpdateError(
+            f"Timed out after {timeout:g}s waiting for Master DB update lock ({lock_name})."
+        )
+    return min(0.05, remaining)
+
+
+@contextmanager
+def _locked_path_entry(
+    db_path: Path | str, cancel_event: threading.Event | None, timeout: float | None
+) -> Iterator[tuple[_PathLockEntry, Path, Callable[[], float]]]:
+    timeout = _validate_lock_timeout(timeout)
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    canonical = Path(db_path).expanduser().resolve()
+    lock_path = canonical.with_name(f".{canonical.name}.update.lock")
+
+    def poll() -> float:
+        return _lock_poll_interval(deadline, timeout, lock_path.name, cancel_event)
+
+    # Count holders and waiters before dropping the guard. A queued thread
+    # must never acquire an entry that has already been evicted.
+    with _LOCK_REGISTRY_GUARD:
+        entry = _PATH_LOCKS.get(canonical)
+        if entry is None:
+            entry = _PATH_LOCKS[canonical] = _PathLockEntry()
+        entry.waiters += 1
+    try:
+        while not entry.rlock.acquire(timeout=poll()):
+            _raise_if_cancelled(cancel_event)
+        try:
+            _raise_if_cancelled(cancel_event)
+            yield entry, lock_path, poll
+        finally:
+            entry.rlock.release()
+    finally:
+        with _LOCK_REGISTRY_GUARD:
+            entry.waiters -= 1
+            if not entry.waiters and not entry.os_depth and _PATH_LOCKS.get(canonical) is entry:
+                del _PATH_LOCKS[canonical]
+
+
+def _is_reparse_or_symlink(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _open_lock_file_nofollow(lock_path: Path):
+    try:
+        parent = lock_path.parent.lstat()
+        if _is_reparse_or_symlink(parent):
+            raise DatabaseUpdateError(f"Unsafe lock directory: {lock_path.parent}")
+        try:
+            before = lock_path.lstat()
+        except FileNotFoundError:
+            before = None
+        if before is not None and (
+            _is_reparse_or_symlink(before) or not stat.S_ISREG(before.st_mode)
+        ):
+            raise DatabaseUpdateError(f"Unsafe lock file: {lock_path}")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            opened = os.fstat(fd)
+            after = lock_path.lstat()
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or _is_reparse_or_symlink(after)
+                or not os.path.samestat(after, opened)
+                or (before is not None and not os.path.samestat(before, opened))
+                or not os.path.samestat(parent, lock_path.parent.lstat())
+            ):
+                raise DatabaseUpdateError(f"Lock file changed while opening: {lock_path}")
+            return os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        raise DatabaseUpdateError(f"Cannot open Master DB lock {lock_path}: {exc}") from exc
+
+
+@contextmanager
+def _master_db_inprocess_lock(
+    db_path: Path | str,
+    cancel_event: threading.Event | None = None,
+    *,
+    timeout: float | None = None,
+) -> Iterator[None]:
+    """Serialize local checks without creating a directory or a lock file."""
+    with _locked_path_entry(db_path, cancel_event, timeout):
+        yield
+
+
 @contextmanager
 def _master_db_update_lock(
     db_path: Path | str,
@@ -371,99 +490,48 @@ def _master_db_update_lock(
     *,
     timeout: float | None = None,
 ) -> Iterator[None]:
-    """Serialize one canonical Master DB update across threads and processes."""
-    timeout_val = _validate_lock_timeout(timeout)
-    deadline = (time.monotonic() + timeout_val) if timeout_val is not None else None
-    canonical_path = Path(db_path).expanduser().resolve()
-    lock_path = canonical_path.with_name(f".{canonical_path.name}.update.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    """Only the outermost writer on this thread opens the persistent OS lock."""
+    with _locked_path_entry(db_path, cancel_event, timeout) as (entry, lock_path, poll):
+        if entry.os_depth:
+            entry.os_depth += 1
+            try:
+                yield
+            finally:
+                entry.os_depth -= 1
+            return
 
-    # File locks alone have platform-specific thread semantics. Keep one local
-    # RLock as well, while still using an OS lock for independent app processes.
-    while True:
-        _raise_if_cancelled(cancel_event)
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise DatabaseUpdateError(
-                    f"Timed out after {timeout_val:g}s waiting for Master DB update lock ({lock_path.name})."
-                )
-            wait_s = min(0.05, remaining)
-        else:
-            wait_s = 0.05
-        if _MASTER_DB_UPDATE_THREAD_LOCK.acquire(timeout=wait_s):
-            break
-    try:
-        with lock_path.open("a+b") as lock_file:
-            acquired = False
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with _open_lock_file_nofollow(lock_path) as lock_file:
             if os.name == "nt":
                 import msvcrt
-
-                while not acquired:
-                    _raise_if_cancelled(cancel_event)
-                    lock_file.seek(0)
-                    try:
-                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-                        acquired = True
-                    except OSError as exc:
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                            raise
-                        _raise_if_cancelled(cancel_event)
-                        if deadline is not None:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise DatabaseUpdateError(
-                                    f"Timed out after {timeout_val:g}s waiting for Master DB update lock ({lock_path.name})."
-                                ) from exc
-                            time.sleep(min(0.05, max(0.005, remaining)))
-                        else:
-                            time.sleep(0.05)
             else:
                 import fcntl
 
-                while not acquired:
-                    _raise_if_cancelled(cancel_event)
-                    try:
-                        fcntl.flock(
-                            lock_file.fileno(),
-                            fcntl.LOCK_EX | fcntl.LOCK_NB,
-                        )
-                        acquired = True
-                    except BlockingIOError as exc:
-                        _raise_if_cancelled(cancel_event)
-                        if deadline is not None:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise DatabaseUpdateError(
-                                    f"Timed out after {timeout_val:g}s waiting for Master DB update lock ({lock_path.name})."
-                                ) from exc
-                            time.sleep(min(0.05, max(0.005, remaining)))
-                        else:
-                            time.sleep(0.05)
-                    except OSError as exc:
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                            raise
-                        _raise_if_cancelled(cancel_event)
-                        if deadline is not None:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                raise DatabaseUpdateError(
-                                    f"Timed out after {timeout_val:g}s waiting for Master DB update lock ({lock_path.name})."
-                                ) from exc
-                            time.sleep(min(0.05, max(0.005, remaining)))
-                        else:
-                            time.sleep(0.05)
+            owner_pid = os.getpid()
+            while True:
+                poll()  # Check cancellation and the shared deadline before each attempt.
+                try:
+                    if os.name == "nt":
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        raise
+                    time.sleep(poll())
+            entry.os_depth = 1
             try:
                 _raise_if_cancelled(cancel_event)
                 yield
             finally:
+                entry.os_depth = 0
                 if os.name == "nt":
                     lock_file.seek(0)
                     msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
+                elif owner_pid == os.getpid():
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-    finally:
-        _MASTER_DB_UPDATE_THREAD_LOCK.release()
 
 
 def _write_atomic_backup(source: Path, backup_path: Path) -> None:
@@ -1282,21 +1350,10 @@ class DatabaseUpdater:
             raise ValueError("force and check_only cannot be combined.")
         validated_timeout = _validate_lock_timeout(lock_timeout)
 
-        if check_only:
-            lock_path = self.db_path.with_name(f".{self.db_path.name}.update.lock")
-            lock_ctx = (
-                _master_db_update_lock(
-                    self.db_path, cancel_event, timeout=validated_timeout
-                )
-                if lock_path.exists()
-                else nullcontext()
-            )
-        else:
-            lock_ctx = _master_db_update_lock(
-                self.db_path, cancel_event, timeout=validated_timeout
-            )
+        canonical_db = Path(self.db_path).expanduser().resolve()
+        canonical_lock = canonical_db.with_name(f".{canonical_db.name}.update.lock")
 
-        with lock_ctx:
+        def check_or_update() -> MasterDbUpdateResult:
             return self._ensure_latest_detailed_locked(
                 on_log=on_log,
                 legacy_candidates=legacy_candidates,
@@ -1304,6 +1361,23 @@ class DatabaseUpdater:
                 check_only=check_only,
                 cancel_event=cancel_event,
             )
+
+        if check_only and not os.path.lexists(canonical_lock):
+            with _master_db_inprocess_lock(canonical_db, cancel_event, timeout=validated_timeout):
+                if not os.path.lexists(canonical_lock):
+                    try:
+                        result = check_or_update()
+                    except DatabaseUpdateCancelledError:
+                        raise
+                    except (DatabaseUpdateError, OSError, sqlite3.Error):
+                        if not os.path.lexists(canonical_lock):
+                            raise
+                    else:
+                        if not os.path.lexists(canonical_lock):
+                            return result
+            # A writer appeared during the check. Discard that snapshot once.
+        with _master_db_update_lock(canonical_db, cancel_event, timeout=validated_timeout):
+            return check_or_update()
 
     def ensure_latest(
         self,

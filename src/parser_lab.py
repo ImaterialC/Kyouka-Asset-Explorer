@@ -14,7 +14,12 @@ from typing import Any, Literal, Mapping
 from uuid import uuid4
 
 from . import __version__
-from .asset_bundle import MAX_BUNDLE_JAPANESE_TEXT_BYTES, _get_unitypy
+from .asset_bundle import (
+    MAX_BUNDLE_JAPANESE_TEXT_BYTES,
+    _get_unitypy,
+    _object_declared_byte_size,
+    _validate_unity_bundle_input,
+)
 from .bundle_content_index import (
     BundleContentProfile,
     TextAssetPayloadKind,
@@ -194,35 +199,40 @@ def _finalize(report: ParserLabReport, *, forced_outcome: str = "") -> ParserLab
 def _bounded_story_payload(
     raw_payload: Any,
     max_bytes: int,
+    *,
+    materialize: bool = True,
 ) -> tuple[bytearray | bytes | None, int]:
-    """Restore Story bytes without allocating an unbounded UTF-8 copy.
+    """Count TextAsset bytes and optionally restore Story bytes in bounded chunks.
 
     For UnityPy strings, encode in bounded chunks and stop as soon as the
     remaining aggregate byte budget would be exceeded. A size of -1 means the
     full encoded size was intentionally not materialized.
     """
     if isinstance(raw_payload, str):
-        encoded = bytearray()
+        encoded = bytearray() if materialize else None
+        payload_size = 0
         for offset in range(0, len(raw_payload), 64 * 1024):
             chunk = raw_payload[offset : offset + 64 * 1024].encode(
                 "utf-8",
                 errors="surrogateescape",
             )
-            if len(encoded) + len(chunk) > max_bytes:
+            payload_size += len(chunk)
+            if payload_size > max_bytes:
                 return None, -1
-            encoded.extend(chunk)
-        return encoded, len(encoded)
+            if encoded is not None:
+                encoded.extend(chunk)
+        return encoded, payload_size
     if isinstance(raw_payload, memoryview):
         payload_size = raw_payload.nbytes
-        if payload_size > max_bytes:
+        if not materialize or payload_size > max_bytes:
             return None, payload_size
         return raw_payload.tobytes(), payload_size
     if isinstance(raw_payload, (bytes, bytearray)):
         payload_size = len(raw_payload)
-        if payload_size > max_bytes:
+        if not materialize or payload_size > max_bytes:
             return None, payload_size
         return bytes(raw_payload), payload_size
-    raise TypeError("Story TextAsset payload is not a string or bytes-like value.")
+    raise TypeError("TextAsset payload is not a string or bytes-like value.")
 
 
 def _hash_file(path: Path) -> tuple[int, str, str]:
@@ -271,6 +281,15 @@ def _inspect_unity_bundle(
     max_text_samples: int,
     typetree_path: Path | str | None = None,
 ) -> None:
+    try:
+        _validate_unity_bundle_input(path)
+    except (ValueError, OSError) as exc:
+        _add_stage(
+            report, "unitypy_load", "failed", "Bundle preflight failed.",
+            errors=[_bounded_error(exc)],
+        )
+        return
+
     try:
         unitypy = _get_unitypy()
     except Exception as exc:
@@ -345,6 +364,9 @@ def _inspect_unity_bundle(
             unity_version="" if unity_version == "unavailable" else unity_version,
             warnings_out=attach_warnings,
         )
+        effective_version = getattr(attached_gen, "unity_version", "")
+        if isinstance(effective_version, str) and effective_version:
+            unity_version = effective_version
         for warn in attach_warnings:
             if warn not in report.warnings and len(report.warnings) < 50:
                 report.warnings.append(warn)
@@ -406,6 +428,7 @@ def _inspect_unity_bundle(
     object_types: dict[str, int] = {}
     text_samples_before = report.japanese_text_field_count
     story_text_asset_count = 0
+    raw_text_bytes = 0
     story_payload_bytes = 0
     story_payload_limit_exceeded = False
     story_scan_incomplete = False
@@ -473,108 +496,57 @@ def _inspect_unity_bundle(
                 # Count image objects without decoding large texture payloads.
                 continue
 
-            if object_type == "TextAsset" and (
-                story_payload_limit_exceeded
-                or story_payload_bytes >= MAX_PARSER_LAB_STORY_PAYLOAD_BYTES
-            ):
-                # Once the aggregate Story budget is exhausted, identify later
-                # Story TextAssets by name only. UnityPy's peek_name() reads the
-                # name field without materializing the complete m_Script value.
-                try:
-                    peek_name = getattr(obj, "peek_name", None)
-                    if not callable(peek_name):
-                        raise RuntimeError(
-                            "UnityPy TextAsset exposes no peek_name(); refusing an unbounded read."
-                        )
-                    object_name = str(peek_name() or "")
-                    if not object_name:
-                        raise RuntimeError(
-                            "UnityPy could not peek the TextAsset name after the Story payload budget."
-                        )
-                except Exception as exc:
-                    # We cannot prove this remaining TextAsset is non-Story, so
-                    # the Story scan must be reported as incomplete.
-                    story_scan_incomplete = True
-                    if story_payload_bytes >= MAX_PARSER_LAB_STORY_PAYLOAD_BYTES:
-                        story_payload_limit_exceeded = True
-                    read_failure_count += 1
-                    if len(read_errors) < 50:
-                        read_errors.append(
-                            f"path_id={path_id} type=TextAsset name peek: {_bounded_error(exc)}"
-                        )
-                    continue
-
-                if classify_text_asset_name(object_name, path.name) == BundleContentProfile.STORY_ONLY.value:
-                    story_payload_limit_exceeded = True
-                    story_text_asset_count += 1
-                    if len(story_text_assets) < 50:
-                        story_text_assets.append(
-                            {
-                                "path_id": path_id,
-                                "object_name": object_name[:200],
-                                "payload_bytes": -1,
-                                "command_count": 0,
-                                "japanese_command_count": 0,
-                                "parser_status": "skipped_limit",
-                            }
-                        )
-                    continue
-
-            if object_type == "TextAsset" and not story_payload_limit_exceeded:
-                # A single oversized Story TextAsset would otherwise be fully
-                # materialized by UnityPy before the byte budget can inspect m_Script.
-                # Use the serialized object size as a conservative upper bound and
-                # peek its name before reading only when that upper bound exceeds
-                # the remaining Story budget.
-                remaining_payload_budget = (
-                    MAX_PARSER_LAB_STORY_PAYLOAD_BYTES - story_payload_bytes
-                )
-                try:
-                    serialized_object_size = int(_value(obj, "byte_size", 0) or 0)
-                except (TypeError, ValueError, OverflowError):
-                    serialized_object_size = 0
-                if serialized_object_size > remaining_payload_budget:
-                    peek_name = getattr(obj, "peek_name", None)
-                    if not callable(peek_name):
-                        story_scan_incomplete = True
-                        read_failure_count += 1
-                        if len(read_errors) < 50:
-                            read_errors.append(
-                                f"path_id={path_id} type=TextAsset preflight: UnityPy has no peek_name(); oversized TextAsset skipped conservatively."
-                            )
-                        continue
+            if object_type == "TextAsset":
+                remaining = MAX_BUNDLE_JAPANESE_TEXT_BYTES - raw_text_bytes
+                declared = _object_declared_byte_size(obj) or 0
+                raw_limited = remaining <= 0 or declared > remaining
+                if raw_limited:
+                    text_truncation_reasons_set.add("max_raw_text_bytes")
+                story_remaining = MAX_PARSER_LAB_STORY_PAYLOAD_BYTES - story_payload_bytes
+                if (
+                    raw_limited or story_payload_limit_exceeded
+                    or story_remaining <= 0 or declared > story_remaining
+                ):
                     try:
-                        peeked_name = str(peek_name() or "")
-                    except Exception as exc:
+                        peek_name = getattr(obj, "peek_name", None)
+                        if not callable(peek_name):
+                            raise RuntimeError(
+                                "UnityPy TextAsset exposes no peek_name(); refusing an unbounded read."
+                            )
+                        object_name = str(peek_name() or "")
+                        if not object_name:
+                            raise RuntimeError(
+                                "UnityPy could not peek the TextAsset name within the payload budget."
+                            )
+                    except Exception as exc:  # noqa: BLE001 - unknown TextAsset shape must mark scan incomplete
+                        # We cannot prove this remaining TextAsset is non-Story, so
+                        # the Story scan must be reported as incomplete.
                         story_scan_incomplete = True
+                        if story_payload_bytes >= MAX_PARSER_LAB_STORY_PAYLOAD_BYTES:
+                            story_payload_limit_exceeded = True
                         read_failure_count += 1
                         if len(read_errors) < 50:
                             read_errors.append(
-                                f"path_id={path_id} type=TextAsset preflight name peek: {_bounded_error(exc)}"
+                                f"path_id={path_id} type=TextAsset name peek: {_bounded_error(exc)}"
                             )
                         continue
-                    if not peeked_name:
-                        story_scan_incomplete = True
-                        read_failure_count += 1
-                        if len(read_errors) < 50:
-                            read_errors.append(
-                                f"path_id={path_id} type=TextAsset preflight: UnityPy returned no name for an oversized TextAsset; skipped conservatively."
-                            )
-                        continue
-                    if classify_text_asset_name(peeked_name, path.name) == BundleContentProfile.STORY_ONLY.value:
+
+                    if classify_text_asset_name(object_name, path.name) == BundleContentProfile.STORY_ONLY.value:
                         story_payload_limit_exceeded = True
                         story_text_asset_count += 1
                         if len(story_text_assets) < 50:
                             story_text_assets.append(
                                 {
                                     "path_id": path_id,
-                                    "object_name": peeked_name[:200],
+                                    "object_name": object_name[:200],
                                     "payload_bytes": -1,
                                     "command_count": 0,
                                     "japanese_command_count": 0,
                                     "parser_status": "skipped_limit",
                                 }
                             )
+                        continue
+                    if raw_limited:
                         continue
 
             try:
@@ -620,6 +592,16 @@ def _inspect_unity_bundle(
                     is_story_asset = (
                         text_category == BundleContentProfile.STORY_ONLY.value
                     )
+                    payload, payload_size = _bounded_story_payload(
+                        raw_payload, remaining, materialize=is_story_asset
+                    )
+                    if payload_size < 0 or payload_size > remaining:
+                        text_truncation_reasons_set.add("max_raw_text_bytes")
+                        raw_text_bytes = MAX_BUNDLE_JAPANESE_TEXT_BYTES
+                        if not is_story_asset:
+                            continue
+                    else:
+                        raw_text_bytes += payload_size
                     if is_story_asset:
                         story_text_asset_count += 1
                         if story_payload_limit_exceeded:
@@ -635,13 +617,7 @@ def _inspect_unity_bundle(
                                     }
                                 )
                             continue
-                        remaining_payload_budget = (
-                            MAX_PARSER_LAB_STORY_PAYLOAD_BYTES - story_payload_bytes
-                        )
-                        story_payload, payload_size = _bounded_story_payload(
-                            raw_payload,
-                            remaining_payload_budget,
-                        )
+                        story_payload = payload if payload_size <= story_remaining else None
                         if story_payload is None:
                             story_payload_limit_exceeded = True
                             if len(story_text_assets) < 50:
@@ -995,11 +971,14 @@ def _inspect_unity_bundle(
             },
         )
 
-    if read_failure_count or script_unparsed or story_payload_limit_exceeded or provider_degraded:
+    if (
+        read_failure_count or script_unparsed or story_payload_limit_exceeded
+        or provider_degraded or "max_raw_text_bytes" in text_truncation_reasons_set
+    ):
         payload_status: StageStatus = "partial"
         payload_message = (
             "One or more supported object payloads or game-specific TypeTrees could not be read, "
-            "or the Story payload budget intentionally prevented later full reads."
+            "or a TextAsset payload budget prevented full reads."
         )
     elif supported_payload_objects == 0:
         payload_status = "skipped"
@@ -1020,6 +999,7 @@ def _inspect_unity_bundle(
             "supported_payload_objects": supported_payload_objects,
             "successfully_read_payload_objects": successfully_read_payload_objects,
             "object_read_failures": read_failure_count,
+            "raw_text_bytes": raw_text_bytes,
             "unparsed_script_objects": script_unparsed,
             "object_types_seen": len(object_types),
             **(

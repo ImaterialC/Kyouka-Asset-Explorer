@@ -20,6 +20,29 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+_VALID_MASTER_DB_PROVIDERS = frozenset({"official_cdb", "robo_ninon", "custom"})
+
+
+def _configure_console_streams(*, force_utf8: bool = False) -> None:
+    """Configure stdout/stderr safely for Windows CP932 TTYs and piped/JSON runs."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            is_tty = bool(stream.isatty())
+        except (AttributeError, ValueError, OSError):
+            is_tty = False
+        try:
+            if force_utf8 or not is_tty:
+                reconfigure(encoding="utf-8", errors="replace")
+            else:
+                reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
 
 def _read_application_version_fallback() -> str:
     try:
@@ -50,19 +73,101 @@ def _flag_value(args: Sequence[str], flag: str) -> str:
 
 
 def _has_bundle_name_option(args: Sequence[str]) -> bool:
-    return any(_has_flag(args, flag) for flag in (
-        "--normalize-bundle-names", "--revert-bundle-names", "--bundle-family", "--batch-id", "--apply",
-    ))
+    return any(
+        _has_flag(args, flag)
+        for flag in ("--normalize-bundle-names", "--revert-bundle-names")
+    )
 
 
 def _has_unit_export_option(args: Sequence[str]) -> bool:
-    return any(_has_flag(args, flag) for flag in (
-        "--export-unit-jsonl", "--db", "--overwrite",
-    ))
+    return _has_flag(args, "--export-unit-jsonl")
+
+
+def _has_strict_island_option(args: Sequence[str]) -> bool:
+    return (
+        _has_bundle_name_option(args)
+        or _has_unit_export_option(args)
+        or any(item.startswith(("--atlas-", "--restore-canvas")) for item in args)
+    )
+
+
+def _read_configured_master_db_provider_fallback(args: Sequence[str]) -> str:
+    """Resolve configured Master DB provider using stdlib only, or 'unknown'."""
+    if "--no-config" in args:
+        return "official_cdb"
+    candidates: list[Path] = []
+    if _has_flag(args, "--config"):
+        explicit = _flag_value(args, "--config").strip()
+        if not explicit:
+            return "unknown"
+        candidates.append(Path(explicit).expanduser())
+    else:
+        frozen = bool(getattr(sys, "frozen", False))
+        app_root = (
+            Path(sys.executable).resolve().parent / "KyoukaData"
+            if frozen
+            else Path(__file__).resolve().parent
+        )
+        candidates.extend((app_root / "kyouka_config.json", app_root / "pae_config.json"))
+        if not frozen:
+            cwd = Path.cwd()
+            if cwd != app_root:
+                candidates.extend((cwd / "kyouka_config.json", cwd / "pae_config.json"))
+
+    source = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if source is None:
+        return "unknown"
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "unknown"
+    if not isinstance(raw, dict):
+        return "unknown"
+    provider = str(raw.get("master_db_source", "") or "").strip().casefold()
+    if provider in _VALID_MASTER_DB_PROVIDERS:
+        return provider
+    return "unknown"
+
+
+def _print_missing_requests_help() -> None:
+    app_ver = _read_application_version_fallback()
+    print(
+        f"usage: kyouka_asset_explorer.py [-h] [--app-version] [--gui | --cli] "
+        f"[--no-config | --config PATH] ...\n\n"
+        f"PriconneRe:TL — Kyouka Asset Explorer v{app_ver} - GUI & CLI\n\n"
+        f"Common options:\n"
+        f"  -h, --help                 Show this help message and exit\n"
+        f"  --app-version              Show the application version and exit\n"
+        f"  --gui                      Launch the desktop GUI (default)\n"
+        f"  --cli                      Launch the interactive terminal menu\n"
+        f"  --no-config                Ignore saved config files and use defaults\n"
+        f"  --config PATH              Load settings from an explicit JSON file\n"
+        f"  --manifest PATTERN         Download/sync CDN manifests (--json supported)\n"
+        f"  --list-bundles             List CDN manifest entries read-only (--json)\n"
+        f"  --update-master-db         Update Master DB headlessly (--json)\n"
+        f"  --export-unit-jsonl ID     Export per-unit Japanese Master DB JSONL\n"
+        f"  --normalize-bundle-names   Preview/apply canonical bundle prefixes\n"
+        f"  --revert-bundle-names      Revert a canonical bundle rename batch\n"
+        f"  --atlas-slice / --atlas-compare / --atlas-rebuild\n"
+        f"                             Offline PNG atlas utility\n\n"
+        f"Note: install dependencies with 'python -m pip install -r requirements.txt' "
+        f"for full CLI options and CDN operations."
+    )
 
 
 def _ensure_requests(args: Sequence[str] = ()) -> None:
     if importlib.util.find_spec("requests") is None:
+        if "--help" in args or "-h" in args:
+            _configure_console_streams(force_utf8=False)
+            _print_missing_requests_help()
+            sys.exit(0)
+        if "--app-version" in args and not _has_strict_island_option(args):
+            _configure_console_streams(force_utf8=False)
+            print(
+                f"PriconneRe:TL — Kyouka Asset Explorer v{_read_application_version_fallback()}"
+            )
+            sys.exit(0)
+
         missing_msg = (
             "The 'requests' package is not installed. "
             "Run: python -m pip install -r requirements.txt"
@@ -80,11 +185,7 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
             or "--list-bundles" in args
             or _has_flag(args, "--manifest")
         ):
-            if hasattr(sys.stdout, "reconfigure"):
-                try:
-                    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-                except Exception:  # noqa: BLE001, S110
-                    pass
+            _configure_console_streams(force_utf8=True)
             app_ver = _read_application_version_fallback()
             if atlas_op is not None:
                 payload: dict[str, object] = {
@@ -137,7 +238,7 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
                     "application_version": app_ver,
                     "status": "error",
                     "updated": False,
-                    "provider": "official_cdb",
+                    "provider": _read_configured_master_db_provider_fallback(args),
                     "db_path": "",
                     "previous_truth_version": None,
                     "truth_version": None,
@@ -204,6 +305,7 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
                 }
             print(json.dumps(payload, ensure_ascii=False))
             sys.exit(1)
+        _configure_console_streams(force_utf8=False)
         print(
             "[ERROR] The 'requests' package is not installed.\n"
             "Run the following command first:\n"
@@ -216,19 +318,14 @@ def _ensure_requests(args: Sequence[str] = ()) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
+    _configure_console_streams(force_utf8="--json" in args)
     _ensure_requests(args)
 
-    has_headless_op = (
-        any(item.startswith(("--atlas-", "--restore-canvas")) for item in args)
-        or _has_bundle_name_option(args)
-        or _has_unit_export_option(args)
-        or "--update-master-db" in args
-        or "--list-bundles" in args
-        or ("--json" in args and _has_flag(args, "--manifest"))
-    )
-
-    # Explicit GUI flag or zero arguments -> launch Desktop GUI with CLI fallback
-    if not args or ("--gui" in args and not has_headless_op):
+    # Zero arguments or standalone --gui -> launch Desktop GUI (with CLI fallback
+    # only when launched with zero arguments). Any --gui combined with other flags
+    # is forwarded to src.cli.main() for symmetric exit-2 validation.
+    if not args or all(item == "--gui" for item in args):
+        tk = None
         try:
             import tkinter as tk
 
@@ -240,8 +337,9 @@ def main(argv: list[str] | None = None) -> None:
             if "--gui" in args:
                 print(f"[ERROR] Unable to open the GUI: {exc}", file=sys.stderr)
                 sys.exit(1)
+            gui_exc_types = (tk.TclError, RuntimeError) if tk is not None else (RuntimeError,)
             if not isinstance(exc, ImportError) and not (
-                isinstance(exc, (tk.TclError, RuntimeError))
+                isinstance(exc, gui_exc_types)
                 and any(marker in str(exc).casefold() for marker in (
                     "no display", "couldn't connect to display", "cannot open display",
                     "display name", "missing display", "headless", "init.tcl", "tk.tcl",
@@ -249,15 +347,13 @@ def main(argv: list[str] | None = None) -> None:
             ):
                 raise
             print(
-                f"[INFO] GUI is unavailable ({exc}). Falling back to the interactive CLI...\n"
+                f"[INFO] GUI is unavailable ({exc}). Falling back to the interactive CLI...\n",
+                file=sys.stderr,
             )
             from src.cli import run_interactive
 
             run_interactive()
             return
-
-    if "--cli" in args and not has_headless_op:
-        args = [a for a in args if a != "--cli"]
 
     from src.cli import main as cli_main
 

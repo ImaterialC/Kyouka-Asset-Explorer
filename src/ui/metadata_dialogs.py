@@ -902,6 +902,13 @@ class MetadataAssetMatchesDialog:
         """Update the CDN matches tab status line."""
         self.status_var.set(text)
 
+    def is_open(self) -> bool:
+        """Return ``True`` while the underlying Toplevel window still exists."""
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
     def close(self) -> None:
         """Destroy the asset matches dialog without dispatching any action."""
         self.win.destroy()

@@ -4,19 +4,19 @@ import errno
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
 import time
-import uuid
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PureWindowsPath
+from typing import Any, TypeVar
 
 from .bundle_content_index import BundleContentProfile
 
@@ -30,36 +30,87 @@ HAS_UNITYPY = importlib.util.find_spec("UnityPy") is not None
 
 
 @contextmanager
-def process_file_lock(lock_path: Path) -> Iterator[None]:
+def process_file_lock(
+    lock_path: Path, *, timeout: float | None = 30.0, cancel_event: threading.Event | None = None,
+) -> Iterator[None]:
     """Lock a persistent sidecar. Removing it could split writers across inodes."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as stream:
         if os.name == "nt":
             import msvcrt
-
-            # Lock byte zero beyond EOF without a racing sentinel write.
             stream.seek(0)
-            while True:
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                        raise
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        first_attempt = True
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError(f"Cancelled waiting for lock: {lock_path}")
+            if not first_attempt and deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock: {lock_path}")
+            first_attempt = False
             try:
-                yield
-            finally:
+                if os.name == "nt":
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK):
+                    raise
+                delay = 0.05
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}") from exc
+                    delay = min(delay, remaining)
+                time.sleep(delay)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+_T = TypeVar("_T")
+
+
+def _retry_sharing_violation(operation: Callable[[], _T]) -> _T:
+    for delay in (0.02, 0.03, 0.04, 0.05, 0.05):
+        try:
+            return operation()
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(delay)
+    return operation()
+
+
+def read_text_with_retry(path: Path) -> str:
+    return _retry_sharing_violation(lambda: path.read_text(encoding="utf-8"))
+
+
+def replace_file_with_retry(src: Path, dst: Path) -> None:
+    _retry_sharing_violation(lambda: os.replace(src, dst))
+
+
+def unlink_with_retry(path: Path) -> None:
+    _retry_sharing_violation(lambda: path.unlink(missing_ok=True))
+
+
+def _parse_strict_int(raw: object) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[+-]?[0-9]+", raw.strip()):
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
 
 
 @contextmanager
@@ -71,7 +122,7 @@ def staged_path(target: Path) -> Iterator[Path]:
         os.close(fd)
         yield temporary
     finally:
-        temporary.unlink(missing_ok=True)
+        unlink_with_retry(temporary)
 
 
 def configure_unitypy() -> bool:
@@ -110,11 +161,24 @@ def _portable_paths(values: dict[str, Any], *, loading: bool) -> dict[str, Any]:
             value = values.get(key)
             if not isinstance(value, str) or not value.strip():
                 continue
-            path = Path(value).expanduser()
-            if loading and not path.is_absolute():
-                values[key] = str(APP_ROOT / path)
-            elif not loading and path.is_absolute() and path.is_relative_to(APP_ROOT):
-                values[key] = str(path.relative_to(APP_ROOT))
+            try:
+                windows = PureWindowsPath(value.strip())
+                if (windows.drive and not windows.root) or ".." in windows.parts or "\x00" in value:
+                    raise ValueError("Unsafe portable path")
+                path = Path(value.strip()).expanduser()
+                relative = not path.is_absolute()
+                if relative:
+                    if windows.anchor:
+                        raise ValueError("Ambiguous portable path")
+                    path = APP_ROOT / path
+                root = APP_ROOT.resolve()
+                resolved = path.resolve()
+                inside = resolved.is_relative_to(root)
+                if relative and not inside:
+                    raise ValueError("Portable path escapes application directory")
+                values[key] = str(resolved.relative_to(root) if inside and not loading else resolved)
+            except (OSError, RuntimeError, ValueError):
+                values.pop(key, None)
     return values
 
 
@@ -266,26 +330,21 @@ def runtime_state_path(filename: str, *, migrate: bool = True) -> Path:
     if not migrate:
         return legacy if legacy.is_file() else canonical
 
-    try:
-        canonical.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return legacy
-
     if not legacy.is_file():
         return canonical
-
-    temporary: Path | None = None
     try:
-        temporary = canonical.with_name(
-            f".{canonical.name}.{uuid.uuid4().hex}.migrating"
-        )
-        temporary.write_bytes(legacy.read_bytes())
-        temporary.replace(canonical)
+        with process_file_lock(canonical.with_name(f".{canonical.name}.lock")):
+            if canonical.exists() or not legacy.is_file():
+                return canonical
+            with staged_path(canonical) as temporary:
+                shutil.copyfile(legacy, temporary)
+                if os.name == "nt":
+                    os.rename(temporary, canonical)
+                else:
+                    os.link(temporary, canonical)  # staged_path removes the temporary name
         return canonical
     except OSError:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        return legacy
+        return canonical if canonical.exists() else legacy
 
 
 class ManifestType(Enum):
@@ -480,11 +539,16 @@ class RuntimeSettings:
                 json.dumps(_portable_paths(asdict(self), loading=False), indent=2, ensure_ascii=False),
                 encoding="utf-8",
             )
-            os.replace(temporary, target)
+            replace_file_with_retry(temporary, target)
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "RuntimeSettings":
+    def load(cls, path: Path | None = None) -> RuntimeSettings:
         """Load settings from the app directory, with legacy/CWD migration fallback."""
+        with _SETTINGS_LOCK:
+            return cls._load_locked(path)
+
+    @classmethod
+    def _load_locked(cls, path: Path | None) -> RuntimeSettings:
         target = Path(path) if path is not None else SETTINGS_PATH
         candidates = [target]
         if target == SETTINGS_PATH:
@@ -498,7 +562,7 @@ class RuntimeSettings:
         if source is None:
             return cls()
         try:
-            raw_data = json.loads(source.read_text(encoding="utf-8"))
+            raw_data = json.loads(read_text_with_retry(source), parse_int=_parse_strict_int)
             if not isinstance(raw_data, dict):
                 return cls()
             raw: dict[str, Any] = raw_data
@@ -521,7 +585,8 @@ class RuntimeSettings:
                 "master_db_custom_url",
             )
             for name in string_fields:
-                if not isinstance(filtered.get(name, getattr(defaults, name)), str):
+                value = filtered.get(name, getattr(defaults, name))
+                if not isinstance(value, str) or (name in _PATH_FIELDS and "\x00" in value):
                     filtered[name] = getattr(defaults, name)
 
             _portable_paths(filtered, loading=True)
@@ -555,28 +620,11 @@ class RuntimeSettings:
                 "max_unknown_size_movie_bytes",
             )
             for name in integer_fields:
-                value = filtered.get(name, getattr(defaults, name))
-                if isinstance(value, bool):
-                    filtered[name] = getattr(defaults, name)
-                elif isinstance(value, int):
-                    filtered[name] = value
-                elif isinstance(value, str) and value.strip().lstrip("+-").isdigit():
-                    filtered[name] = int(value)
-                else:
-                    filtered[name] = getattr(defaults, name)
+                parsed = _parse_strict_int(filtered.get(name))
+                filtered[name] = getattr(defaults, name) if parsed is None else parsed
 
-            version_value = filtered.get("version", defaults.version)
-            if version_value is None:
-                filtered["version"] = None
-            elif isinstance(version_value, bool):
-                filtered["version"] = None
-            elif isinstance(version_value, int):
-                filtered["version"] = version_value if version_value > 0 else None
-            elif isinstance(version_value, str) and version_value.strip().isdigit():
-                parsed_version = int(version_value)
-                filtered["version"] = parsed_version if parsed_version > 0 else None
-            else:
-                filtered["version"] = None
+            version = _parse_strict_int(filtered.get("version"))
+            filtered["version"] = version if version is not None and version > 0 else None
 
             if "worker_policy_version" not in raw:
                 # Upgrade the previous hard-coded default of two processes, but keep
@@ -629,7 +677,7 @@ class RuntimeSettings:
             return cls()
 
     @classmethod
-    def for_legacy_api(cls) -> "RuntimeSettings":
+    def for_legacy_api(cls) -> RuntimeSettings:
         """Defaults matching original Dataminer() API for backward compatibility (example.py)."""
         return cls(
             download_mode=DownloadMode.SKIP.value,

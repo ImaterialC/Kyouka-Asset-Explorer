@@ -130,9 +130,10 @@ from .mdb import MDB
 from .metadata_asset_links import (
     MetadataAssetMatch,
     MetadataAssetQuery,
+    _format_manifest_item_path,
+    _is_cdb_or_sig_item,
     build_exact_regex,
     build_metadata_search_plan,
-    iter_manifest_asset_matches,
 )
 from .metadata_catalog import MetadataCatalog
 from .metadata_unity_links import (
@@ -157,6 +158,9 @@ from .retry_planner import (
     build_retry_target as _build_retry_target,  # noqa: F401
 )
 from .typetree_provider import load_typetree_provider
+
+
+MAX_METADATA_CDN_QUERIES = 64
 
 
 def _metadata_manifest_kind(manifest: object) -> str:
@@ -668,6 +672,8 @@ class Dataminer:
             cancel_event=cancel_event,
         )
 
+    MAX_METADATA_CDN_QUERIES = MAX_METADATA_CDN_QUERIES
+
     def find_cdn_asset_queries(
         self,
         queries: tuple[MetadataAssetQuery, ...] | list[MetadataAssetQuery],
@@ -677,16 +683,27 @@ class Dataminer:
         callbacks: DatamineCallbacks | None = None,
         cancel_event: threading.Event | None = None,
     ) -> list[MetadataAssetMatch]:
-        """Search multiple typed DB identifiers against the CDN manifests in one pass.
+        """Search multiple typed DB identifiers against CDN manifests in one manifest-first pass.
 
         Each match retains the exact query value, semantic role, and DB relationship
         explanation. Duplicate manifest entries are merged without losing provenance.
         """
-        active_queries = tuple(
+        raw_queries = tuple(
             query for query in queries if str(getattr(query, "value", "")).strip()
         )
-        if not active_queries:
+        if not raw_queries:
             raise ValueError("At least one typed metadata identifier is required.")
+
+        if len(raw_queries) > self.MAX_METADATA_CDN_QUERIES:
+            _emit_log(
+                callbacks,
+                "warn",
+                f"Metadata CDN query count ({len(raw_queries)}) exceeds the "
+                f"{self.MAX_METADATA_CDN_QUERIES}-query cap; truncating remaining queries.",
+            )
+            active_queries = raw_queries[: self.MAX_METADATA_CDN_QUERIES]
+        else:
+            active_queries = raw_queries
 
         active = settings or self._settings
         active_limit = max(1, int(limit))
@@ -713,112 +730,184 @@ class Dataminer:
                 )
             )
 
-            results: dict[
-                tuple[str, str, str, str, str, str], MetadataAssetMatch
-            ] = {}
             # Preserve a fair share for each DB-linked identifier. A broad Unit ID
             # must not consume the whole display limit before prefab/bg/still IDs
             # have had a chance to contribute their more specific candidates.
             per_query_limit = max(25, active_limit // len(active_queries))
-            for query_index, query in enumerate(active_queries, start=1):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                needle = str(query.value).strip()
-                allowed = set(query.manifest_kinds)
-                if not allowed:
+            prepared_queries: list[
+                tuple[int, MetadataAssetQuery, str, str, set[str], set[str]]
+            ] = []
+            for query_index, query in enumerate(active_queries):
+                allowed_kinds = {str(v) for v in query.manifest_kinds if str(v)}
+                if not allowed_kinds:
                     continue
+                needle = str(query.value).strip()
                 allowed_manifest_names = {
                     str(name).strip().casefold()
                     for name in getattr(query, "manifest_names", ())
                     if str(name).strip()
                 }
-                query_match_count = 0
+                prepared_queries.append(
+                    (
+                        query_index,
+                        query,
+                        needle,
+                        needle.lower(),
+                        allowed_kinds,
+                        allowed_manifest_names,
+                    )
+                )
 
-                for manifest_index, manifest in enumerate(manifests, start=1):
+            per_query_matches: list[list[MetadataAssetMatch]] = [
+                [] for _ in active_queries
+            ]
+            per_query_seen: list[set[tuple[str, str, str, str, str, str]]] = [
+                set() for _ in active_queries
+            ]
+
+            for manifest_index, manifest in enumerate(manifests, start=1):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                kind = _metadata_manifest_kind(manifest)
+                if not kind:
+                    continue
+                manifest_name = str(getattr(manifest, "name", "") or "").strip()
+                manifest_name_cf = manifest_name.casefold()
+
+                applicable = [
+                    spec
+                    for spec in prepared_queries
+                    if len(per_query_matches[spec[0]]) < per_query_limit
+                    and kind in spec[4]
+                    and (not spec[5] or manifest_name_cf in spec[5])
+                ]
+                if not applicable:
+                    if all(
+                        len(per_query_matches[spec[0]]) >= per_query_limit
+                        for spec in prepared_queries
+                    ):
+                        break
+                    continue
+
+                _emit_stage(
+                    callbacks,
+                    f"Scanning manifest {manifest_index}/{len(manifests)} "
+                    f"({manifest_name or manifest.name}) for {len(applicable)} "
+                    f"metadata quer{'y' if len(applicable) == 1 else 'ies'}...",
+                )
+                try:
+                    raw_files = list(manifest.files)
+                except DownloadCancelledError:
+                    break
+                except Exception as exc:  # noqa: BLE001 - malformed metadata manifests are skipped
+                    _emit_log(
+                        callbacks,
+                        "warn",
+                        f"Could not read manifest {manifest.name} for metadata cross-reference: {exc}",
+                    )
+                    continue
+
+                # Pre-filter G-07 CDB/.sig entries and normalize item names once per manifest.
+                normalized_items: list[tuple[Any, str, str, str, str]] = []
+                for item in raw_files:
+                    asset_name = str(getattr(item, "name", ""))
+                    item_cdn_path = str(getattr(item, "raw_path", "") or "")
+                    item_path = _format_manifest_item_path(manifest, item)
+                    if _is_cdb_or_sig_item(item, asset_name, item_cdn_path, item_path):
+                        continue
+                    normalized_items.append(
+                        (item, asset_name, asset_name.lower(), item_cdn_path, item_path)
+                    )
+
+                for query_index, query, needle, needle_lower, _kinds, _mnames in applicable:
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                    remaining_query_matches = per_query_limit - query_match_count
-                    if remaining_query_matches <= 0 or len(results) >= active_limit:
-                        break
-                    kind = _metadata_manifest_kind(manifest)
-                    if kind not in allowed:
-                        continue
-                    manifest_name = str(getattr(manifest, "name", "") or "").strip()
-                    if (
-                        allowed_manifest_names
-                        and manifest_name.casefold() not in allowed_manifest_names
-                    ):
-                        continue
-
-                    _emit_stage(
-                        callbacks,
-                        f"Searching CDN query {query_index}/{len(active_queries)} "
-                        f"({query.role}={needle}) in manifest {manifest_index}/{len(manifests)}: "
-                        f"{manifest.name}",
-                    )
-                    try:
-                        found = iter_manifest_asset_matches(
-                            (manifest,),
-                            needle,
-                            limit=remaining_query_matches,
-                            query_role=query.role,
-                            query_evidence=query.evidence,
-                            allowed_kinds=query.manifest_kinds,
-                        )
-                    except DownloadCancelledError:
-                        break
-                    except Exception as exc:
-                        _emit_log(
-                            callbacks,
-                            "warn",
-                            f"Could not search manifest {manifest.name} for "
-                            f"{query.role}={needle}: {exc}",
-                        )
-                        continue
-
-                    query_match_count += len(found)
-                    for match in found:
-                        key = (
-                            match.manifest_name,
-                            match.asset_name,
-                            match.kind,
-                            match.path,
-                            match.hash,
-                            match.raw_path,
-                        )
-                        existing = results.get(key)
-                        if existing is None:
-                            results[key] = match
+                    bucket = per_query_matches[query_index]
+                    seen = per_query_seen[query_index]
+                    for item, asset_name, name_lower, item_cdn_path, item_path in normalized_items:
+                        if needle_lower not in name_lower:
                             continue
-                        provenance = list(
-                            zip(
-                                existing.matched_queries,
-                                existing.match_roles,
-                                existing.match_evidence,
+                        item_hash = str(getattr(item, "hash", "") or "")
+                        key = (
+                            manifest_name,
+                            asset_name,
+                            kind,
+                            item_path,
+                            item_hash,
+                            item_cdn_path,
+                        )
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        bucket.append(
+                            MetadataAssetMatch(
+                                manifest_name,
+                                asset_name,
+                                kind,
+                                max(0, int(getattr(item, "size", 0) or 0)),
+                                item_path,
+                                item_hash,
+                                (needle,),
+                                (query.role,),
+                                (query.evidence,),
+                                item_cdn_path,
+                                str(getattr(item, "content_md5", "") or "").strip().casefold(),
                             )
                         )
-                        for record in zip(
-                            match.matched_queries,
-                            match.match_roles,
-                            match.match_evidence,
-                        ):
-                            if record not in provenance:
-                                provenance.append(record)
-                        results[key] = replace(
-                            existing,
-                            matched_queries=tuple(item[0] for item in provenance),
-                            match_roles=tuple(item[1] for item in provenance),
-                            match_evidence=tuple(item[2] for item in provenance),
-                        )
+                        if len(bucket) >= per_query_limit:
+                            break
 
-                    if len(results) >= active_limit:
-                        _emit_log(
-                            callbacks,
-                            "warn",
-                            f"CDN search reached the {active_limit}-match display limit; "
-                            "narrow the metadata search.",
+            results: dict[
+                tuple[str, str, str, str, str, str], MetadataAssetMatch
+            ] = {}
+            reached_limit = False
+            for bucket in per_query_matches:
+                for match in bucket:
+                    key = (
+                        match.manifest_name,
+                        match.asset_name,
+                        match.kind,
+                        match.path,
+                        match.hash,
+                        match.raw_path,
+                    )
+                    existing = results.get(key)
+                    if existing is None:
+                        if len(results) >= active_limit:
+                            reached_limit = True
+                            break
+                        results[key] = match
+                        continue
+                    provenance = list(
+                        zip(
+                            existing.matched_queries,
+                            existing.match_roles,
+                            existing.match_evidence,
                         )
-                        break
+                    )
+                    for record in zip(
+                        match.matched_queries,
+                        match.match_roles,
+                        match.match_evidence,
+                    ):
+                        if record not in provenance:
+                            provenance.append(record)
+                    results[key] = replace(
+                        existing,
+                        matched_queries=tuple(item[0] for item in provenance),
+                        match_roles=tuple(item[1] for item in provenance),
+                        match_evidence=tuple(item[2] for item in provenance),
+                    )
+                if reached_limit:
+                    break
+
+            if reached_limit:
+                _emit_log(
+                    callbacks,
+                    "warn",
+                    f"CDN search reached the {active_limit}-match display limit; "
+                    "narrow the metadata search.",
+                )
 
             return list(results.values())
         finally:
@@ -2940,6 +3029,33 @@ class Dataminer:
         cdb_files = list(cdb_files or ())
         policy_skipped = list(policy_skipped_bundles or ())
         output_dir = settings.resolve_output_dir()
+        destinations: dict[Path, tuple[Any, ...]] = {}
+
+        def unique_destination(kind: str, item: Any) -> bool:
+            path = Path(item.path).resolve()
+            provenance = (
+                kind, getattr(item, "raw_path", None), getattr(item, "hash", None),
+                getattr(item, "content_md5", None), getattr(item, "size", None),
+            )
+            if path not in destinations:
+                destinations[path] = provenance
+                return True
+            if target_identities or destinations[path] != provenance:
+                raise ValueError(
+                    f"Multiple CDN entries resolve to '{path}'. "
+                    "Select one entry per output path and retry."
+                )
+            return False
+
+        original_count = len(bundles) + len(cdb_files) + len(sounds) + len(movies)
+        bundles = [b for b in bundles if unique_destination("asset_bundle", b)]
+        cdb_files = [c for c in cdb_files if unique_destination("cdb", c)]
+        sounds = [s for s in sounds if unique_destination("sound", s)]
+        movies = [m for m in movies if unique_destination("movie", m)]
+        duplicates = original_count - len(destinations)
+        destinations.clear()
+        if duplicates:
+            _emit_log(callbacks, "info", f"Skipped {duplicates} identical duplicate manifest row(s).")
         summary = DatamineSummary(
             total_targets=len(bundles) + len(cdb_files) + len(sounds) + len(movies),
             excluded_targets=excluded_targets,
@@ -3038,18 +3154,6 @@ class Dataminer:
                         error=st["error"],
                     )
                 )
-        if target_identities:
-            # Distinct manifest rows must never race to replace the same raw file.
-            destinations: set[Path] = set()
-            for _, item in targets:
-                path = Path(item.path)
-                if path in destinations:
-                    raise ValueError(
-                        f"Multiple CDN entries resolve to '{path}'. "
-                        "Select one entry per output path and retry."
-                    )
-                destinations.add(path)
-
         effective_cancel_event = (
             cancel_event if cancel_event is not None else threading.Event()
         )

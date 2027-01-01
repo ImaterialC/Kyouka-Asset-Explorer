@@ -18,6 +18,7 @@ from .translation_export import (
     build_translation_context,
     build_translation_entry,
     contains_japanese_text,
+    validate_export_destination,
     write_translation_entries_jsonl,
 )
 
@@ -439,14 +440,34 @@ def _pk_columns(columns: Sequence[Mapping[str, Any]]) -> list[str]:
     return [str(col["name"]) for col in ordered]
 
 
-def _order_by_clause(pk_cols: Sequence[str], col_names: Sequence[str]) -> str:
+def _order_by_clause(
+    pk_cols: Sequence[str], col_names: Sequence[str], rowid_alias: str | None = None
+) -> str:
     if pk_cols:
         return " ORDER BY " + ", ".join(_quote_ident(name) for name in pk_cols)
+    if rowid_alias:
+        return f" ORDER BY {_quote_ident(rowid_alias)}"
     if "id" in col_names:
         return ' ORDER BY "id"'
     if col_names:
         return f" ORDER BY {_quote_ident(col_names[0])}"
     return ""
+
+
+def _key_component(value: Any) -> str:
+    if value is None:
+        return "null:"
+    if isinstance(value, bool):
+        return f"bool:{int(value)}"
+    if isinstance(value, int):
+        return f"i:{value}"
+    if isinstance(value, float):
+        return f"f:{value.hex()}"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"b:{len(value)}:{hashlib.sha256(value).hexdigest()}"
+    return "s:" + str(value).translate(str.maketrans({
+        "%": "%25", ",": "%2C", "=": "%3D", ":": "%3A", "|": "%7C",
+    }))
 
 
 def _build_record_key(
@@ -456,11 +477,16 @@ def _build_record_key(
     rowid: Any = None,
 ) -> str:
     if pk_cols:
-        return ",".join(f"{col}={row_dict.get(col)}" for col in pk_cols)
-    if "id" in row_dict and row_dict["id"] is not None:
-        return f"id={row_dict['id']}"
+        if all(type(row_dict[col]) is int for col in pk_cols):
+            return ",".join(f"{col}={row_dict[col]}" for col in pk_cols)
+        key = ",".join(f"{col}={_key_component(row_dict[col])}" for col in pk_cols)
+        if rowid is not None and any(row_dict[col] is None for col in pk_cols):
+            key += f",rowid={rowid}"
+        return key
     if rowid is not None:
         return f"rowid={rowid}"
+    if row_dict.get("id") is not None:
+        return _build_record_key(("id",), row_dict)
     digest = hashlib.sha256(
         json.dumps(
             dict(row_dict), ensure_ascii=False, separators=(",", ":"), default=str
@@ -508,8 +534,25 @@ def _emit_table_rows(
         return
     col_names = [str(col["name"]) for col in non_blob_cols]
     pk_cols = _pk_columns(col_infos)
-    select_sql = ", ".join(_quote_ident(name) for name in col_names)
-    order_sql = _order_by_clause(pk_cols, col_names)
+    extra_pk_cols = [name for name in pk_cols if name not in col_names]
+    selected = col_names + extra_pk_cols
+    rowid_alias = None
+    # SQLite permits repeated NULLs even in some declared primary keys.
+    if not pk_cols or any(
+        col["name"] in pk_cols and not col.get("not_null") for col in col_infos
+    ):
+        schema = catalog.database.fetchall(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table_name,)
+        )
+        if schema and not re.search(r"\bWITHOUT\s+ROWID\b", schema[0][0] or "", re.IGNORECASE):
+            names = {str(col["name"]).casefold() for col in col_infos}
+            rowid_alias = next(
+                (name for name in ("_rowid_", "rowid", "oid") if name not in names), None
+            )
+    if rowid_alias:
+        selected.append(rowid_alias)
+    select_sql = ", ".join(_quote_ident(name) for name in selected)
+    order_sql = _order_by_clause(pk_cols, col_names, rowid_alias)
     query = (
         f"SELECT {select_sql} FROM {_quote_ident(table_name)}"
         f" WHERE {where_sql}{order_sql}"
@@ -522,18 +565,23 @@ def _emit_table_rows(
         for batch in batches:
             _check_unit_cancel(cancel_event)
             for row in batch:
-                row_dict = dict(zip(col_names, row))
-                record_key = _build_record_key(pk_cols, row_dict)
-                title = _build_row_title(table_name, row_dict, unit_name, record_key)
+                pk_row_dict = dict(zip(selected, row))
+                display_dict = {
+                    name: pk_row_dict[name] for name in col_names
+                    if not isinstance(pk_row_dict[name], (bytes, bytearray, memoryview))
+                }
+                rid = pk_row_dict[rowid_alias] if rowid_alias else None
+                record_key = _build_record_key(pk_cols, pk_row_dict, rowid=rid)
+                title = _build_row_title(table_name, display_dict, unit_name, record_key)
                 extra_ctx = (
-                    extra_context_fn(row_dict) if callable(extra_context_fn) else None
+                    extra_context_fn(display_dict) if callable(extra_context_fn) else None
                 )
                 for col_name in col_names:
-                    value = row_dict.get(col_name)
+                    value = display_dict.get(col_name)
                     if not isinstance(value, str) or not contains_japanese_text(value):
                         continue
                     context = build_translation_context(
-                        row_dict, excluded_fields=(col_name,)
+                        display_dict, excluded_fields=(col_name,)
                     )
                     context["unit_id"] = unit_id
                     if unit_name:
@@ -833,7 +881,7 @@ def iter_unit_translation_entries(
                                 **common_kwargs,
                             )
 
-    # 6. Character stories: story_detail (requirement_id) & chara_story_status (chara_id_1)
+    # 6. Character stories: story_detail and chara_story_status.
     _check_unit_cancel(cancel_event)
     if "story_detail" in available:
         st_cols = {col["name"] for col in catalog._columns("story_detail", available)}
@@ -849,11 +897,19 @@ def iter_unit_translation_entries(
         css_col_infos = catalog._columns("chara_story_status", available)
         css_names = {col["name"] for col in css_col_infos}
         has_text = any(_is_text_like_col(col) for col in css_col_infos)
-        if "chara_id_1" in css_names and has_text and uid >= 100:
+        if "unit_id" in css_names:
+            columns, ids = ["unit_id"], [uid]
+        else:
+            columns = sorted(
+                (name for name in css_names if re.fullmatch(r"chara_id_(\d+)", name)),
+                key=lambda name: int(name.rsplit("_", 1)[1]),
+            )
+            ids = [uid, uid // 100] if uid >= 100_000 else [uid]
+        if columns and has_text:
             yield from _emit_table_rows(
                 table_name="chara_story_status",
-                where_sql='"chara_id_1" = ?',
-                params=(uid // 100,),
+                where_sql=" OR ".join(f"{_quote_ident(col)} = ?" for col in columns for _ in ids),
+                params=ids * len(columns),
                 **common_kwargs,
             )
 
@@ -918,6 +974,7 @@ def export_unit_translation_jsonl(
     uid = _validate_unit_id(unit_id)
     _check_unit_cancel(cancel_event)
     validated_db = _validate_readonly_db_path(db_path)
+    out_path = validate_export_destination(destination, overwrite=overwrite, label="JSONL output")
 
     db = MDB(validated_db)
     try:
@@ -946,7 +1003,7 @@ def export_unit_translation_jsonl(
         if exists_in_unit_data:
             entry_count = write_translation_entries_jsonl(
                 _tracked_stream(),
-                destination,
+                out_path,
                 overwrite=overwrite,
             )
             if entry_count == 0:
@@ -962,11 +1019,10 @@ def export_unit_translation_jsonl(
                 )
             entry_count = write_translation_entries_jsonl(
                 itertools.chain((first,), stream),
-                destination,
+                out_path,
                 overwrite=overwrite,
             )
 
-        out_path = Path(destination).expanduser()
         return UnitJsonlExportReport(
             unit_id=uid,
             unit_name=unit_name,

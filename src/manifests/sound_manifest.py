@@ -6,7 +6,11 @@ from pathlib import Path
 from ..config import ManifestType
 from ..downloader import RobustDownloader
 from ..files.sound_file import SoundFile
-from .abstract_manifest import AbstractManifest, parse_manifest_row
+from .abstract_manifest import (
+    AbstractManifest,
+    canonical_media_storage_path,
+    parse_manifest_row,
+)
 
 
 class SoundManifest(AbstractManifest[SoundFile]):
@@ -36,10 +40,9 @@ class SoundManifest(AbstractManifest[SoundFile]):
             if parsed is None:
                 continue
             path, _old_hash, new_hash, size = parsed
-            new_path: Path = Path(path)
             files.append(
                 SoundFile(
-                    new_path.parent / "awb" / new_path.name,
+                    canonical_media_storage_path(path, "awb"),
                     new_hash,
                     size,
                     base_dir=self._base_dir,

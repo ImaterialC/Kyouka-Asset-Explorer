@@ -1,6 +1,7 @@
 """Download completion summary dialog with bounded animated WebP and GIF playback."""
 from __future__ import annotations
 
+import logging
 import random
 import tkinter as tk
 from pathlib import Path
@@ -40,7 +41,7 @@ def compute_gif_budget(
 
 def format_total_download_size(size_bytes: int | None) -> str:
     mb = max(0, int(size_bytes or 0)) / (1024 * 1024)
-    return f"{mb / 1024:.2f} GB" if mb > 1000 else f"{mb:.2f} MB"
+    return f"{mb / 1024:.2f} GB" if mb >= 1024 else f"{mb:.2f} MB"
 
 
 def format_elapsed_duration(elapsed_seconds: float | None) -> str:
@@ -268,8 +269,9 @@ class DownloadCompleteDialog:
         filtered = int(getattr(self.summary, "content_filtered_bundles", 0) or 0)
         if filtered:
             subtitle_text += f"  ·  Content Filtered: {filtered:,}"
+        dpi_scale = self._dpi_scale()
         self.duration_label = tk.Label(
-            body, wraplength=400,
+            body, wraplength=int(400 * dpi_scale),
             text=subtitle_text,
             font=("Segoe UI", 9),
             fg=self.MUTED,
@@ -360,7 +362,6 @@ class DownloadCompleteDialog:
                 anchor="w",
             )
             cdb_title.grid(row=0, column=0, sticky="ew")
-            dpi_scale = self._dpi_scale()
             chars_per_line = max(32, int(60 / dpi_scale))
             visual_source_lines = self.cdb_section_text.splitlines() or [""]
             estimated_visual_lines = sum(
@@ -409,7 +410,7 @@ class DownloadCompleteDialog:
                     bg=self.SURFACE_ALT,
                     justify="left",
                     anchor="w",
-                    wraplength=390,
+                    wraplength=int(390 * dpi_scale),
                 )
                 self.cdb_detail_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
 
@@ -567,6 +568,7 @@ class DownloadCompleteDialog:
                 self._schedule_next_frame()
             return True
         except Exception:
+            logging.getLogger(__name__).debug("Cannot load completion animation %s", path, exc_info=True)
             self._frames.clear()
             self._frame_durations.clear()
             self._anim_after_id = None

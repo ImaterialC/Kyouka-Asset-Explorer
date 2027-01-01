@@ -786,6 +786,7 @@ class AssetInventory:
         content_hash: str | None = None,
         manifest_content_md5: str = "",
         local_sha256: str | None = None,
+        local_path: Path | str | None = None,
     ) -> bool:
         """Check CDN identity and any supplied manifest/local-byte digests."""
         resolved_pool_token = pool_token if pool_token is not None else content_hash
@@ -808,6 +809,9 @@ class AssetInventory:
         if expected_md5:
             sql += " AND manifest_content_md5 = ?"
             parameters.append(expected_md5)
+        if local_path is not None and not truth_version and not str(manifest_name or "").strip():
+            sql += " AND local_path = ?"
+            parameters.append(str(Path(local_path).expanduser().resolve()))
         if local_sha256 is not None:
             expected_local_sha256 = str(local_sha256).strip().casefold()
             if re.fullmatch(r"[0-9a-f]{64}", expected_local_sha256) is None:
@@ -830,6 +834,7 @@ class AssetInventory:
         content_hash: str | None = None,
         manifest_content_md5: str = "",
         local_sha256: str | None = None,
+        local_path: Path | str | None = None,
         required_bounds_profile: str = "preview",
         typetree_fingerprint: str = "",
     ) -> bool:
@@ -861,6 +866,9 @@ class AssetInventory:
         if expected_md5:
             sql += " AND manifest_content_md5 = ?"
             parameters.append(expected_md5)
+        if local_path is not None and not truth_version and not str(manifest_name or "").strip():
+            sql += " AND local_path = ?"
+            parameters.append(str(Path(local_path).expanduser().resolve()))
         if local_sha256 is not None:
             expected_local_sha256 = str(local_sha256).strip().casefold()
             if re.fullmatch(r"[0-9a-f]{64}", expected_local_sha256) is None:

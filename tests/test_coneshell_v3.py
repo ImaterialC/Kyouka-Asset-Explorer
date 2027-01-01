@@ -916,7 +916,11 @@ class ConeshellV3ReaderTests(unittest.TestCase):
             cert.write_bytes(self.certificate)
 
             def missing_crypto(stage: str):
-                raise cv.CdbError(stage, "The 'cryptography' package (>=42.0.0) is required.")
+                raise cv.CdbError(
+                    stage,
+                    "The 'cryptography' package (>=42.0.0) is required.",
+                    code="missing_dependency",
+                )
 
             with patch.object(cv, "_load_cryptography_crypto", side_effect=missing_crypto):
                 report = cv.inspect_cdb_v3(source, output, certificate_path=cert)

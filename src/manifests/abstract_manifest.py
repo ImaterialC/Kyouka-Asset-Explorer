@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABCMeta, abstractmethod
 from collections.abc import Sequence
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Generic, TypeVar
 
 from ..abc import AbstractFile
@@ -15,6 +15,13 @@ from ..protocols import Downloadable, File, Readable
 T = TypeVar("T", bound=File)
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def canonical_media_storage_path(raw_path: str, subdir: str) -> PurePosixPath:
+    pure = PurePosixPath(raw_path.replace("\\", "/"))
+    if pure.parent.name.casefold() == subdir.casefold():
+        return pure
+    return pure.parent / subdir / pure.name
 
 
 def parse_manifest_row(

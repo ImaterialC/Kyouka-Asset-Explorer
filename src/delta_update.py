@@ -190,6 +190,7 @@ class ChangedMasterRecord:
     table: str
     row_key: str
     identifiers: Mapping[str, str]
+    row_hash: str = ""
 
 
 @dataclass
@@ -500,6 +501,7 @@ def diff_master_record_snapshots(
                         table=table,
                         row_key=row_key,
                         identifiers={str(k): str(v) for k, v in identifiers.items()},
+                        row_hash=str(item.get("hash") or ""),
                     )
                 )
     return changed
@@ -511,6 +513,9 @@ def export_changed_master_translation_entries(
     destination: Path | str,
 ) -> tuple[int, Path | None]:
     """Export only changed/new Master DB rows as provenance-preserving translation JSON."""
+    records = list(records)
+    if not records:
+        return 0, None
     path = Path(database_path)
     if not path.is_file():
         return 0, None
@@ -519,7 +524,6 @@ def export_changed_master_translation_entries(
     except sqlite3.Error:
         return 0, None
 
-    records = list(records)
     entries: list[dict[str, Any]] = []
     seen_entries: set[str] = set()
     try:
@@ -679,11 +683,6 @@ def _merge_translation_export(
             refreshed = {**old_item, **item}
             old_source = old_item.get("source_text")
             new_source = item.get("source_text")
-            # Translator-owned fields are not part of the current exporter schema.
-            # Preserve them when source metadata is refreshed.
-            for key, value in old_item.items():
-                if key not in item and key not in {"previous_source_text", "translation_review_required"}:
-                    refreshed[key] = value
             # The exporter emits an empty translation field by default. Never let
             # that placeholder erase text already entered by the user/translator.
             if old_item.get("translation") not in (None, ""):
@@ -744,6 +743,7 @@ def _master_index_records(
 
 def _scope_ids(records: Iterable[ChangedMasterRecord]) -> dict[str, list[tuple[str, str]]]:
     result: dict[str, list[tuple[str, str]]] = {"unit": [], "event": []}
+    seen: set[tuple[str, str]] = set()
     for record in records:
         if record.table in EVENT_RECORD_FIELDS:
             fields = EVENT_RECORD_FIELDS[record.table]
@@ -762,7 +762,8 @@ def _scope_ids(records: Iterable[ChangedMasterRecord]) -> dict[str, list[tuple[s
             value = record.identifiers.get(field_name, "")
             if value.isdigit() and value not in {"0", "-1"}:
                 pair = (value, f"master.db {record.table}.{field_name}={value}")
-                if pair not in result[scope]:
+                if pair not in seen:
+                    seen.add(pair)
                     result[scope].append(pair)
     return result
 
@@ -888,6 +889,22 @@ def _save_state(path: Path, state: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _snapshot_stamp(path: Path | str) -> tuple[tuple[int, int, int] | None, ...]:
+    from .cdb_master_adapter import MASTER_CDB_PROVENANCE_FILENAME
+
+    def stamp(file: Path) -> tuple[int, int, int] | None:
+        try:
+            stat = file.stat()
+        except OSError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    # WAL-only commits and derived-cache validation can change without
+    # modifying the main SQLite file.
+    db = Path(path)
+    return stamp(db), stamp(Path(f"{db}-wal")), stamp(db.parent / MASTER_CDB_PROVENANCE_FILENAME)
+
+
 def prepare_delta_plan(
     *,
     output_dir: Path | str,
@@ -897,26 +914,35 @@ def prepare_delta_plan(
     previous_master_db_path: Path | str | None = None,
     baseline_truth_version: int | None = None,
     baseline_targets: Iterable[ManifestTarget] | None = None,
+    present_manifest_names: Iterable[str] | None = None,
+    failed_manifest_names: Iterable[str] = (),
 ) -> DeltaPlan:
     """Update the pending Delta queue while retaining unselected Event/Unit changes."""
     path = _state_path(output_dir)
+    present = None if present_manifest_names is None else {
+        str(name).strip().casefold() for name in present_manifest_names if str(name).strip()
+    }
+    missing = {str(name).strip().casefold() for name in failed_manifest_names if str(name).strip()}
+
+    def unavailable(name: str) -> bool:
+        key = name.strip().casefold()
+        if present is not None and key not in present:
+            missing.add(key)
+        return key in missing
+
     current_list: list[ManifestTarget] = []
     omitted_count = 0
     for target in current_targets:
         if target.is_cdb_or_sig:
             omitted_count += 1
-        else:
+        elif not unavailable(target.manifest_name):
             current_list.append(target)
     current_by_key = {_target_state_key(item): item for item in current_list}
+    stamp = _snapshot_stamp(master_db_path) if master_db_path is not None else None
+    current_master = build_master_record_snapshot(master_db_path) if master_db_path is not None else {}
     with _state_transaction_lock(path):
-        # Snapshot construction belongs inside the transaction. Otherwise a
-        # second process can commit a newer state while this process is still
-        # building its snapshot, then have that newer state overwritten.
-        current_master = (
-            build_master_record_snapshot(master_db_path)
-            if master_db_path is not None
-            else {}
-        )
+        if master_db_path is not None and _snapshot_stamp(master_db_path) != stamp:
+            current_master = build_master_record_snapshot(master_db_path)
         state = _load_state(path)
         old_version = state.get("truth_version")
         try:
@@ -963,9 +989,10 @@ def prepare_delta_plan(
             )
         master_baseline_initialized = not master_baseline_available
 
-        manifest_baseline_available = bool(old_targets)
+        manifest_baseline_available = bool(state.get("manifest_baseline_initialized")) or bool(old_targets)
+        carried = [target for target in old_targets if unavailable(target.manifest_name)]
         manifest_diff = (
-            diff_manifest_targets(old_targets, current_list)
+            diff_manifest_targets(old_targets, [*current_list, *carried])
             if manifest_baseline_available
             else ManifestDiff()
         )
@@ -1006,6 +1033,7 @@ def prepare_delta_plan(
                 pending_translation_map[(table, row_key)] = ChangedMasterRecord(
                     table=table,
                     row_key=row_key,
+                    row_hash=str(raw_record.get("row_hash") or ""),
                     identifiers={str(k): str(v) for k, v in raw_ids.items()},
                 )
         for record in changed_master:
@@ -1097,18 +1125,13 @@ def prepare_delta_plan(
         }
         current_tagged_by_key = {target.identity: target for target in db_candidates}
 
-        matched_master_ids: dict[tuple[str, str], set[str]] = {}
-        for record in active_master_changes:
-            matched_fields: set[str] = set()
-            for column, value in record.identifiers.items():
-                expected = f"master.db {record.table}.{column}={value};"
-                if any(
-                    any(evidence.startswith(expected) for evidence in target.evidence)
-                    for target in db_candidates
-                ):
-                    matched_fields.add(column)
-            if matched_fields:
-                matched_master_ids[(record.table, record.row_key)] = matched_fields
+        # Index the exact tokens emitted by classification, including field and
+        # scope restrictions, without rescanning the manifest for each change.
+        matched_tokens = {
+            evidence.partition(";")[0]
+            for target in db_candidates
+            for evidence in target.evidence if ";" in evidence
+        }
 
         pending_master_out = [
             {
@@ -1117,12 +1140,12 @@ def prepare_delta_plan(
                 "identifiers": {
                     column: value
                     for column, value in record.identifiers.items()
-                    if column not in matched_master_ids.get(key, set())
+                    if f"master.db {record.table}.{column}={value}" not in matched_tokens
                 },
             }
-            for key, record in tracked_master.items()
-            if set(record.identifiers) - matched_master_ids.get(key, set())
+            for record in tracked_master.values()
         ]
+        pending_master_out = [row for row in pending_master_out if row["identifiers"]]
 
         pending: dict[tuple[str, str, str], ManifestTarget] = {}
         for item in state.get("pending_targets", []):
@@ -1134,6 +1157,9 @@ def prepare_delta_plan(
                 continue
             if old_target.is_cdb_or_sig:
                 omitted_count += 1
+                continue
+            if unavailable(old_target.manifest_name):
+                pending[old_target.identity] = old_target
                 continue
             current = current_by_key.get(old_target.identity)
             if current is not None:
@@ -1184,6 +1210,10 @@ def prepare_delta_plan(
             table != "__snapshot_meta__" for table in current_master
         )
         plan_warnings: list[str] = []
+        if missing:
+            plan_warnings.append(
+                "Retained prior state for absent or failed manifests: " + ", ".join(sorted(missing))
+            )
         if omitted_count:
             plan_warnings.append(
                 f"Omitted {omitted_count:,} incoming or pending CDB/signature row(s). "
@@ -1195,9 +1225,11 @@ def prepare_delta_plan(
                 "database is missing, unresolved, or failed validation."
             )
 
+        current_list.extend(carried)
         state_out = {
             "schema_version": 1,
             "truth_version": int(current_truth_version),
+            "manifest_baseline_initialized": True,
             "manifest_targets": [item.to_dict() for item in current_list],
             "master_records": current_master if has_current_master_tables else old_master,
             "pending_master_records": pending_master_out,
@@ -1214,6 +1246,7 @@ def prepare_delta_plan(
                     "table": record.table,
                     "row_key": record.row_key,
                     "identifiers": dict(record.identifiers),
+                    **({"row_hash": record.row_hash} if record.row_hash else {}),
                 }
                 for record in pending_translation_items
             ],
@@ -1251,7 +1284,9 @@ def resolve_master_translation_records(
     """Resolve the queued Master DB translation rows only after output is persisted."""
     if not successful or plan.state_path is None:
         return 0
-    selected_keys = {(record.table, record.row_key) for record in records}
+    selected_keys: dict[tuple[str, str], set[str]] = {}
+    for record in records:
+        selected_keys.setdefault((record.table, record.row_key), set()).add(record.row_hash)
     if not selected_keys:
         return 0
     with _state_transaction_lock(plan.state_path):
@@ -1270,7 +1305,8 @@ def resolve_master_translation_records(
                 str(item.get("table", "") or ""),
                 str(item.get("row_key", "") or ""),
             )
-            if key in selected_keys:
+            stored_hash = str(item.get("row_hash") or "")
+            if key in selected_keys and (not stored_hash or stored_hash in selected_keys[key]):
                 removed += 1
             else:
                 remaining.append(item)
@@ -1288,7 +1324,7 @@ def resolve_delta_targets(
     """Remove a completed selection from the pending queue; failures stay retryable."""
     if not successful or plan.state_path is None:
         return 0
-    selected_keys = {_target_state_key(item) for item in selected_targets}
+    selected_keys = {(item.identity, item.content_hash, item.size) for item in selected_targets}
     with _state_transaction_lock(plan.state_path):
         state = _load_state(plan.state_path)
         if not state:
@@ -1305,7 +1341,7 @@ def resolve_delta_targets(
                 old_pending.append(target)
         remaining = [
             item for item in old_pending
-            if _target_state_key(item) not in selected_keys
+            if (item.identity, item.content_hash, item.size) not in selected_keys
         ]
         removed_count = len(old_pending) - len(remaining)
         state["pending_targets"] = [item.to_dict() for item in remaining]

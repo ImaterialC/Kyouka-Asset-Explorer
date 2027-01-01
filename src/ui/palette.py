@@ -1,6 +1,8 @@
 """Shared GUI colors and tooltip warning classification."""
 from __future__ import annotations
 
+import tkinter as tk
+
 COLORS = {
     "bg": "#F6F3FB",
     "surface": "#FFFFFF",
@@ -28,3 +30,37 @@ DANGER_TOOLTIP_COLORS = ("#FFF5F5", "#991B1B", "#DC2626")
 
 def is_danger_tooltip(content: str, *, danger: bool = False) -> bool:
     return danger or content.lstrip().startswith("⚠")
+
+
+DEFAULT_EXPLORER_BORDER_COLOR = COLORS["border"]
+DEFAULT_EXPLORER_SURFACE_COLOR = COLORS["surface"]
+
+
+def build_bordered_tree_frame(
+    parent: tk.Misc,
+    *,
+    border_color: str = DEFAULT_EXPLORER_BORDER_COLOR,
+    surface_color: str = DEFAULT_EXPLORER_SURFACE_COLOR,
+) -> tk.Frame:
+    """Wrap a Treeview and its scrollbars in a crisp 1px contrast-bordered tk.Frame."""
+    frame = tk.Frame(
+        parent,
+        bg=surface_color,
+        bd=0,
+        highlightthickness=1,
+        highlightbackground=border_color,
+        highlightcolor=border_color,
+    )
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(0, weight=1)
+    return frame
+
+
+def format_bytes(size: int) -> str:
+    """Format byte counts concisely for Explorer tree columns and selection bars."""
+    value = float(max(0, int(size)))
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024.0 or unit == "GiB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{int(size)} B"
