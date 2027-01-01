@@ -27,10 +27,12 @@ d73320b1183b6e6b7c5535734f0498bbcc7dc0e1 (MIT).
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import struct
@@ -67,6 +69,7 @@ def _load_cryptography_crypto(stage: str) -> dict[str, Any]:
             stage,
             "The 'cryptography' package (>=42.0.0) is required for Coneshell V3 "
             "cryptographic verification and decryption.",
+            code="missing_dependency",
         ) from exc
     return {
         "InvalidSignature": InvalidSignature,
@@ -580,8 +583,8 @@ def _ensure_distinct_paths(paths: Mapping[str, Path | None]) -> None:
                 raise CdbError("path_safety", f"Path collision: {name_a} and {name_b} refer to the same file/path.")
 
 
-def _sqlite_uri(path: Path) -> str:
-    return build_sqlite_file_uri(path, mode="ro", immutable=True)
+def _sqlite_uri(path: Path, *, immutable: bool = True) -> str:
+    return build_sqlite_file_uri(path, mode="ro", immutable=immutable)
 
 
 def _same_file_snapshot(before: os.stat_result, after: os.stat_result) -> bool:
@@ -594,7 +597,9 @@ def _same_file_snapshot(before: os.stat_result, after: os.stat_result) -> bool:
     )
 
 
-def validate_obfuscated_sqlite(path: Path, limits: ReadLimits) -> dict[str, Any]:
+def validate_obfuscated_sqlite(
+    path: Path, limits: ReadLimits, *, immutable: bool = True
+) -> dict[str, Any]:
     """Validate decoded SQLite bytes read-only with bounded query work and schema sizes."""
     try:
         _reject_link_components(path)
@@ -623,7 +628,7 @@ def validate_obfuscated_sqlite(path: Path, limits: ReadLimits) -> dict[str, Any]
                 raise CdbError("output_integrity", "SQLite file changed while reading its header.")
             if magic != SQLITE_MAGIC:
                 raise CdbError("sqlite_validation", "Decrypted payload is not a SQLite 3 database.")
-        connection = sqlite3.connect(_sqlite_uri(path), uri=True)
+        connection = sqlite3.connect(_sqlite_uri(path, immutable=immutable), uri=True)
         progress_ticks = 0
 
         def _bounded_progress() -> int:
@@ -632,9 +637,11 @@ def validate_obfuscated_sqlite(path: Path, limits: ReadLimits) -> dict[str, Any]
             return 1 if progress_ticks > limits.max_sqlite_progress_ticks else 0
 
         try:
+            connection.execute("PRAGMA query_only = ON")
+            if not _same_file_snapshot(before, path.lstat()):
+                raise CdbError("output_integrity", "SQLite file changed while opening.")
             connection.set_progress_handler(_bounded_progress, 1_000)
             cursor = connection.cursor()
-            cursor.execute("PRAGMA query_only = ON")
             quick_cursor = cursor.execute("PRAGMA quick_check")
             # A corrupt database may yield many diagnostic rows. Two rows are
             # sufficient to establish that the result is not exactly ['ok'].
@@ -770,6 +777,41 @@ def _atomic_temp_file(target: Path, data: bytes) -> Path:
             raise
 
 
+def _copy_exclusive(staged_path: Path, destination: Path, expected: os.stat_result | None) -> None:
+    # Filesystems such as exFAT cannot link. Creation is exclusive, but readers
+    # can see the new file while the copy is in progress.
+    with staged_path.open("rb") as src:
+        before = os.fstat(src.fileno())
+        if expected is not None and (
+            not os.path.samestat(expected, before)
+            or not _same_file_snapshot(expected, staged_path.lstat())
+        ):
+            raise CdbError("atomic_output_write", "Staged output changed before copy.")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(destination, flags, 0o600)
+        created = None
+        try:
+            try:
+                created = os.fstat(fd)
+                stream = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+                dst.flush()
+                os.fsync(dst.fileno())
+                if not _same_file_snapshot(before, os.fstat(src.fileno())):
+                    raise CdbError("atomic_output_write", "Staged output changed during copy.")
+        except BaseException:
+            try:
+                if created is not None and os.path.samestat(created, destination.lstat()):
+                    destination.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+
 def _atomic_promote(
     staged_path: Path,
     destination: Path,
@@ -777,7 +819,7 @@ def _atomic_promote(
     overwrite: bool,
     expected_staged_stat: os.stat_result | None = None,
 ) -> list[str]:
-    """Atomically promote within one directory without clobbering a new file race."""
+    """Promote within one directory without clobbering a concurrent creator."""
     cleanup_warnings: list[str] = []
     if expected_staged_stat is not None:
         current_stat = staged_path.lstat()
@@ -794,7 +836,18 @@ def _atomic_promote(
     else:
         # Hard-link creation is atomic and fails if another process created the
         # destination after our earlier preflight. Both files are in one directory.
-        os.link(staged_path, destination, follow_symlinks=False)
+        try:
+            os.link(staged_path, destination, follow_symlinks=False)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            unsupported = {
+                errno.EXDEV, errno.EPERM, errno.EINVAL,
+                getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1),
+            }
+            if exc.errno not in unsupported and getattr(exc, "winerror", None) not in (1, 50):
+                raise
+            _copy_exclusive(staged_path, destination, expected_staged_stat)
         try:
             staged_path.unlink()
         except OSError as exc:
@@ -960,7 +1013,11 @@ def inspect_cdb_v3(
         else:
             try:
                 if report["rsa_signature"].get("status") == "missing_certificate":
-                    raise CdbError("certificate_key_derivation", "Publisher signature verification requires a certificate/tally.")
+                    raise CdbError(
+                        "certificate_key_derivation",
+                        "Publisher signature verification requires a certificate/tally.",
+                        code="missing_certificate",
+                    )
                 if cert_target is not None:
                     certificate = _read_certificate_material(
                         cert_bytes=_validate_input_file(
@@ -987,10 +1044,10 @@ def inspect_cdb_v3(
                 if rsa_result["status"] != "verified":
                     report["first_failed_stage"] = "rsa_signature_verify"
             except CdbError as exc:
-                if "requires a certificate" in str(exc):
-                    rsa_err_status = "missing_certificate"
+                if exc.code in {"missing_certificate", "missing_dependency"}:
+                    rsa_err_status = exc.code
                 elif exc.stage == "rsa_signature_verify":
-                    rsa_err_status = "missing_dependency" if "cryptography" in str(exc) else "failed"
+                    rsa_err_status = "failed"
                 else:
                     rsa_err_status = "invalid_certificate"
                 report["rsa_signature"] = {"status": rsa_err_status}
@@ -1007,7 +1064,7 @@ def inspect_cdb_v3(
             report["aes_gcm"] = {"status": "authenticated"}
             report["stages"]["aes_gcm_decrypt"] = {"status": "passed", "plaintext_bytes": len(plaintext)}
         except CdbError as exc:
-            report["aes_gcm"] = {"status": "missing_dependency" if "cryptography" in str(exc) else "failed"}
+            report["aes_gcm"] = {"status": "missing_dependency" if exc.code == "missing_dependency" else "failed"}
             report["stages"][exc.stage] = {"status": "failed", "message": str(exc)}
             report["first_failed_stage"] = report.get("first_failed_stage") or exc.stage
             raise

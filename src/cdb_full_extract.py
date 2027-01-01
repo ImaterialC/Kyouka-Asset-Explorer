@@ -13,7 +13,7 @@ in any decoded ``masterdata_master_0003.cdb`` SQLite database without relying on
   runtime ``TEXT`` cell in the database.
 
 Security and engineering contracts:
-- Strictly read-only: opens SQLite via ``file:<uri>?mode=ro&immutable=1`` with
+- Strictly read-only: opens SQLite via ``file:<uri>?mode=ro`` with
   ``PRAGMA query_only = ON`` and separate bounded ``set_progress_handler`` tick
   budgets per stage.
 - Zero copyrighted game dialogue in source code or diagnostic reports:
@@ -38,8 +38,8 @@ import stat
 import struct
 import tempfile
 import time
-from collections.abc import Mapping, Sequence, Set as AbstractSet
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +86,8 @@ MAX_CACHED_CELL_BYTES = 4096
 MAX_TOTAL_COLUMN_PERMUTATIONS = 24
 MAX_IN_MEMORY_SORT_ROWS = 20_000
 MAX_IN_MEMORY_SORT_BYTES = 16 * 1024 * 1024
+MAX_SINGLE_ENCODED_ROW_BYTES = MAX_IN_MEMORY_SORT_BYTES
+MAX_EXTERNAL_MERGE_FAN_IN = 32
 MAX_TRACKED_UNIQUE_STRINGS = 500_000
 
 _MASK256 = (1 << 256) - 1
@@ -296,6 +298,7 @@ def _open_readonly_sqlite(
     limits: ReadLimits,
     *,
     stage: str = "full_jp_extract",
+    immutable: bool = False,
 ) -> tuple[sqlite3.Connection, dict[str, int]]:
     _reject_link_components(sqlite_path)
     st = sqlite_path.lstat()
@@ -305,7 +308,7 @@ def _open_readonly_sqlite(
         if stream.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC:
             raise CdbError(stage, "Input file is not a valid SQLite 3 database.")
 
-    connection = sqlite3.connect(_sqlite_uri(sqlite_path), uri=True)
+    connection = sqlite3.connect(_sqlite_uri(sqlite_path, immutable=immutable), uri=True)
     ticks = {"count": 0}
 
     def _bounded_progress() -> int:
@@ -454,6 +457,7 @@ def discover_jp_tables(
     sqlite_path: Path,
     limits: ReadLimits,
     *,
+    immutable: bool = False,
     excluded_table_columns: Mapping[str, AbstractSet[str]] | None = None,
     tier1_logical_by_phys: Mapping[str, str] | None = None,
 ) -> DiscoveryResult:
@@ -462,7 +466,9 @@ def discover_jp_tables(
     logical_map = tier1_logical_by_phys or {}
     result = DiscoveryResult()
 
-    connection, ticks = _open_readonly_sqlite(sqlite_path, limits, stage="full_jp_discovery")
+    connection, ticks = _open_readonly_sqlite(
+        sqlite_path, limits, stage="full_jp_discovery", immutable=immutable
+    )
     cursor = connection.cursor()
     try:
         ordinary_tables: list[str] = []
@@ -823,78 +829,124 @@ def _streaming_pk_tables_equal(
         cur_b.close()
 
 
+def _read_sorted_run(path: Path) -> Iterator[bytes]:
+    with path.open("rb") as stream:
+        while True:
+            header = stream.read(4)
+            if not header:
+                return
+            if len(header) != 4:
+                raise CdbError("sort_run_corrupt", "Truncated sort run length.")
+            size = struct.unpack("!I", header)[0]
+            if size > MAX_SINGLE_ENCODED_ROW_BYTES:
+                raise CdbError("sort_run_corrupt", "Invalid sort run row size.")
+            payload = stream.read(size)
+            if len(payload) != size:
+                raise CdbError("sort_run_corrupt", "Truncated sort run payload.")
+            yield payload
+
+
+def _write_sorted_run(rows: Iterable[bytes], temp_dir: Path) -> Path:
+    fd, name = tempfile.mkstemp(prefix="run_", suffix=".bin", dir=temp_dir)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            for row in rows:
+                stream.write(struct.pack("!I", len(row)))
+                stream.write(row)
+        return path
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _merge_sorted_runs_bounded(
+    run_paths: list[Path], temp_dir: Path, *, fan_in: int = MAX_EXTERNAL_MERGE_FAN_IN
+) -> Iterator[bytes]:
+    """Own the runs and close each batch of readers before removing its files."""
+    if fan_in < 2:
+        raise ValueError("Merge fan-in must be at least two.")
+
+    def merge_batch(paths: list[Path]) -> Iterator[bytes]:
+        with ExitStack() as stack:
+            readers = [stack.enter_context(closing(_read_sorted_run(path))) for path in paths]
+            yield from heapq.merge(*readers)
+
+    live = set(run_paths)
+    current = run_paths
+    try:
+        while len(current) > fan_in:
+            following = []
+            for offset in range(0, len(current), fan_in):
+                batch = current[offset : offset + fan_in]
+                if len(batch) == 1:
+                    following.extend(batch)
+                    continue
+                with closing(merge_batch(batch)) as rows:
+                    merged = _write_sorted_run(rows, temp_dir)
+                live.add(merged)
+                following.append(merged)
+                for path in batch:
+                    path.unlink(missing_ok=True)
+                    live.remove(path)
+            current = following
+        with closing(merge_batch(current)) as rows:
+            yield from rows
+    finally:
+        for path in live:
+            path.unlink(missing_ok=True)
+
+
+def _bounded_encoded_row(values: Sequence[Any]) -> bytes:
+    encoded = _encode_canonical_row(values)
+    if len(encoded) > MAX_SINGLE_ENCODED_ROW_BYTES:
+        raise CdbError("resource_limit", "Encoded row exceeds the single-row sort limit.")
+    return encoded
+
+
+def _sorted_encoded_rows(rows: Iterable[bytes], temp_dir: Path | None = None) -> Iterator[bytes]:
+    """Share a byte- and row-bounded sort between whole tables and PK groups."""
+    runs: list[Path] = []
+    chunk: list[bytes] = []
+    chunk_bytes = 0
+    with ExitStack() as stack:
+        for encoded in rows:
+            if chunk and (
+                len(chunk) >= MAX_IN_MEMORY_SORT_ROWS
+                or chunk_bytes + len(encoded) > MAX_IN_MEMORY_SORT_BYTES
+            ):
+                if temp_dir is None:
+                    scratch = tempfile.TemporaryDirectory(prefix="kyouka-cdb-pk-")
+                    temp_dir = Path(stack.enter_context(scratch))
+                chunk.sort()
+                runs.append(_write_sorted_run(chunk, temp_dir))
+                chunk.clear()
+                chunk_bytes = 0
+            chunk.append(encoded)
+            chunk_bytes += len(encoded)
+        chunk.sort()
+        if not runs:
+            yield from chunk
+            return
+        assert temp_dir is not None  # The first spill establishes the run directory.
+        if chunk:
+            runs.append(_write_sorted_run(chunk, temp_dir))
+            chunk.clear()
+        yield from _merge_sorted_runs_bounded(runs, temp_dir)
+
+
 def _iter_sorted_canonical_rows(
     connection: sqlite3.Connection,
     table_name: str,
     ordered_cols: Sequence[str],
     row_count: int,
     temp_dir: Path,
-):
-    """Yield canonical encoded rows in sorted byte order (in-memory or external merge-sort)."""
-    del row_count  # Row and byte bounds are enforced dynamically during streaming.
+) -> Iterator[bytes]:
+    """Yield sorted typed rows without buffering a batch of potentially large blobs."""
+    del row_count
     select_sql = ", ".join(_quote_ident(c) for c in ordered_cols)
-    cur = connection.execute(f"SELECT {select_sql} FROM {_quote_ident(table_name)}")
-
-    run_paths: list[Path] = []
-    chunk_rows: list[bytes] = []
-    chunk_bytes = 0
-    run_idx = 0
-
-    def _spill_chunk() -> None:
-        nonlocal chunk_bytes, run_idx
-        chunk_rows.sort()
-        fd, run_name = tempfile.mkstemp(
-            prefix=f"run_{run_idx}_",
-            suffix=".bin",
-            dir=temp_dir,
-        )
-        run_path = Path(run_name)
-        with os.fdopen(fd, "wb") as fh:
-            for item in chunk_rows:
-                fh.write(struct.pack("!I", len(item)))
-                fh.write(item)
-        run_paths.append(run_path)
-        chunk_rows.clear()
-        chunk_bytes = 0
-        run_idx += 1
-
-    try:
-        while True:
-            batch = cur.fetchmany(_BATCH_SIZE)
-            if not batch:
-                break
-            for row in batch:
-                encoded = _encode_canonical_row(row)
-                chunk_rows.append(encoded)
-                chunk_bytes += len(encoded)
-                if (
-                    len(chunk_rows) >= MAX_IN_MEMORY_SORT_ROWS
-                    or chunk_bytes >= MAX_IN_MEMORY_SORT_BYTES
-                ):
-                    _spill_chunk()
-        if not run_paths:
-            chunk_rows.sort()
-            yield from chunk_rows
-            return
-        if chunk_rows:
-            _spill_chunk()
-    finally:
-        cur.close()
-
-    def _read_run(path: Path):
-        with path.open("rb") as fh:
-            while True:
-                hdr = fh.read(4)
-                if not hdr:
-                    break
-                size = struct.unpack("!I", hdr)[0]
-                yield fh.read(size)
-
-    try:
-        yield from heapq.merge(*(_read_run(p) for p in run_paths))
-    finally:
-        for p in run_paths:
-            p.unlink(missing_ok=True)
+    with closing(connection.execute(f"SELECT {select_sql} FROM {_quote_ident(table_name)}")) as cur:
+        yield from _sorted_encoded_rows((_bounded_encoded_row(row) for row in cur), temp_dir)
 
 
 def _sorted_tables_equal(
@@ -911,10 +963,16 @@ def _sorted_tables_equal(
         iter_a = _iter_sorted_canonical_rows(connection, table_a, cols_a, row_count, tmp_dir)
         iter_b = _iter_sorted_canonical_rows(connection, table_b, cols_b, row_count, tmp_dir)
         sentinel = object()
-        for row_a, row_b in itertools.zip_longest(iter_a, iter_b, fillvalue=sentinel):
-            if row_a is sentinel or row_b is sentinel or row_a != row_b:
-                return False
-        return True
+        try:
+            for row_a, row_b in itertools.zip_longest(iter_a, iter_b, fillvalue=sentinel):
+                if row_a is sentinel or row_b is sentinel or row_a != row_b:
+                    return False
+            return True
+        finally:
+            try:
+                iter_a.close()
+            finally:
+                iter_b.close()
 
 
 def _class_is_uniform_per_row(
@@ -982,6 +1040,8 @@ def deduplicate_jp_tables(
     sqlite_path: Path,
     discovery: DiscoveryResult,
     limits: ReadLimits,
+    *,
+    immutable: bool = False,
 ) -> DedupResult:
     """Stages 2 & 3: anchor-free structural bucketing and exact row-multiset dedup."""
     result = DedupResult(candidate_physical_tables=len(discovery.candidate_tables))
@@ -1009,7 +1069,9 @@ def deduplicate_jp_tables(
     for table in v1_candidates:
         structural_buckets.setdefault(table.structural_bucket_key, []).append(table)
 
-    connection, ticks = _open_readonly_sqlite(sqlite_path, limits, stage="full_jp_dedup")
+    connection, ticks = _open_readonly_sqlite(
+        sqlite_path, limits, stage="full_jp_dedup", immutable=immutable
+    )
     try:
         cursor = connection.cursor()
 
@@ -1316,40 +1378,27 @@ def _iter_table_export_rows(
         sel_sql = ", ".join(_quote_ident(c) for c in select_cols)
         ord_sql = ", ".join(f"{_quote_ident(c)} ASC" for c in table.pk_cols)
         cur = connection.execute(f"SELECT {sel_sql} FROM {q_tbl} ORDER BY {ord_sql}")
-        pending_pk_token: str | None = None
-        pending_group: list[tuple[str, tuple[Any, ...]]] = []
+        jp_indices = tuple(col_idx[col] for col in jp_cols_sorted)
 
-        def _flush_pk_group():
-            if not pending_group or pending_pk_token is None:
-                return
-            if len(pending_group) == 1:
-                rec_key, jp_vals = pending_group[0]
-                yield pending_pk_token, rec_key, jp_vals
-            else:
-                sorted_group = sorted(
-                    pending_group,
-                    key=lambda item: _encode_canonical_row(item[1]),
-                )
-                for occ_idx, (rec_key, jp_vals) in enumerate(sorted_group, start=1):
-                    yield f"{pending_pk_token}#occ{occ_idx}", rec_key, jp_vals
-            pending_group.clear()
+        def keyed_rows():
+            for row in cur:
+                key = _format_pk_tokens(table.pk_cols, row[: len(table.pk_cols)])
+                yield key, tuple(row[i] for i in jp_indices)
 
-        try:
-            while True:
-                batch = cur.fetchmany(_BATCH_SIZE)
-                if not batch:
-                    break
-                for row in batch:
-                    pk_vals = [row[col_idx[c]] for c in table.pk_cols]
-                    pk_token, record_key = _format_pk_tokens(table.pk_cols, pk_vals)
-                    jp_vals = tuple(row[col_idx[c]] for c in jp_cols_sorted)
-                    if pending_pk_token is not None and pk_token != pending_pk_token:
-                        yield from _flush_pk_group()
-                    pending_pk_token = pk_token
-                    pending_group.append((record_key, jp_vals))
-            yield from _flush_pk_group()
-        finally:
-            cur.close()
+        # For fixed columns the token determines record_key (integer tuple or
+        # canonical JSON array). Neither belongs in the JP byte sort key.
+        with closing(cur):
+            for (token, record_key), group in itertools.groupby(keyed_rows(), key=lambda item: item[0]):
+                first = next(group)
+                second = next(group, None)
+                if second is None:
+                    yield token, record_key, first[1]
+                    continue
+                members = itertools.chain((first, second), group)
+                encoded = (_bounded_encoded_row(values) for _, values in members)
+                with closing(_sorted_encoded_rows(encoded)) as sorted_rows:
+                    for occurrence, payload in enumerate(sorted_rows, start=1):
+                        yield f"{token}#occ{occurrence}", record_key, _decode_canonical_row(payload)
         return
 
     rowid_alias = _resolve_rowid_alias(table.all_cols)
@@ -1372,19 +1421,14 @@ def _iter_table_export_rows(
     # All three rowid aliases are shadowed by user columns: bounded external merge-sort.
     jp_idx = tuple(table.all_cols.index(c) for c in jp_cols_sorted)
     with tempfile.TemporaryDirectory(prefix="kyouka-cdb-export-sort-") as tmp_name:
-        for row_num, encoded_row in enumerate(
-            _iter_sorted_canonical_rows(
-                connection,
-                table.table_name,
-                table.all_cols,
-                table.row_count,
-                Path(tmp_name),
-            ),
-            start=1,
-        ):
-            decoded = _decode_canonical_row(encoded_row)
-            token = f"row#{row_num}"
-            yield token, token, tuple(decoded[i] for i in jp_idx)
+        rows = _iter_sorted_canonical_rows(
+            connection, table.table_name, table.all_cols, table.row_count, Path(tmp_name)
+        )
+        with closing(rows):
+            for row_num, encoded_row in enumerate(rows, start=1):
+                decoded = _decode_canonical_row(encoded_row)
+                token = f"row#{row_num}"
+                yield token, token, tuple(decoded[i] for i in jp_idx)
 
 
 def stage_cdb_jp_texts(
@@ -1396,6 +1440,7 @@ def stage_cdb_jp_texts(
     limits: ReadLimits,
     input_meta: Mapping[str, Any] | None = None,
     sqlite_meta: Mapping[str, Any] | None = None,
+    immutable: bool = False,
     excluded_table_columns: Mapping[str, AbstractSet[str]] | None = None,
     tier1_logical_by_phys: Mapping[str, str] | None = None,
     tier1_subtraction_summary: Mapping[str, Any] | None = None,
@@ -1421,19 +1466,22 @@ def stage_cdb_jp_texts(
     discovery = discover_jp_tables(
         sqlite_path,
         limits,
+        immutable=immutable,
         excluded_table_columns=excluded_table_columns,
         tier1_logical_by_phys=tier1_logical_by_phys,
     )
 
     # Stages 2 & 3: Twin deduplication (dedicated read-only connection)
-    dedup = deduplicate_jp_tables(sqlite_path, discovery, limits)
+    dedup = deduplicate_jp_tables(sqlite_path, discovery, limits, immutable=immutable)
 
     # Stage 4: Streaming export (dedicated read-only connection)
     staged_promotions: list[tuple[Path, Path, os.stat_result, str, str, str, int, str, int]] = []
     temp_items: list[tuple[Path, Path, str, str]] = []
     coverage_temp_path: Path | None = None
 
-    connection, export_ticks = _open_readonly_sqlite(sqlite_path, limits, stage="full_jp_export")
+    connection, export_ticks = _open_readonly_sqlite(
+        sqlite_path, limits, stage="full_jp_export", immutable=immutable
+    )
     try:
         total_cells = 0
         total_utf8_bytes = 0
@@ -1504,71 +1552,71 @@ def stage_cdb_jp_texts(
                     table_unique_tracked = 0
                     table_exported_cells = 0
 
-                    for pk_token, record_key, jp_vals in _iter_table_export_rows(
-                        connection, table, jp_cols_sorted
-                    ):
-                        for col_name, raw_val in zip(jp_cols_sorted, jp_vals):
-                            if not isinstance(raw_val, str) or not contains_japanese_text(raw_val):
-                                continue
-                            raw_utf8 = raw_val.encode("utf-8")
-                            digest_bytes = hashlib.sha256(raw_utf8).digest()
-                            short_digest = digest_bytes[:16]
-                            text_sha256 = digest_bytes.hex()
+                    rows = _iter_table_export_rows(connection, table, jp_cols_sorted)
+                    with closing(rows):
+                        for pk_token, record_key, jp_vals in rows:
+                            for col_name, raw_val in zip(jp_cols_sorted, jp_vals):
+                                if not isinstance(raw_val, str) or not contains_japanese_text(raw_val):
+                                    continue
+                                raw_utf8 = raw_val.encode("utf-8")
+                                digest_bytes = hashlib.sha256(raw_utf8).digest()
+                                short_digest = digest_bytes[:16]
+                                text_sha256 = digest_bytes.hex()
 
-                            entry_id = (
-                                f"{_escape_entry_id_part(table.table_name)}:"
-                                f"{_escape_entry_id_part(pk_token)}:"
-                                f"{_escape_entry_id_part(col_name)}"
-                            )
-                            entry = {
-                                "entry_id": entry_id,
-                                "scope": row_scope,
-                                "source_table": source_table_label,
-                                "obfuscated_table": table.table_name,
-                                "twin_status": group.twin_status,
-                                "twin_count": len(group.twin_tables),
-                                "record_key": record_key,
-                                "field": col_name,
-                                "declared_type": table.col_types.get(col_name, ""),
-                                "text_sha256": text_sha256,
-                                "source_text": raw_val,
-                                "translation": "",
-                            }
-                            if csv_writers:
-                                safe_row = {
-                                    field_name: (
-                                        ""
-                                        if entry.get(field_name) is None
-                                        else spreadsheet_safe_cell(entry.get(field_name, ""))
-                                    )
-                                    for field_name in CDB_FULL_EXPORT_FIELDS
+                                entry_id = (
+                                    f"{_escape_entry_id_part(table.table_name)}:"
+                                    f"{_escape_entry_id_part(pk_token)}:"
+                                    f"{_escape_entry_id_part(col_name)}"
+                                )
+                                entry = {
+                                    "entry_id": entry_id,
+                                    "scope": row_scope,
+                                    "source_table": source_table_label,
+                                    "obfuscated_table": table.table_name,
+                                    "twin_status": group.twin_status,
+                                    "twin_count": len(group.twin_tables),
+                                    "record_key": record_key,
+                                    "field": col_name,
+                                    "declared_type": table.col_types.get(col_name, ""),
+                                    "text_sha256": text_sha256,
+                                    "source_text": raw_val,
+                                    "translation": "",
                                 }
-                                for writer in csv_writers:
-                                    writer.writerow(safe_row)
-                            for jstream, first_flag in json_streams:
-                                if not first_flag[0]:
-                                    jstream.write(",\n")
-                                json.dump(entry, jstream, ensure_ascii=False)
-                                first_flag[0] = False
+                                if csv_writers:
+                                    safe_row = {
+                                        field_name: (
+                                            ""
+                                            if entry.get(field_name) is None
+                                            else spreadsheet_safe_cell(entry.get(field_name, ""))
+                                        )
+                                        for field_name in CDB_FULL_EXPORT_FIELDS
+                                    }
+                                    for writer in csv_writers:
+                                        writer.writerow(safe_row)
+                                for jstream, first_flag in json_streams:
+                                    if not first_flag[0]:
+                                        jstream.write(",\n")
+                                    json.dump(entry, jstream, ensure_ascii=False)
+                                    first_flag[0] = False
 
-                            col_cells[col_name] += 1
-                            col_bytes[col_name] += len(raw_utf8)
-                            if short_digest not in col_unique[col_name]:
-                                if table_unique_tracked < MAX_TRACKED_UNIQUE_STRINGS:
-                                    col_unique[col_name].add(short_digest)
-                                    table_unique_tracked += 1
-                                else:
-                                    col_unique_capped[col_name] = True
+                                col_cells[col_name] += 1
+                                col_bytes[col_name] += len(raw_utf8)
+                                if short_digest not in col_unique[col_name]:
+                                    if table_unique_tracked < MAX_TRACKED_UNIQUE_STRINGS:
+                                        col_unique[col_name].add(short_digest)
+                                        table_unique_tracked += 1
+                                    else:
+                                        col_unique_capped[col_name] = True
 
-                            if short_digest not in unique_digests:
-                                if len(unique_digests) < MAX_TRACKED_UNIQUE_STRINGS:
-                                    unique_digests.add(short_digest)
-                                else:
-                                    unique_strings_capped = True
+                                if short_digest not in unique_digests:
+                                    if len(unique_digests) < MAX_TRACKED_UNIQUE_STRINGS:
+                                        unique_digests.add(short_digest)
+                                    else:
+                                        unique_strings_capped = True
 
-                            table_exported_cells += 1
-                            total_cells += 1
-                            total_utf8_bytes += len(raw_utf8)
+                                table_exported_cells += 1
+                                total_cells += 1
+                                total_utf8_bytes += len(raw_utf8)
 
                     active_jp_col_entries = [
                         {
@@ -1812,6 +1860,8 @@ __all__ = [
     "EXPORT_SCOPES",
     "FULL_EXPORT_STEM",
     "MAX_CELL_CACHE_BYTES",
+    "MAX_EXTERNAL_MERGE_FAN_IN",
+    "MAX_SINGLE_ENCODED_ROW_BYTES",
     "MAX_IN_MEMORY_SORT_BYTES",
     "MAX_IN_MEMORY_SORT_ROWS",
     "MAX_TOTAL_COLUMN_PERMUTATIONS",
